@@ -315,14 +315,15 @@ def main(argv: list[str]) -> int:
     except CannotRun as error:
         print(f"error: {error}", file=sys.stderr)
         return 2
-    except (KeyboardInterrupt, Stopped):
+    except Stopped:
         print("Stopped, and what was running too.", file=sys.stderr)
         return 130
 
 
 @contextlib.contextmanager
 def stopping():
-    """A TERM or a HUP ends the run that is going, as a Ctrl-C does. One that was ignored, as with `nohup`, still is."""
+    """A TERM, a HUP or a Ctrl-C ends the run that is going, and the ones that come after it do not stop that. One that
+    was ignored, as with `nohup`, still is."""
 
     def stop(number, frame):
         for name in changed:
@@ -331,7 +332,7 @@ def stopping():
 
     changed = {}
     if os.name != "nt" and threading.current_thread() is threading.main_thread():
-        for name in (signal.SIGTERM, signal.SIGHUP):
+        for name in (signal.SIGTERM, signal.SIGHUP, signal.SIGINT):
             if signal.getsignal(name) != signal.SIG_IGN:
                 changed[name] = signal.signal(name, stop)
     try:

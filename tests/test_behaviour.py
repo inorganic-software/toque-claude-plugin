@@ -471,8 +471,8 @@ class RunnerCase(unittest.TestCase):
         return code, said.getvalue()
 
     def left(self) -> list:
-        """The folders of the runs that were kept."""
-        return [path for path in sorted((self.tmp / "runs").iterdir()) if not path.name.startswith("toque-results-")]
+        """The folders of the runs that were kept. Python leaves a file of its own there for a moment."""
+        return [path for path in sorted((self.tmp / "runs").glob("toque-*")) if "results" not in path.name]
 
     def results(self) -> list:
         return sorted((self.tmp / "runs").glob("toque-results-*/*.txt"))
@@ -810,6 +810,7 @@ class TestTheEnd(RunnerCase):
                 process = self.start("sleeps")
                 child = self.child()
                 process.send_signal(number)
+                process.send_signal(number)  # as somebody who does not see it end
                 self.assertEqual(process.wait(LONG), 130)
                 self.assertIn(b"Stopped", process.stdout.read())
                 self.assertFalse(running(child))

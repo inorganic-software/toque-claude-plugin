@@ -126,7 +126,7 @@ class Box:
         return code, path.read_text(encoding="utf-8", errors="replace")
 
     def end(self, process: subprocess.Popen, family: dict[int, str]) -> None:
-        """End a program, first as somebody who asks, and all that it started."""
+        """End a program, first as somebody who asks, and all that it started. When it returns, they are gone."""
         if process.poll() is None:
             family.update(children(process.pid))
             # A TERM that ends bwrap ends the others with no time for anything, so there it is for them.
@@ -137,10 +137,15 @@ class Box:
             except subprocess.TimeoutExpired:
                 process.kill()
                 process.wait()
-        there = _processes()
-        for pid, began in family.items():
-            if there.get(pid, (0, ""))[1] == began:
+        deadline = time.monotonic() + 10
+        while time.monotonic() < deadline:
+            there = _processes()
+            left = [pid for pid, began in family.items() if there.get(pid, (0, ""))[1] == began]
+            if not left:
+                break
+            for pid in left:
                 _signal(pid, signal.SIGKILL)
+            time.sleep(0.05)
 
 
 def _signal(pid: int, number: int) -> None:
@@ -151,10 +156,11 @@ def _signal(pid: int, number: int) -> None:
 
 
 def _processes() -> dict[int, tuple[int, str]]:
-    """The parent of each process, and when it began, which says whether a number is still of the same one."""
-    listed = subprocess.run(["ps", "-A", "-o", "pid=,ppid=,lstart="], stdout=subprocess.PIPE).stdout.decode()
-    rows = (line.split(None, 2) for line in listed.splitlines())
-    return {int(row[0]): (int(row[1]), row[2]) for row in rows if len(row) == 3}
+    """The parent of each process, and when it began, which says whether a number is still of the same one. One that
+    ended and that nobody has asked for is not there."""
+    listed = subprocess.run(["ps", "-A", "-o", "pid=,ppid=,stat=,lstart="], stdout=subprocess.PIPE).stdout.decode()
+    rows = (line.split(None, 3) for line in listed.splitlines())
+    return {int(row[0]): (int(row[1]), row[3]) for row in rows if len(row) == 4 and not row[2].startswith("Z")}
 
 
 def children(pid: int) -> dict[int, str]:

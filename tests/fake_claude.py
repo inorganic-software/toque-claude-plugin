@@ -134,7 +134,7 @@ class Claude:
         self.end("Hecho.")
 
     def start_a_child(self):
-        seconds = 10**9 + os.getpid() * 1000 + int(time.time()) % 1000  # by which it is known from outside
+        seconds = 10**9 + int.from_bytes(os.urandom(5), "big")  # by which it is known from outside
         Path("child.txt").write_text(f"sleep {seconds}", encoding="ascii")
         subprocess.Popen(["sleep", str(seconds)], start_new_session=True)  # as Claude Code starts a command
 
