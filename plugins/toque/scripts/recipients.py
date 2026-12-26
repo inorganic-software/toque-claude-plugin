@@ -66,7 +66,7 @@ def read_table(path: Path, sheet: str | None = None) -> Table:
         raise SourceError("the file is a web page or XML, not a table: open it in Excel and save it as .xlsx")
     if suffix in (".json", *_JSON_LINES) or (start in ("[", "{") and suffix != ".csv"):
         return _table(*_read_json(text, suffix))
-    return _table(*_split_header(_read_delimited(text)))
+    return _table(*_split_header(_read_delimited(text)), delimited=True)
 
 
 def template_name(header: str) -> str | None:
@@ -161,7 +161,11 @@ def _used_width(cells: list[str]) -> int:
 
 
 def _table(
-    headers: list[str], rows: Iterable[tuple[int, list[str]]], sheet: str | None = None, sheets: Iterable[str] = ()
+    headers: list[str],
+    rows: Iterable[tuple[int, list[str]]],
+    sheet: str | None = None,
+    sheets: Iterable[str] = (),
+    delimited: bool = False,
 ) -> Table:
     rows = [(number, cells) for number, cells in rows if not _is_blank(cells)]
     sheets = list(sheets)
@@ -177,6 +181,7 @@ def _table(
     width = max(_used_width(headers), max(_used_width(cells) for _, cells in rows))
     if width * len(rows) > MAX_CELLS:
         raise SourceError(f"{where} is too big: {len(rows)} rows by {width} columns. Leave only the columns you need")
+    places = len(headers)
     headers = headers[:width] + [""] * (width - len(headers))
     rows = [(number, cells[:width] + [""] * (width - len(cells))) for number, cells in rows]
     named = sum(bool(header) for header in headers)
@@ -186,11 +191,36 @@ def _table(
             f"the first row looks like a title: it has a value in {named} of the {used} columns. Leave the names of "
             "the columns in the first row, and nothing above them"
         )
+    if delimited:
+        _refuse_longer(rows, places)
     for column, header in enumerate(headers):
         # A first row with a phone that is missing or wrong is a customer too.
         if not any(char.isalpha() for char in header) and _has_phones(_filled(rows, column)):
             raise _no_names(column)
+    if delimited:
+        _refuse_longer(rows, _used_width(headers))
     return Table(headers, rows, sheet, sheets)
+
+
+def _refuse_longer(rows: list[tuple[int, list[str]]], width: int) -> None:
+    """A separator inside a value moves the ones after it to the next column: a message would have a wrong city."""
+    longer = [number for number, cells in rows if _used_width(cells) > width]
+    if longer:
+        raise SourceError(
+            f"{_rows_text(longer)} {'has' if len(longer) == 1 else 'have'} more values than there are headers: put "
+            "quotes around a value that has the separator inside, and a header in every column"
+        )
+
+
+def _rows_text(numbers: list[int]) -> str:
+    """Some rows by number: the first ten, and how many more."""
+    more = [f"{len(numbers) - 10} more"] if len(numbers) > 10 else []
+    return ("row " if len(numbers) == 1 else "rows ") + _listed([*numbers[:10], *more])
+
+
+def _listed(items: Iterable[object]) -> str:
+    texts = [str(item) for item in items]
+    return " and ".join([", ".join(texts[:-1]), texts[-1]] if len(texts) > 1 else texts)
 
 
 def _filled(rows: list[tuple[int, list[str]]], column: int) -> list[str]:
@@ -256,7 +286,8 @@ def _decode(data: bytes) -> str:
 
 def _records(text: str, separator: str) -> Iterator[list[str]]:
     # strict: without it, a quote that is not closed takes the customers after it into one value, in silence.
-    return csv.reader(io.StringIO(text, newline=""), delimiter=separator, strict=True)
+    # skipinitialspace: without it, the quotes of `600000001, "Muñoz, Ana"` are part of the value.
+    return csv.reader(io.StringIO(text, newline=""), delimiter=separator, strict=True, skipinitialspace=True)
 
 
 def _find_separator(text: str) -> str:
@@ -279,7 +310,9 @@ def _find_separator(text: str) -> str:
 
 
 def _read_delimited(text: str) -> Iterator[tuple[int, list[str]]]:
-    records = _records(text, _find_separator(text))
+    # Excel writes and reads a first line that only says the separator, and does not count it as a row.
+    said = re.match(r'"?sep=([^\w\s"]|\t)"?(?:\r\n|\r|\n)', text, re.IGNORECASE)
+    records = _records(text[said.end():], said[1]) if said else _records(text, _find_separator(text))
     number = 0
     try:
         for number, cells in enumerate(records, 1):
@@ -803,11 +836,6 @@ def _columns_text(headers: list[str], columns: Iterable[int]) -> str:
         if headers[column] else f"column {column + 1}"
         for column in columns
     )
-
-
-def _listed(items: Iterable[object]) -> str:
-    texts = [str(item) for item in items]
-    return " and ".join([", ".join(texts[:-1]), texts[-1]] if len(texts) > 1 else texts)
 
 
 def _value_notes(table: Table) -> list[str]:

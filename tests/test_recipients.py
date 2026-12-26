@@ -177,11 +177,40 @@ class DelimitedTest(RecipientsTest):
         self.assertEqual(table.rows, [(3, ["600000001", "dos\nlíneas"]), (5, ["600000002", ""])])
 
     def test_every_row_has_a_cell_for_each_header(self):
-        table = self.read("a.csv", "telefono;nombre;nota;;\n600000001;Ana;;;\n600000002\n600000003;Eva;x;sobra;\n")
-        self.assertEqual(table.headers, ["telefono", "nombre", "nota", ""])
-        self.assertEqual([len(cells) for _, cells in table.rows], [4, 4, 4])
-        table = self.read("a.csv", "telefono;nombre;nota;;\n600000001;Ana;;;\n")
+        table = self.read("a.csv", "telefono;nombre;nota;;\n600000001;Ana;;;\n600000002\n600000003;Eva;x;;;;\n")
         self.assertEqual(table.headers, ["telefono", "nombre", "nota"])
+        self.assertEqual([len(cells) for _, cells in table.rows], [3, 3, 3])
+        table = self.read("a.csv", "telefono;;nota\n600000001;Ana;x\n")
+        self.assertEqual((table.headers, table.rows), (["telefono", "", "nota"], [(2, ["600000001", "Ana", "x"])]))
+
+    def test_a_space_after_the_separator_is_not_of_the_value(self):
+        table = self.read("a.csv", 'telefono, nombre, ciudad\n600000001, "Muñoz, Ana", Madrid\n')
+        self.assertEqual(table.headers, ["telefono", "nombre", "ciudad"])
+        self.assertEqual(table.rows, [(2, ["600000001", "Muñoz, Ana", "Madrid"])])
+
+    def test_a_row_longer_than_the_headers_is_refused(self):
+        header, good = "telefono,nombre,direccion,ciudad\n", "600000002,Eva,Gran Vía 1,Sevilla\n"
+        shifted = "600000001,Ana,Calle Mayor, 2,Madrid\n"
+        message = self.refused("a.csv", header + good + shifted + good + shifted)
+        self.assertIn("rows 3 and 5 ", message)
+        self.assertIn("quotes", message)
+        message = self.refused("a.csv", header + good + shifted)
+        self.assertIn("row 3 ", message)
+        message = self.refused("a.csv", header + shifted * 12)
+        self.assertIn("rows 2, 3, 4, 5, 6, 7, 8, 9, 10, 11 and 2 more ", message)
+        # Under a separator at the end of the headers, the value has no name.
+        self.assertIn("row 2 ", self.refused("a.csv", "telefono;nombre;\n600000001;Ana;x\n"))
+
+    def test_the_line_that_says_the_separator_to_excel(self):
+        for line in ("sep=;\r\n", "SEP=;\n", '"sep=;"\n'):
+            with self.subTest(line):
+                # With the comma, the rows would have two columns too.
+                table = self.read("a.csv", line + "Apellidos, nombre;telefono\r\nMuñoz, Ana;600000001\r\n")
+                self.assertEqual(table.headers, ["Apellidos, nombre", "telefono"])
+                self.assertEqual(table.rows, [(2, ["Muñoz, Ana", "600000001"])])
+        table = self.read("a.csv", ("sep=\t\ntelefono\tnombre\n600000001\tAna\n").encode("utf-16"))
+        self.assertEqual(table.headers, ["telefono", "nombre"])
+        self.assertEqual(self.read("a.csv", "sep=^\ntelefono^nombre\n600000001^Ana\n").headers, ["telefono", "nombre"])
 
     def test_a_header_is_one_line_with_nothing_hidden(self):
         table = self.read("a.csv", 'telefono;"  fecha\r\nde  entrega ";"\x1b[31mnombre \u202e\u200b y"\n600000001;;\n')
@@ -411,6 +440,10 @@ REFUSED = {
     ),
     "UTF-16 cut in half": ("a.csv", "telefono\n600000001 Zulema".encode("utf-16")[:-1], "UTF-8"),
     "a quote that is not closed": ("a.csv", 'telefono;nombre\n600000002;Eva\n600000001;"Zulema\n', "row 3"),
+    "a row with more values than the headers": (
+        "a.csv", "telefono,nombre,ciudad\n600000002,Eva,Sevilla\n600000001,Zulema,Quintanilla, 2,Madrid\n", "row 3"
+    ),
+    "a phone out of its column": ("a.csv", "nombre,telefono\nZulema, Quintanilla,600000001\n", "row 2"),
     "no zip": ("a.xlsx", b"PK\x03\x04 Zulema 600000001", "Excel"),
     "a zip that is not a workbook": ("a.xlsx", zipped({"Zulema 600000001.csv": "telefono\n600000001\n"}), "Excel"),
     "a damaged workbook": ("a.xlsx", damaged(workbook(ONE_SHEET)), "Excel"),
@@ -564,8 +597,8 @@ class HeadersTest(RecipientsTest):
     def test_a_header_that_is_a_value_is_refused(self):
         for value in (
             "15/01/1980", "15-1-80", "1980-01-15", "1980-01-15T09:30:00", "15/01/1980 9:30", "15.01.1980",
-            "15-ene-1980", "15 de enero de 1980", "8264,19", "8.264,19", "8264.19", "8264 €", "12 euros", "€ 12", "25 %",
-            "123456", "91000000", "91 000 00", "910000001", "12345678Z", "X1234567L", "zulema@example.com", "6,00E+08",
+            "15-ene-1980", "15 de enero de 1980", "8264,19", "8.264,19", "8264.19", "8264 €", "12 euros", "€ 12",
+            "25 %", "123456", "91000000", "91 000 00", "910000001", "12345678Z", "X1234567L", "zulema@example.com", "6,00E+08",
         ):
             with self.subTest(value):
                 message = self.refused("a.csv", f'nombre;"{value}"\nEva;x\n')
