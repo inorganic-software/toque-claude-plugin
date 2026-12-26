@@ -26,7 +26,7 @@ from datetime import date, datetime, timedelta
 from decimal import ROUND_HALF_UP, Context, Decimal
 from functools import lru_cache
 from pathlib import Path
-from typing import Iterable, Iterator, NamedTuple
+from typing import Iterable, Iterator, NamedTuple, NoReturn
 from xml.etree import ElementTree
 
 # What is read of a file, and of the zip that a workbook is. A campaign has at most 100,000 recipients.
@@ -1433,8 +1433,10 @@ def _free_names(headers: list[str]) -> dict[int, str]:
     return free_names
 
 
-def _column_option(header: str, name: str) -> str:
-    return f"--column {_shell_quoted(f'{header}={name}')}"
+def _column_option(header: str, name: str = "") -> str:
+    """The option that takes a column, maybe with another name. After a space, `-nombre` would be another option."""
+    column = f"{header}={name}" if name else header
+    return _shell_quoted(f"--column={column}") if header.startswith("-") else f"--column {_shell_quoted(column)}"
 
 
 def _describe_header(header: str, column: int, free_names: dict[int, str]) -> str:
@@ -1442,7 +1444,8 @@ def _describe_header(header: str, column: int, free_names: dict[int, str]) -> st
         return f"column {column + 1}, with no header"
     name = template_name(header)
     if name:
-        return f'"{header}": {{{{.{name}}}}}'
+        option = f", with {_column_option(header)}" if header.startswith("-") else ""
+        return f'"{header}": {{{{.{name}}}}}{option}'
     if column not in free_names:
         return f'"{header}": no message can use this name'
     option = _column_option(header, free_names[column])
@@ -1538,8 +1541,15 @@ def _run_split(args: argparse.Namespace) -> list[str]:
     ]
 
 
+class _Parser(argparse.ArgumentParser):
+    def error(self, message: str) -> NoReturn:
+        if "expected one argument" in message:
+            message += " (one that starts with - goes after a =, as in --column=-nombre)"
+        super().error(message)
+
+
 def _parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(
+    parser = _Parser(
         prog="recipients.py", description="Reads a customers' file, and makes a campaign's, without showing its data."
     )
     commands = parser.add_subparsers(dest="command", required=True)

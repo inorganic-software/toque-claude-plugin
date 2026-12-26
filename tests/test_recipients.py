@@ -1471,6 +1471,21 @@ class BuildTest(CampaignTest):
         self.assertIn("value_too_long: 1, row 2", out)
         self.assertIn("2 accepted + 2 rejected + 0 skipped = 4 ", out)
 
+    def test_a_header_that_starts_with_a_hyphen(self):
+        text = "-movil;-nombre;-importe (€)\n600000001;Eva;3\n"
+        path = self.write("a.csv", text)
+        _, said, _ = self.run_script("inspect", path)
+        self.assertIn('"--column=-nombre"', said)
+        self.assertIn('"--column=-importe (€)=importe"', said)
+        self.build("a.csv", text, "--phone=-movil", "--column=-nombre", "--column=-importe (€)=importe")
+        self.assertEqual(self.table(), [["phone", "-nombre", "importe"], ["600000001", "Eva", "3"]])
+        for options in (["--phone", "-movil"], ["--phone=-movil", "--column", "-nombre"]):
+            code, out, err = self.run_script("build", path, "--out", self.out, *options)
+            self.assertEqual((code, out), (2, ""))
+            self.assertIn("--column=-nombre", err)
+        self.assertIn('"--column=-importe (€)=importe"',
+                      self.refuses_to_build("a.csv", text, "--phone=-movil", "--column=-importe (€)"))
+
     def test_all_rejected_is_an_error(self):
         self.build("a.csv", "movil\n600000001\n", "--phone", "movil")
         err = self.refuses_to_build("b.csv", "movil;nombre\n910000001;Eva\n;Ana\n", "--phone", "movil")
