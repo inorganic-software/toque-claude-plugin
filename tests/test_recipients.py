@@ -1794,10 +1794,10 @@ class SplitTest(CampaignTest):
         self.assertEqual(sorted(files_in(self.out / "part-1")), ["message.txt", "recipients.csv"])
         self.assertIn("sent.txt", files_in(self.out))
 
-    def test_split_removes_only_what_a_split_makes(self):
-        self.list_of(10)
+    def test_only_what_a_split_makes_is_removed(self):
         for name in ("part-1/notas.txt", "part-old/recipients.csv", "part-0/recipients.csv", "part-1"):
             with self.subTest(name):
+                self.list_of(10)
                 self.split("--max-bytes", 200)
                 if name == "part-1":
                     for file in (self.out / name).iterdir():
@@ -1806,8 +1806,14 @@ class SplitTest(CampaignTest):
                 path = self.out / name
                 path.parent.mkdir(exist_ok=True)
                 path.write_text("x", encoding="utf-8")
+                refused = f'{path.relative_to(self.out).parts[0]}" is not as a split leaves it'
                 for options in ((), ("--max-bytes", 200)):
-                    self.assertIn(path.relative_to(self.out).parts[0], self.refuses_to_split(*options))
+                    self.assertIn(refused, self.refuses_to_split(*options))
+                parts = {file for file in files_in(self.out) if file.startswith("part-")}
+                code, _, err = self.run_script("build", self.dir / "a.json", "--phone", "movil", "--out", self.out)
+                self.assertEqual(code, 1)
+                self.assertIn(refused, err)
+                self.assertEqual(files_in(self.out).keys(), parts | {"message.txt"})
                 path.unlink()
                 if not any(path.parent.iterdir()):
                     path.parent.rmdir()
