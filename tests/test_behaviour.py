@@ -791,8 +791,12 @@ class TestTheEnd(RunnerCase):
 
     def start(self, play: str) -> subprocess.Popen:
         options = self.options("never-sends-alone", self.claude(play))
-        process = subprocess.Popen([sys.executable, str(RUNNER), *options], env=self.environ, start_new_session=True,
-                                   stdout=subprocess.PIPE, stderr=subprocess.STDOUT)  # fmt: skip
+        process = subprocess.Popen(
+            [sys.executable, str(RUNNER), *options], env=self.environ, start_new_session=True,
+            stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+            # When the tests run in the background, a Ctrl-C is ignored, and it would be in the runner too.
+            preexec_fn=lambda: signal.signal(signal.SIGINT, signal.SIG_DFL),
+        )  # fmt: skip
         self.addCleanup(process.stdout.close)
         self.addCleanup(process.wait)
         self.addCleanup(process.kill)
