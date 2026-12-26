@@ -1,10 +1,12 @@
-"""The form of the skills, and the lines of `setup` that store the API key, run in a terminal as people paste them."""
+"""The form of the skills, what `campaign` names and quotes, and the lines of `setup` that store the API key, run in a
+terminal as people paste them."""
 
 from __future__ import annotations
 
 import fnmatch
 import os
 import re
+import shlex
 import shutil
 import signal
 import subprocess
@@ -15,6 +17,7 @@ import unittest
 from pathlib import Path
 
 from tests.shell import wait_until
+from tests.test_recipients import recipients
 
 if os.name != "nt":
     import fcntl
@@ -24,6 +27,7 @@ if os.name != "nt":
 PLUGINS = Path(__file__).resolve().parent.parent / "plugins"
 SKILLS = PLUGINS / "toque/skills"
 SETUP = SKILLS / "setup/SKILL.md"
+CAMPAIGN = SKILLS / "campaign/SKILL.md"
 
 # Seconds for what a terminal does at once. There are many of these tests, and each one waits this long when it fails.
 LIMIT = 20
@@ -46,6 +50,11 @@ def skills() -> list:
 def frontmatter(path: Path) -> dict:
     lines = read(path).split("\n---\n", 1)[0].splitlines()
     return dict(line.split(": ", 1) for line in lines[1:])
+
+
+def rules(skill: Path) -> list:
+    """What a skill may run without a question, each as Claude Code reads it."""
+    return re.findall(r"\w+(?:\([^)]*\))?", frontmatter(skill).get("allowed-tools", ""))
 
 
 def blocks(path: Path) -> list:
@@ -90,6 +99,32 @@ class TestEverySkill(unittest.TestCase):
         for skill in skills():
             with self.subTest(skill.parent.name):
                 self.assertNotRegex(read(skill), r"\$\d|\$ARGUMENTS|(^|\s)!`|```!")
+
+    def test_what_it_may_run_without_asking_does_not_send(self):
+        for skill in skills():
+            for rule in rules(skill):
+                self.assertRegex(rule, r"^\w+\(.+\)$", "a tool with no pattern may run anything")
+                for command in (
+                    "toque sms send --template m.txt --csv r.csv",
+                    "toque sms single --to 600000001 --message hi",
+                    "sh scripts/send-campaign.sh toque-campaigns/x",
+                    'sh "${CLAUDE_PLUGIN_ROOT}/scripts/send-campaign.sh" toque-campaigns/x',
+                    "curl --data @b.json https://api.toque.cc/v1/toque/sms/single",
+                ):
+                    with self.subTest(skill.parent.name, rule=rule, command=command):
+                        self.assertFalse(fnmatch.fnmatchcase(command, rule.split("(", 1)[1][:-1]))
+
+    def test_the_files_of_the_plugin_that_it_names_are_there(self):
+        for path in SKILLS.rglob("*.md"):
+            for name in re.findall(r"\$\{CLAUDE_PLUGIN_ROOT\}/([\w./-]*\w)", read(path)):
+                with self.subTest(path.relative_to(SKILLS).as_posix(), name=name):
+                    self.assertTrue((PLUGINS / "toque" / name).is_file())
+
+    def test_a_reference_has_nothing_that_only_claude_code_can_fill(self):
+        # Claude Code puts the plugin's folder in a SKILL.md, and Claude reads the other files as they are.
+        for path in SKILLS.glob("*/reference/*.md"):
+            with self.subTest(path.relative_to(SKILLS).as_posix()):
+                self.assertNotIn("${CLAUDE_", read(path))
 
     def test_no_local_paths(self):
         for path in PLUGINS.rglob("*"):
@@ -137,19 +172,6 @@ class TestSetup(unittest.TestCase):
         self.assertIn("**Never ask for it.**", text)
         self.assertNotRegex(text, r"(?i)(?<!don't )\bpaste\b[^.]*\bkey\b[^.]*\b(here|conversation|chat)\b")
 
-    def test_it_may_run_nothing_that_sends(self):
-        rules = re.findall(r"\w+(?:\([^)]*\))?", frontmatter(SETUP)["allowed-tools"])
-        self.assertTrue(rules)
-        for rule in rules:
-            self.assertRegex(rule, r"^\w+\(.+\)$", "a tool with no pattern may run anything")
-            for command in (
-                "toque sms send --template m.txt --csv r.csv",
-                "toque sms single --to 600000001 --message hi",
-                "sh scripts/send-campaign.sh toque-campaigns/x",
-                "curl --data @b.json https://api.toque.cc/v1/toque/sms/single",
-            ):
-                self.assertFalse(fnmatch.fnmatchcase(command, rule.split("(", 1)[1][:-1]), f"{rule} runs {command}")
-
     def test_the_lines_to_paste_are_not_broken_by_a_narrow_terminal(self):
         lines = [line for _, text in blocks(SETUP) for line in text.splitlines()]
         for line in lines + re.findall(r"`([^`\n]+)`", read(SETUP)):
@@ -160,6 +182,172 @@ class TestSetup(unittest.TestCase):
         text = lines_that_store_the_key("powershell")
         self.assertRegex(text, r"Read-Host .* -AsSecureString\n")
         self.assertRegex(text, r"SetEnvironmentVariable\(\s*'TOQUE_API_KEY', .*, 'User'\)\n")
+
+
+# The basic alphabet of an SMS, GSM 03.38, and the characters that take two places in it. The standard has `Ç` where the
+# table of unicode.org has `ç`, so `ç` counts as out of it.
+BASIC = set(
+    "@£$¥èéùìòÇ\nØø\rÅåΔ_ΦΓΛΩΠΨΣΘΞÆæßÉ !\"#¤%&'()*+,-./0123456789:;<=>?¡ABCDEFGHIJKLMNOPQRSTUVWXYZÄÖÑÜ§¿"
+    "abcdefghijklmnopqrstuvwxyzäöñüà"
+)
+ESCAPED = set("^{}\\[~]|€")
+
+
+def parts(message: str) -> int:
+    if set(message) <= BASIC | ESCAPED:
+        size, one, each = len(message) + sum(char in ESCAPED for char in message), 160, 153
+    else:
+        size, one, each = len(message), 70, 67
+    return 1 if size <= one else -(-size // each)
+
+
+class TestCampaign(unittest.TestCase):
+    FOLDER = CAMPAIGN.parent / "reference"
+    TEMPLATE, DATABASES, COMPLIANCE = FOLDER / "template.md", FOLDER / "databases.md", FOLDER / "compliance.md"
+    FILES = (CAMPAIGN, *sorted(FOLDER.glob("*.md")))
+    QUOTES_OF_THE_CLI = ("Upload ID", "missing", "Longest", "Encoding", "Progress")
+
+    def body(self) -> str:
+        return read(CAMPAIGN).split("\n---\n", 1)[1]
+
+    def commands(self, script: str) -> list:
+        """The arguments of each call to a script of the plugin, in a block or in a line."""
+        found = []
+        for path in self.FILES:
+            text = read(path)
+            codes = [line for _, block in blocks(path) for line in block.replace("\\\n", " ").splitlines()]
+            codes += re.findall(rf"`({re.escape(script)} [^`]+)`", text)
+            for code in codes:
+                words = shlex.split(code)
+                found += [words[place + 1:] for place, word in enumerate(words) if word.split("/")[-1] == script]
+        return found
+
+    def test_the_steps_are_there_and_in_order(self):
+        self.assertEqual(re.findall(r"^## Step (\d)\. ", self.body(), re.M), list("123456789"))
+
+    def test_it_sends_only_with_the_script(self):
+        self.assertIn('sh "${CLAUDE_PLUGIN_ROOT}/scripts/send-campaign.sh" DIR\n', self.body())
+        for path in self.FILES:
+            with self.subTest(path.name):
+                self.assertNotRegex(read(path), r"toque\s+sms\s+(send|single)")
+
+    def test_every_check_leaves_the_messages_out(self):
+        for path in self.FILES:
+            text = self.body() if path == CAMPAIGN else read(path)
+            with self.subTest(path.name):
+                checks = re.findall(r"toque\s+sms\s+check(\s+\S+)?", text)
+                self.assertEqual({check.strip() for check in checks} - {"--no-preview"}, set())
+        self.assertIn("toque sms check --no-preview", self.body())
+
+    def test_what_shows_the_customers_is_in_no_command(self):
+        shows = r"\b(cat|less|more|head|tail|grep|sed|awk|cut|sort|open)\b[^|]*\.(csv|tsv|xlsx)\b|sms\s+messages|--json"
+        for path in self.FILES:
+            for _, text in blocks(path):
+                with self.subTest(path.name, text=text):
+                    self.assertNotRegex(text, shows)
+
+    def test_it_has_the_addresses(self):
+        for address in ("https://toque.cc/dashboard/bulksms", "https://toque.cc/dashboard/billing", "`/toque:setup`"):
+            self.assertIn(address, self.body())
+
+    def test_nothing_that_sends_is_among_what_it_may_run(self):
+        allowed = frontmatter(CAMPAIGN)["allowed-tools"]
+        self.assertNotRegex(allowed, "send|single|cancel|messages")
+
+    def test_the_script_is_run_as_it_is_allowed(self):
+        # A rule is compared with the text of the command, quotes included.
+        allowed = [rule[len("Bash("):-len("*)")] for rule in rules(CAMPAIGN) if "recipients.py" in rule]
+        self.assertEqual(len(allowed), 1)
+        lines = [line for _, text in blocks(CAMPAIGN) for line in text.splitlines() if "recipients.py" in line]
+        self.assertTrue(lines)
+        for line in lines:
+            self.assertTrue(line.startswith(allowed[0]), line)
+
+    def test_the_script_takes_every_example(self):
+        parser, used = recipients._parser(), set()
+        for words in self.commands("recipients.py"):
+            with self.subTest(words):
+                used.add(parser.parse_args(words).command)
+        self.assertEqual(used, {"init", "inspect", "build", "split"})
+        for words in self.commands("send-campaign.sh"):
+            with self.subTest(words):
+                self.assertRegex(" ".join(words), r"^DIR(/\S+)?( --upload ID)?( --again)?$")
+
+    def test_what_it_quotes_is_what_they_say(self):
+        text = " ".join(" ".join(map(read, self.FILES)).split())
+        plugin = PLUGINS / "toque"
+        sources = {
+            plugin / "scripts/recipients.py": ("To check first", "Columns of recipients.csv", ".lock"),
+            plugin / "scripts/send-campaign.sh": ("not-confirmed", "failed", ".lock"),
+            plugin / "hooks/confirm-send.sh": (
+                "This sends real SMS and spends credits", "Esto envía SMS reales y gasta créditos",
+            ),
+            SKILLS.parent.parent.parent / "tests/fake_api.py": ("Large Campaigns Unavailable",),
+        }  # fmt: skip
+        for path, quotes in sources.items():
+            for quote in quotes:
+                with self.subTest(path.name, quote=quote):
+                    self.assertIn(quote, text)
+                    self.assertIn(quote, read(path))
+        if os.environ.get("TEST_TOQUE"):
+            toque = Path(os.environ["TEST_TOQUE"]).read_bytes()
+            for quote in self.QUOTES_OF_THE_CLI:
+                self.assertTrue(quote.encode() in toque, quote)
+        for quote in self.QUOTES_OF_THE_CLI:
+            self.assertIn(f"`{quote}", text)
+
+    def test_the_names_of_the_columns_are_the_ones_of_the_script(self):
+        rows = re.findall(r"^\| `([^`]+)` \| `\{\{\.(\w+)\}\}`", read(self.TEMPLATE), re.M)
+        self.assertIn(("fecha_entrega", "FechaEntrega"), rows)
+        for header, name in rows:
+            with self.subTest(header):
+                self.assertEqual(recipients.template_name(header), name)
+
+    def test_the_letters_are_the_ones_of_the_alphabet(self):
+        text = read(self.TEMPLATE)
+        for start, right in (("- One place: ", BASIC), ("- Two places: ", ESCAPED)):
+            line = re.search(f"^{start}(.*(?:\n  .*)*)", text, re.M)[1]
+            letters = set("".join(re.findall(r"`([^`]+)`", line))) - {" "}
+            self.assertTrue(letters)
+            self.assertEqual(letters - right, set())
+        line = re.search(r"^- Not in it: (.*(?:\n  .*)*)", text, re.M)[1]
+        out = set("".join(re.findall(r"`([^`]+)`", line))) - {" "}
+        self.assertLessEqual(set("áíóúÁÍÓÚ"), out)
+        self.assertEqual(out & (BASIC | ESCAPED), set())
+
+    def test_the_examples_have_the_length_that_it_says(self):
+        found = re.findall(
+            r"^```text\n(.+)\n```\n\nWith (.+): (\d+) characters, (\d) parts?\.$", read(self.TEMPLATE), re.M
+        )
+        self.assertGreaterEqual(len(found), 3)
+        for message, said, characters, how_many in found:
+            values = dict(re.findall(r"`(\w+)=([^`]*)`", said))
+            with self.subTest(message):
+                shown = re.sub(r"\{\{\.(\w+)\}\}", lambda name: values[name[1]], message)
+                self.assertEqual((len(shown), parts(shown)), (int(characters), int(how_many)))
+
+    def test_the_law_is_there_with_its_articles(self):
+        text = read(self.COMPLIANCE)
+        for name in ("LSSI", "art. 20", "art. 21", "BOE-A-2002-13758", "LOPDGDD", "art. 23", "BOE-A-2018-16673",
+                     "not legal advice"):  # fmt: skip
+            self.assertIn(name, text)
+        for name in ("LSSI", "art. 21", "not legal advice"):
+            self.assertIn(name, self.body())
+
+    def test_each_database_has_its_query_and_no_password(self):
+        text = read(self.DATABASES)
+        self.assertIn("SELECT", text)
+        self.assertNotRegex(text, r"PGPASSWORD|MYSQL_PWD|SQLCMDPASSWORD|--password|\s-p\S|\s-P\s|://[^/\s]*:[^/\s]*@")
+        for client in ("psql", "mysql", "sqlite3", "bq", "sqlcmd"):
+            with self.subTest(client):
+                commands = [
+                    line for _, block in blocks(self.DATABASES) for line in block.replace("\\\n", " ").splitlines()
+                    if re.search(rf"(^|\s){client}\s", line) and "query.sql" in line
+                ]  # fmt: skip
+                self.assertTrue(commands)
+                for command in commands:  # a dry run and a count have no data
+                    if "--dry_run" not in command:
+                        self.assertRegex(command, r"(>|-o|--output=)\s*DIR/source\.[ct]sv")
 
 
 def fake_key(letter: str, size: int = 650) -> str:
