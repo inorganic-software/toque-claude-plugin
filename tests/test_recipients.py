@@ -767,7 +767,8 @@ class InspectTest(RecipientsTest):
         """Run the script as a user does, from another folder."""
         with tempfile.TemporaryDirectory() as elsewhere:
             result = subprocess.run(
-                [sys.executable, "-I", str(SCRIPT), "inspect", str(path), *options], cwd=elsewhere, capture_output=True
+                [sys.executable, "-I", str(SCRIPT), "inspect", str(path), *options], cwd=elsewhere, capture_output=True,
+                timeout=60,
             )
         return result.returncode, result.stdout.decode("utf-8"), result.stderr.decode("utf-8")
 
@@ -1015,6 +1016,12 @@ class InspectTest(RecipientsTest):
         self.assertIn("5 values", notes([*names, "Zulema"]))
         self.assertIn("rows 2, 3, 4, 5 and 6:", notes([*names, "Zulema"]))
 
+    def test_a_header_that_changes_in_lower_case_ends(self):
+        path = self.write("a.csv", "telefono;DİA;VİA\n600000001;x;y\n")
+        _, out, _ = self.inspect(path)
+        self.assertIn('--column "DİA=column_2"', out)
+        self.assertIn('--column "VİA=column_3"', out)
+
     def test_these_accents_are_not_broken(self):
         values = [
             "Muñoz", "Col·legi", "O’Donnell", "D´Angelo", "Jean\u2010Luc", "Jean\u2011Luc", "Mun\u0303oz", "Mª José",
@@ -1038,18 +1045,36 @@ class InspectTest(RecipientsTest):
         out, marked = self.phones(["pedido", "telefono"], *rows)
         self.assertEqual(marked, "telefono")
         self.assertIn("3 of its 3 values are Spanish mobiles", self.line(out, "pedido"))
+        self.assertIn('"pedido"', self.notes(out))
         # With few mobiles under the header of the phone, the order numbers are the only ones that look like it.
         out, marked = self.phones(["pedido", "telefono"], *rows, ["700000004", "910000001"], ["700000005", "910000002"])
         self.assertEqual(marked, "pedido")
         self.assertIn('"telefono"', self.notes(out))
         self.assertIn("the person has to say", self.notes(out))
 
+    def test_a_column_of_mobiles_is_never_set_aside_in_silence(self):
+        rows = [["Zulema", "600000001", "600000003"], ["Eva", "600000002", "600000003"]]
+        for headers in (["nombre", "Tlf", "Móvil comercial"], ["nombre", "Telf.", "Teléfono tienda"]):
+            with self.subTest(headers):
+                out, marked = self.phones(headers, *rows)
+                self.assertIsNone(marked)
+                self.assertIn(f'"{headers[1]}" and "{headers[2]}"', self.notes(out))
+        # A header that nobody can foresee: one is marked by its name, and the person is asked.
+        out, marked = self.phones(["nombre", "contacto", "Móvil comercial"], *rows)
+        self.assertEqual(marked, "Móvil comercial")
+        self.assertIn('"contacto"', self.notes(out))
+        self.assertIn("the person has to say which one is the customers'", self.notes(out))
+
     def test_the_header_says_which_of_two_is_the_phone(self):
         rows = [["600000001", "600000002"]]
-        for header in ("tel", "Tel.", "TELÉFONO", "Móvil 1", "phone_number", "MobilePhone", "Teléfono celular"):
+        for header in (
+            "tel", "Tel.", "TELÉFONO", "Móvil 1", "phone_number", "MobilePhone", "Teléfono celular", "Tlf", "Telf.",
+            "tfno", "Tlfno.", "TFO", "Cel", "WhatsApp", "telefono_movil", "TelefonoMovil", "clienteMovil", "móvil1",
+            "teléfonos", "Telephone",
+        ):
             with self.subTest(header):
                 self.assertEqual(self.phones(["pedido", header], *rows)[1], header)
-        for header in ("hotel", "contacto"):
+        for header in ("hotel", "contacto", "automóvil", "inmovilizado", "celda", "Televisión", "cartel"):
             with self.subTest(header):
                 out, marked = self.phones(["pedido", header], *rows)
                 self.assertIsNone(marked)

@@ -816,7 +816,8 @@ def _suggested_name(header: str, column: int) -> str:
     """A name for a column whose header no message can use."""
     letters = "".join(char if char.isalpha() or char.isdecimal() else " " for char in header)
     name = re.sub(r"^[\d_]+", "", "_".join(letters.split()))
-    return name or f"column_{column + 1}"
+    # `DİA` has only letters, and one of them is two characters in lower case.
+    return name if template_name(name) else f"column_{column + 1}"
 
 
 def _shell_quoted(text: str) -> str:
@@ -862,10 +863,18 @@ def _describe(table: Table) -> list[str]:
     return lines
 
 
+# At the start of a word, so that `automóvil` is not one, and the short ones whole: `cel` is not `celda`.
+_PHONE_WORD = re.compile(
+    r"(?<![a-z])(?:telefono|movil|(?:tele|cell)?phone|mobile|celular|whats ?app"
+    r"|(?:tel|telf|tlf|tlfno|tfno|tfo|cel)(?![a-z]))"
+)
+
+
 def _names_a_phone(header: str) -> bool:
-    letters = unicodedata.normalize("NFD", header.lower())
+    letters = unicodedata.normalize("NFD", header)
     plain = "".join(char for char in letters if not unicodedata.combining(char))
-    return bool(re.search(r"telefono|movil|phone|mobile|celular|(?<![a-z])tel(?![a-z])", plain))
+    words = re.sub(r"(?<=[a-z])(?=[A-Z])", " ", plain)  # TelefonoMovil
+    return _PHONE_WORD.search(words.lower()) is not None
 
 
 def _phone_column(headers: list[str], candidates: list[int]) -> int | None:
@@ -881,6 +890,13 @@ def _phone_notes(headers: list[str], mobiles: list[int], candidates: list[int], 
     if phone is None:
         return [
             f"{_columns_text(headers, candidates)} look like phones: the person has to say which one is the customers'"
+        ]
+    aside = [column for column in candidates if column != phone]
+    if aside:
+        return [
+            f"most values are Spanish mobiles in {_columns_text(headers, aside)} too, and "
+            f"{_columns_text(headers, [phone])} is taken as the phone for its name: the person has to say which one is "
+            "the customers'"
         ]
     others = [column for column, header in enumerate(headers) if column != phone and _names_a_phone(header)]
     if others and not _names_a_phone(headers[phone]):
