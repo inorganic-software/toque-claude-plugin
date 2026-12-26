@@ -213,10 +213,12 @@ def _check_first_row(headers: list[str], rows: list[tuple[int, list[str]]], plac
     """Refuse a first row that is not the names of the columns. `places` is how many values a row can have."""
     named = sum(bool(header) for header in headers)
     used = sum(bool(header) or bool(_filled(rows, column)) for column, header in enumerate(headers))
-    if used > 1 and named * 2 < used:
+    if any(_used_width(cells) <= places for _, cells in rows):
+        _refuse_longer(rows, places)  # under a title every row is longer, and here only some are
+    if used > 1 and named * 2 <= used:
         raise SourceError(
-            f"the first row looks like a title: it has a value in {named} of the {used} columns. Leave the names of "
-            "the columns in the first row, and nothing above them"
+            f"the first row has a value in {named} of the {used} columns: it looks like a title, or a column with data "
+            "has no header. Delete the title, or give every column a header"
         )
     _refuse_longer(rows, places)
     for column, header in enumerate(headers):
@@ -906,7 +908,7 @@ def _columns_text(headers: list[str], columns: Iterable[int]) -> str:
 
 # What is between two letters when an accent has been read in the wrong encoding, as in `MuÃ±oz` or `Mu¤oz`.
 _BETWEEN_LETTERS = re.compile(r"(?<=[^\W\d_])[^\x00-\x7f]+(?=[^\W\d_])")
-_GOOD_BETWEEN_LETTERS = "·´’\u2010\u2011\xad"  # Col·legi, O’Donnell and the hyphens
+_GOOD_BETWEEN_LETTERS = "·´’\u2010\u2011\xad\xa0\u202f"  # Col·legi, O’Donnell, the hyphens and no-break spaces
 
 
 def _may_be_garbled(value: str) -> bool:

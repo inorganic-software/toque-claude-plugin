@@ -526,7 +526,10 @@ REFUSED = {
     "no header row, with a phone from abroad": ("a.csv", "Zulema,910000001\nEva,600000001\n", "names of its columns"),
     "no header row, with a mobile cut short": ("a.csv", "Zulema,60000000\nEva,600000001\n", "names of its columns"),
     "no header row, with a rounded mobile": ("a.csv", "Zulema;6,00E+08\nEva;600000001\n", "names of its columns"),
-    "no header row, with no phone": ("a.csv", "Zulema,\nEva,600000001\n", "names of its columns"),
+    "no header row, with no phone": ("a.csv", "Zulema,\nEva,600000001\n", "has no header"),
+    "no header row, with no phone, in three columns": (
+        "a.csv", "Zulema,,Quintanilla\nEva,600000001,Gil\n", "names of its columns"
+    ),
     "no header row, with an e-mail": ("a.csv", "Zulema;zulema@example.com\nEva;-\n", "names of its columns"),
     "no header row, with an identity number": ("a.csv", "Zulema;12345678Z\nEva;87654321X\n", "names of its columns"),
     "no header row, with a birth date": (
@@ -664,9 +667,22 @@ class HeadersTest(RecipientsTest):
             with self.subTest(header):
                 self.assertEqual(self.read("a.csv", f'nombre;"{header}"\nEva;x\n').headers, ["nombre", header])
 
-    def test_half_of_the_headers_is_no_title(self):
-        rows = text_rows(["telefono", "nombre"], ["600000001", "Eva", "x", "y"])
-        self.assertEqual(self.read("a.xlsx", workbook({"Hoja1": rows})).headers, ["telefono", "nombre", "", ""])
+    def test_half_of_the_headers_may_be_a_title(self):
+        for rows in (
+            [["Clientes de marzo"], ["telefono", "nombre"], ["600000001", "Eva"]],
+            [["telefono"], ["600000001", "Eva"]],
+            [["telefono", "nombre"], ["600000001", "Eva", "x", "y"]],
+        ):
+            with self.subTest(rows[0]):
+                message = self.refused("a.xlsx", workbook({"Hoja1": text_rows(*rows)}))
+                self.assertIn("looks like a title", message)
+                self.assertIn("has no header", message)
+        rows = text_rows(["telefono", "nombre"], ["600000001", "Eva", "x"])
+        self.assertEqual(self.read("a.xlsx", workbook({"Hoja1": rows})).headers, ["telefono", "nombre", ""])
+
+    def test_a_row_that_is_longer_than_the_others_is_no_title(self):
+        rows = "direccion,telefono\nGran Vía 1,600000002\nCalle Mayor, 2, 3,600000001\n"
+        self.assertIn("row 3 has more values", self.refused("a.csv", rows))
 
     def test_one_object_with_one_mobile_is_a_customer(self):
         self.assertEqual(self.read("a.json", '[{"telefono": 600000001, "fijo": 910000001}]').rows,
@@ -977,7 +993,7 @@ class InspectTest(RecipientsTest):
     def test_these_accents_are_not_broken(self):
         values = [
             "Muñoz", "Col·legi", "O’Donnell", "D´Angelo", "Jean\u2010Luc", "Jean\u2011Luc", "Mun\u0303oz", "Mª José",
-            "1º izq.", "12 € al mes", "«Casa»", "Müller", "Łódź", "adiós… 😀",
+            "1º izq.", "12 € al mes", "«Casa»", "Ana\xa0María", "Gran\u202fVía", "Müller", "Łódź", "adiós… 😀",
         ]
         rows = [["telefono", "nombre"], *[["600000001", value] for value in values]]
         _, out, _ = self.inspect(self.write("a.xlsx", workbook({"Hoja1": text_rows(*rows)})))
