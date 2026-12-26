@@ -210,7 +210,7 @@ class TestCampaign(unittest.TestCase):
     FOLDER = CAMPAIGN.parent / "reference"
     TEMPLATE, DATABASES, COMPLIANCE = FOLDER / "template.md", FOLDER / "databases.md", FOLDER / "compliance.md"
     FILES = (CAMPAIGN, *sorted(FOLDER.glob("*.md")))
-    QUOTES_OF_THE_CLI = ("Upload ID", "missing", "Longest", "Encoding", "Progress")
+    QUOTES_OF_THE_CLI = ("Upload ID", "missing", "Longest", "Encoding", "Progress", "job not found")
 
     def body(self) -> str:
         return read(CAMPAIGN).split("\n---\n", 1)[1]

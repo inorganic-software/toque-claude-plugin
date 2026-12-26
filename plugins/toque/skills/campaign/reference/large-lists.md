@@ -29,7 +29,8 @@ What a check can say:
   `--csv`. After one with `--upload ID` it is still there: if the error is in the message, correct it and use the same
   ID.
 - **A campaign was created from the upload**: a send made it, also if it ended with 3. Look for it in `toque sms list`,
-  and step 8, which says what it sent. Never a check again with `--csv` for the same people.
+  and step 8, which says what it sent. A check again with `--csv` is only for when step 8 says that it failed and sent
+  nothing.
 - **The upload has expired**, or cannot be used for another reason: check again with `--csv`. If that ID was sent
   before, first "When a send does not end well".
 - **Too many files waiting, or too many checks.** An account has 6 of these checks and 10 uploads an hour, and 3 lists
@@ -52,9 +53,15 @@ more, only its parts, and each part is a campaign with an ID of its own.
    their IDs, which did not, and which one is not known. The others wait until that one is clear, and then need a check,
    a summary and a yes. If toque refuses a part because another campaign is going out, wait until that one ends.
 
-**Once a part has gone out, nothing is built nor split again**, and there is no new folder: the whole list again has the
-people of that part. A mistake in the message is corrected in the `message.txt` of each part that is left, the same in
-all of them, and they are checked again. A mistake in the list stays in the parts that are left: say it, and the person
-decides whether they go out.
+**Once a part has gone out, nothing of this campaign is built nor split again, and it gets no new folder**: the whole
+list again has the people of that part. What is wrong is corrected in the parts that did not go out, and they are
+checked again:
+
+- in the message: the `message.txt` of each of them, the same in all;
+- in the list: the person opens the `recipients.csv` of the part, not you, and takes the row out or corrects it. With a
+  text editor: a spreadsheet can write it in another way. The check has to say as many messages as they expect.
+
+A part that is `not-confirmed` goes, after the steps of "When a send does not end well", with `--again`. Another
+campaign, as the one of next month, has a folder of its own, from step 1, and is split again.
 
 To follow them, to stop them and for what they cost, all the IDs count.
