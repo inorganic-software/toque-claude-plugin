@@ -40,6 +40,7 @@ class Table(NamedTuple):
     rows: list[tuple[int, list[str]]]  # the row's number in the source, and a value for each header
     sheet: str | None
     sheets: list[str]
+    encoding: str | None = None  # of a text, when it is not UTF-8
     partial: frozenset[int] = frozenset()  # the columns, from 0, where the sheet shows more than the value
 
 
@@ -59,14 +60,22 @@ def read_table(path: Path, sheet: str | None = None) -> Table:
         return _read_workbook(data, sheet)
     if sheet is not None:
         raise SourceError("only an Excel workbook has sheets, and the file is not one: leave the sheet out")
-    text = _decode(data)
+    text, encoding = _decode(data)
     start = text.lstrip()[:1]
     suffix = path.suffix.lower()
     if start == "<":
         raise SourceError("the file is a web page or XML, not a table: open it in Excel and save it as .xlsx")
-    if suffix in (".json", *_JSON_LINES) or (start in ("[", "{") and suffix != ".csv"):
-        return _table(*_read_json(text, suffix))
-    return _table(*_split_header(_read_delimited(text)), delimited=True)
+    is_json = suffix in (".json", *_JSON_LINES) or (start in ("[", "{") and suffix != ".csv")
+    if encoding == _TWO_ENCODINGS:
+        raise SourceError(
+            f"{_first_odd_place(text, is_json)} has a character that is not in UTF-8, as the rest of the file is: "
+            "correct it there, or export the file again as CSV UTF-8"
+        )
+    if is_json:
+        table = _table(*_read_json(text, suffix))
+    else:
+        table = _table(*_split_header(_read_delimited(text)), delimited=True)
+    return table._replace(encoding=encoding)
 
 
 def template_name(header: str) -> str | None:
@@ -264,21 +273,44 @@ def _read_bytes(path: Path) -> bytes:
         ) from None
 
 
-def _decode(data: bytes) -> str:
+_TWO_ENCODINGS = "UTF-8 and another"
+_ODD_BYTE = re.compile(r"[\udc80-\udcff]")  # what `surrogateescape` gives for a byte that is not UTF-8
+
+
+def _decode(data: bytes) -> tuple[str, str | None]:
+    """The text and its encoding, None for UTF-8. With _TWO_ENCODINGS, the bytes that are not UTF-8 are _ODD_BYTE."""
+    text, encoding = None, None
     if data.startswith((codecs.BOM_UTF16_LE, codecs.BOM_UTF16_BE)):
-        encodings = ["utf-16"]
-    elif data.startswith(codecs.BOM_UTF8):
-        encodings = ["utf-8-sig"]
+        text, encoding = _try_decode(data, "utf-16"), "UTF-16"
     else:
-        encodings = ["utf-8", "cp1252"]
-    for encoding in encodings:
-        try:
-            text = data.decode(encoding)
-        except UnicodeDecodeError:
-            continue
-        if "\0" not in text:
-            return text
-    raise SourceError("the file is not text that can be read: open it in Excel and save it as .xlsx or as CSV UTF-8")
+        text = _try_decode(data, "utf-8-sig")
+        if text is None:
+            text, encoding = data.decode("utf-8-sig", "surrogateescape"), _TWO_ENCODINGS
+            odd = len(_ODD_BYTE.findall(text))
+            if len(re.findall(r"[^\x00-\x7f]", text)) - odd <= odd and not data.startswith(codecs.BOM_UTF8):
+                text, encoding = _try_decode(data, "cp1252"), "Windows-1252"
+    if text is None or "\0" in text:
+        raise SourceError(
+            "the file is not text that can be read: open it in Excel and save it as .xlsx or as CSV UTF-8"
+        )
+    return text, encoding
+
+
+def _try_decode(data: bytes, encoding: str) -> str | None:
+    try:
+        return data.decode(encoding)
+    except UnicodeDecodeError:
+        return None
+
+
+def _first_odd_place(text: str, is_json: bool) -> str:
+    """Where the first byte in another encoding is: a line of a JSON, a row of anything else."""
+    if not is_json:
+        for number, cells in _read_delimited(text):
+            if any(_ODD_BYTE.search(cell) for cell in cells):
+                return f"row {number}"
+    before = text[:_ODD_BYTE.search(text).start()]
+    return f"line {before.count(chr(10)) + 1}"
 
 
 # --- CSV ---
@@ -770,6 +802,8 @@ def _describe(table: Table) -> list[str]:
     if table.sheet is not None:
         others = [name for name in table.sheets if name != table.sheet]
         lines.append(f'Sheet: "{table.sheet}"' + (f" (the others: {_quoted(others)})" if others else ""))
+    if table.encoding:
+        lines.append(f"Encoding: {table.encoding}")
     lines.append(f"Rows: {len(table.rows)}, without the headers")
 
     notes = [
@@ -838,8 +872,34 @@ def _columns_text(headers: list[str], columns: Iterable[int]) -> str:
     )
 
 
+# What is between two letters when an accent has been read in the wrong encoding, as in `MuÃ±oz` or `Mu¤oz`.
+_BETWEEN_LETTERS = re.compile(r"(?<=[^\W\d_])[^\x00-\x7f]+(?=[^\W\d_])")
+_GOOD_BETWEEN_LETTERS = "·´’\u2010\u2011\xad"  # Col·legi, O’Donnell and the hyphens
+
+
+def _may_be_garbled(value: str) -> bool:
+    if value.isascii():
+        return False
+    return "\ufffd" in value or any(
+        not (char.isalpha() or unicodedata.combining(char) or char in _GOOD_BETWEEN_LETTERS)
+        for between in _BETWEEN_LETTERS.findall(value)
+        for char in between
+    )
+
+
 def _value_notes(table: Table) -> list[str]:
     notes = []
+    garbled = [
+        (number, column)
+        for number, cells in table.rows for column, value in enumerate(cells) if _may_be_garbled(value)
+    ]
+    if garbled:
+        rows = sorted({number for number, _ in garbled})
+        columns = sorted({column for _, column in garbled})
+        notes.append(
+            f"{len(garbled)} value{'s' * (len(garbled) > 1)}, in {_columns_text(table.headers, columns)}, may have "
+            f"broken accents, in {_rows_text(rows)}: look at them, and export the file again as CSV UTF-8 if they are"
+        )
     if table.partial:
         notes.append(
             f"the sheet shows more than the value in {_columns_text(table.headers, sorted(table.partial))}, such as a "

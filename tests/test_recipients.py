@@ -159,6 +159,20 @@ class DelimitedTest(RecipientsTest):
                 self.assertEqual([cells[1] for _, cells in table.rows], ["Muñoz", "Peña"])
                 self.assertEqual((table.sheet, table.sheets), (None, []))
 
+    def test_the_encoding_is_known_when_it_is_not_utf_8(self):
+        text = "telefono;nombre\n600000001;Muñoz\n"
+        for codec, encoding in (("utf-8", None), ("utf-8-sig", None), ("cp1252", "Windows-1252"), ("utf-16", "UTF-16")):
+            with self.subTest(codec):
+                self.assertEqual(self.read("a.csv", text.encode(codec)).encoding, encoding)
+
+    def test_a_file_in_two_encodings_is_refused(self):
+        good = 'telefono;nombre\n600000001;"Peña\nMuñoz"\n600000002;Núñez\n'.encode("utf-8")
+        message = self.refused("a.csv", good + "600000003;Ibáñez\n600000004;Muñoz\n".encode("cp1252"))
+        self.assertIn("row 4 ", message)  # as a spreadsheet counts them, with a line break inside a value
+        self.assertIn("UTF-8", message)
+        content = '[{"nombre": "Peña"},\n {"nombre": "Núñez"},\n'.encode("utf-8") + b' {"nombre": "Mu\xf1oz"}]'
+        self.assertIn("line 3 ", self.refused("a.json", content))
+
     def test_a_separator_inside_quotes_is_not_one(self):
         table = self.read("a.csv", 'Dirección;Nombre\n"Gran Vía, 1";Ana\n"Calle Mayor; 2, 3º";Eva\n')
         self.assertEqual(table.headers, ["Dirección", "Nombre"])
@@ -438,6 +452,9 @@ REFUSED = {
     "UTF-8 with a byte that is not": (
         "a.csv", "telefono\n600000001 Zulema".encode("utf-8-sig") + b"\xf1\n", "UTF-8"
     ),
+    "a file in two encodings": (
+        "a.csv", "telefono;nombre\n600000001;Zulema Peña\n600000002;Núñez\n".encode("utf-8") + b"3;Mu\xf1oz\n", "row 4"
+    ),
     "UTF-16 cut in half": ("a.csv", "telefono\n600000001 Zulema".encode("utf-16")[:-1], "UTF-8"),
     "a quote that is not closed": ("a.csv", 'telefono;nombre\n600000002;Eva\n600000001;"Zulema\n', "row 3"),
     "a row with more values than the headers": (
@@ -598,7 +615,8 @@ class HeadersTest(RecipientsTest):
         for value in (
             "15/01/1980", "15-1-80", "1980-01-15", "1980-01-15T09:30:00", "15/01/1980 9:30", "15.01.1980",
             "15-ene-1980", "15 de enero de 1980", "8264,19", "8.264,19", "8264.19", "8264 €", "12 euros", "€ 12",
-            "25 %", "123456", "91000000", "91 000 00", "910000001", "12345678Z", "X1234567L", "zulema@example.com", "6,00E+08",
+            "25 %", "123456", "91000000", "91 000 00", "910000001", "12345678Z", "X1234567L", "zulema@example.com",
+            "6,00E+08",
         ):
             with self.subTest(value):
                 message = self.refused("a.csv", f'nombre;"{value}"\nEva;x\n')
@@ -827,6 +845,49 @@ class InspectTest(RecipientsTest):
         self.assertIn('the sheet shows more than the value in "saldo"', self.notes(out))
         self.assert_no_secret(out)
         self.assertNotIn("8.264", out)
+
+    def test_inspect_says_the_encoding_when_it_is_not_utf_8(self):
+        text = "telefono;nombre\n600000001;Muñoz\n"
+        for codec, expected in (("utf-8", None), ("cp1252", "Encoding: Windows-1252"), ("utf-16", "Encoding: UTF-16")):
+            with self.subTest(codec):
+                _, out, _ = self.inspect(self.write("a.csv", text.encode(codec)))
+                if expected:
+                    self.assertIn(expected, self.notes(out))
+                else:
+                    self.assertNotIn("Encoding", out)
+
+    def test_inspect_says_that_the_accents_may_be_broken(self):
+        names = ["Zulema Muñoz", "Núñez", "Eva", "Peña"]
+        rows = "telefono;nombre;zona\n" + "".join(f"60000000{n};{name};León\n" for n, name in enumerate(names, 1))
+        garbled = [[f"60000000{n}", name.encode("utf-8").decode("cp1252"), "LeÃ³n"] for n, name in enumerate(names, 1)]
+        lost = [
+            {"telefono": f"60000000{n}", "nombre": name.replace("ñ", "\uFFFD"), "zona": "Le\uFFFDn"}
+            for n, name in enumerate(names, 1)
+        ]
+        files = {
+            "of a Mac": ("a.csv", rows.encode("mac_roman")),
+            "of MS-DOS": ("a.csv", rows.encode("cp850")),
+            "garbled before": ("a.xlsx", workbook({"Hoja1": text_rows(["telefono", "nombre", "zona"], *garbled)})),
+            "lost before": ("a.json", json.dumps(lost)),
+        }
+        for name, (file, content) in files.items():
+            with self.subTest(name):
+                first = 1 if file.endswith(".json") else 2
+                _, out, _ = self.inspect(self.write(file, content))
+                self.assertIn('7 values, in "nombre" and "zona"', self.notes(out))
+                self.assertIn(f"rows {first}, {first + 1}, {first + 2} and {first + 3}", self.notes(out))
+                self.assertIn("accents", self.notes(out))
+                self.assert_no_secret(out)
+                self.assertNotIn("oz", out)
+
+    def test_these_accents_are_not_broken(self):
+        values = [
+            "Muñoz", "Col·legi", "O’Donnell", "D´Angelo", "Jean\u2010Luc", "Jean\u2011Luc", "Mun\u0303oz", "Mª José", "1º izq.",
+            "12 € al mes", "«Casa»", "Müller", "Łódź", "adiós… 😀",
+        ]
+        rows = [["telefono", "nombre"], *[["600000001", value] for value in values]]
+        _, out, _ = self.inspect(self.write("a.xlsx", workbook({"Hoja1": text_rows(*rows)})))
+        self.assertNotIn("accents", out)
 
     def test_two_columns_named_as_a_phone_need_an_answer(self):
         rows = [["600000001", "600000009"], ["", "600000009"], ["600000003", "600000009"]]
