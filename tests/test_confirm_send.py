@@ -144,9 +144,9 @@ class ConfirmSendTest(unittest.TestCase):
         self.assertIn("real SMS", reason)
         self.assertIn("SMS reales", reason)
 
-    def test_the_matcher_covers_both_shells(self):
+    def test_the_matcher_covers_every_tool_that_runs_a_command(self):
         hooks = json.loads((HOOKS / "hooks.json").read_text(encoding="utf-8"))
-        self.assertEqual([entry["matcher"] for entry in hooks["hooks"]["PreToolUse"]], ["Bash|PowerShell"])
+        self.assertEqual([entry["matcher"] for entry in hooks["hooks"]["PreToolUse"]], ["Bash|PowerShell|Monitor"])
 
 
 if __name__ == "__main__":
