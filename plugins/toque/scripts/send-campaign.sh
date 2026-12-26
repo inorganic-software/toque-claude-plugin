@@ -36,12 +36,12 @@ cut=
 
 say() { printf '%s\n' "$*" 2>/dev/null; } # nobody may be there to read it
 die() {
-  [ -n "$cut" ] || printf 'Error: %s\n' "$*" >&2 # whoever cut it knows why
+  [ -n "$cut" ] || printf 'Error: %s\n' "$*" >&3 # whoever cut it knows why
   exit 1
 }
 
 usage() {
-  printf 'Usage: send-campaign.sh DIR [--upload ID] [--again]\n' >&2
+  printf 'Usage: send-campaign.sh DIR [--upload ID] [--again]\n' >&3
   exit 1
 }
 
@@ -71,6 +71,11 @@ cleanup() {
   [ -z "$tmp" ] || rm -rf "$tmp"
 }
 trap cleanup EXIT
+# A signal ends the program that is running, and this script only takes note of it. Before the send, it ends when it
+# knows what it has to undo; after it, it has to mark how the send ended.
+trap 'cut=1' HUP INT PIPE TERM
+# Until the send, only this script speaks, and not the shell, which tells of each program that a signal ends.
+exec 3>&2 2>/dev/null
 
 while [ $# -gt 0 ]; do
   case $1 in
@@ -112,6 +117,7 @@ only() {
 
 # refuse_closed FILE WHAT: say what happened, by this sent.txt, to WHAT, and what --again would do.
 refuse_closed() {
+  [ -z "$cut" ] || exit 1 # they may not have been read whole
   job=$(marks "$1" | sed -En "s/^[!-~]* sent ($JOB_ID).*/\1/p" | tail -n 1)
   {
     say "Error: Nothing was sent now."
@@ -120,7 +126,7 @@ refuse_closed() {
       say "A send of $2 was cut or not confirmed, so its campaign may be running. Look for it with toque sms list"
     say "The campaigns are also in $DASHBOARD"
     say_again
-  } >&2
+  } >&3
   exit 1
 }
 
@@ -148,7 +154,8 @@ lock() {
 need() {
   [ -f "$dir/$1" ] && [ -r "$dir/$1" ] && [ -s "$dir/$1" ] ||
     die "$dir has no $1 that can be read, or it is empty. Nothing was sent."
-  size=$(($(wc -c <"$dir/$1")))
+  size=$(wc -c <"$dir/$1") || die "$dir/$1 cannot be read. Nothing was sent."
+  size=$((size)) # some put spaces before it
   [ "$size" -le "$2" ] || die "$dir/$1 has $size bytes, and toque takes $2 at most. Nothing was sent."
 }
 
@@ -166,10 +173,6 @@ real=$(cd -- "$dir" 2>/dev/null && pwd -P) && [ -r "$dir" ] ||
 case ${real##*/} in
   [Pp][Aa][Rr][Tt]-*) above=${real%/*} ;;
 esac
-
-# From here on a signal ends the program that is running, and this script only takes note of it. Before the send, it ends
-# when it knows what it has to undo; after it, it has to mark how the send ended.
-trap 'cut=1' HUP INT PIPE TERM
 
 # With the lock, no other program changes the folder until the mark is there.
 if [ -n "$above" ]; then
@@ -199,7 +202,7 @@ tmp=$(mktemp -d "${TMPDIR:-/tmp}/toque-send.XXXXXX" 2>/dev/null) ||
 
 if [ -n "$first" ]; then
   # With set -C only one run can make it.
-  (set -C && : >"$dir/sent.txt") 2>/dev/null ||
+  (trap '' HUP INT TERM && set -C && : >"$dir/sent.txt") 2>/dev/null ||
     die "$dir/sent.txt could not be made now: another program may have begun to send this campaign. Nothing was sent."
   undo=remove
 elif [ -n "$(marks "$dir/sent.txt" | tail -c 1)" ]; then
@@ -213,6 +216,7 @@ sync "$dir/sent.txt" 2>/dev/null || sync 2>/dev/null
 unlock
 [ -z "$cut" ] || exit 1
 undo=
+exec 2>&3 3>&-
 
 if [ -n "$upload" ]; then
   set -- --upload "$upload"

@@ -365,9 +365,9 @@ class TestSends(SendCase):
 
     @needs_posix
     def test_a_signal_before_the_send_leaves_the_folder_as_open_as_it_was(self):
-        # `mkdir` takes the lock, `date` is just before the mark, and the others are between the mark and toque.
+        # In their order: `mkdir` takes the lock, `date` is just before the mark, and then there are two before toque.
         waiting, go_on, mark = self.tmp / "waiting", self.tmp / "go-on", self.campaign / "sent.txt"
-        for tool in ("mkdir", "date", "sync", "rmdir"):
+        for tool in ("grep", "mkdir", "wc", "mktemp", "date", "sync", "rmdir"):
             real = shutil.which(tool)
             # Only the first call: the marks and the locks of the end need the tool too. The signal comes to `mkdir`
             # when its folder is made, and to the others before they do anything.
@@ -388,8 +388,8 @@ class TestSends(SendCase):
                         else:
                             process.send_signal(signal.SIGTERM)
                         go_on.touch()
-                        # It was cut: no program that ended with it is an error to tell.
-                        self.assertNotIn(b"Error: ", process.communicate(timeout=LONG)[0])
+                        # It was cut: there is no error to tell, nor has the shell one.
+                        self.assertEqual(process.communicate(timeout=LONG)[0], b"")
                         self.assertEqual(process.returncode, 1)
                         self.assertEqual(self.calls(), [])
                         steps = self.steps() if mark.exists() else []
@@ -398,6 +398,24 @@ class TestSends(SendCase):
                         self.assertEqual(self.send().returncode, 1 if args else 0)
                         self.log.unlink(missing_ok=True)
             self.write_tool(tool, f'exec "{real}" "$@"')
+
+    @needs_posix
+    def test_a_signal_while_the_marks_are_read_says_nothing_of_them(self):
+        waiting = self.tmp / "waiting"
+        for tool in ("tr", "grep"):  # `grep` reads the version too, before
+            with self.subTest(tool):
+                waiting.unlink(missing_ok=True)
+                self.write_steps("sending", "failed")
+                real = shutil.which(tool)
+                stops = f'case "{tool} $*" in tr* | *sending*) : >"{waiting}"; exec sleep {LONG} ;; esac'
+                self.write_tool(tool, f'{stops}\nexec "{real}" "$@"')
+                process = self.start(self.campaign)
+                wait_until(waiting.exists, tool)
+                os.killpg(process.pid, signal.SIGTERM)
+                self.assertEqual(process.communicate(timeout=LONG)[0], b"")
+                self.assertEqual(process.returncode, 1)
+                self.assertEqual(self.steps(), ["sending", "failed"])
+                self.write_tool(tool, f'exec "{real}" "$@"')
 
     @needs_posix
     def test_a_signal_for_the_script_alone_does_not_lose_the_job(self):
