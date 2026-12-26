@@ -72,7 +72,8 @@ class TestTheDocuments(unittest.TestCase):
             for code in codes(path):
                 if re.match(r"(claude|/plugin|/permissions|/reload-plugins)\b(?!/)", code):
                     with self.subTest(path.name, code=code):
-                        self.assertTrue(any(re.fullmatch(known, code) for known in CLAUDE_CODE))
+                        known = any(re.fullmatch(one, code) for one in CLAUDE_CODE)
+                        self.assertTrue(known, "CLAUDE_CODE, in this test, does not have this command: is it right?")
                         shown.add(code)
         for needed in (f"/plugin marketplace add {SOURCE}", f"/plugin install {ID}", f"claude plugin update {ID}",
                        f"claude plugin uninstall {ID}"):  # fmt: skip
@@ -163,7 +164,24 @@ class TestTheTwoReadmes(unittest.TestCase):
                 ):  # fmt: skip
                     for rule in allowed:
                         self.assertFalse(fnmatch.fnmatchcase(command, rule.split("(", 1)[1][:-1]), rule)
-                self.assertIn("`send-campaign.sh`", read(path))
+
+    def test_what_sends_is_never_to_be_allowed(self):
+        for path, sentence in ((ENGLISH, "**Never allow `send-campaign.sh`**"),
+                               (SPANISH, "**No permitas nunca `send-campaign.sh`**")):  # fmt: skip
+            with self.subTest(path.name):
+                self.assertIn(sentence, read(path))
+                self.assertEqual(read(path).count("send-campaign.sh"), 1)
+
+    def test_what_the_hook_does_not_see_is_said_everywhere(self):
+        for path, words in (
+            (ENGLISH, ("inside a script or a program of yours", "Windows without Git for Windows")),
+            (SPANISH, ("dentro de un script o de un programa tuyo", "Windows sin Git for Windows")),
+            (SHORT, ("inside a script or a program of yours", "Windows without Git for Windows")),
+            (SECURITY, ("inside a script or a program of yours", "Windows without Git for Windows")),
+        ):
+            for word in words:
+                with self.subTest(path.name, word=word):
+                    self.assertIn(word, " ".join(read(path).split()))
 
     def test_the_question_is_the_one_of_the_hook(self):
         hook = read(PLUGIN / "hooks/confirm-send.sh")

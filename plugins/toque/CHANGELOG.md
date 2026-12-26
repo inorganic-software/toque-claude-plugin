@@ -8,8 +8,10 @@
   and says what it costs before you decide. It works with the names of the columns and the counts of your list, and not
   with the data of your customers. It also follows a campaign, stops it, and does not repeat one that may have gone out.
 - `/toque:integrate`: SMS from your own code with the API, or from a script or CI with the `toque` command, with tests
-  against a stand-in for the API, and with what is needed not to send the same SMS twice.
-- Claude Code asks you before a command that sends an SMS. It does not see a send inside a script or a program of yours.
+  against a stand-in for the API. In your code each message has a key, so that a request that is made again does not
+  send a second SMS.
+- Claude Code asks you before a command that sends an SMS, and before a `toque` command that has another address or
+  another key, or that shows your customers' messages. It does not see a send inside a script or a program of yours.
 - It needs Claude Code 2.1.211 or later and, for campaigns, Python 3.9 or later and `toque` 0.6.1 or later.
 
 ## 0.1.0 (2026-12-26)

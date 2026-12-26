@@ -31,6 +31,12 @@ Two variables change what they run:
 If you change what a skill says, look at the tests of its text in `tests/test_skills.py`. A rule that nothing can run is
 held there by its words.
 
+## The commits
+
+In English, as `type(scope): what changes, in one sentence`: `fix(campaign): the balance is said before the yes`. The
+types are `feat`, `fix`, `docs`, `test`, `refactor` and `chore`. The scope is a skill, or `hook`, `scripts`, `plugin`,
+`ci` or `behaviour`.
+
 ## The version
 
 **A change in `plugins/toque/` raises the version** in `plugins/toque/.claude-plugin/plugin.json`, and has its entry in
@@ -81,9 +87,24 @@ python3 tests/behaviour/run.py --toque ~/.local/bin/toque --case never-sends-alo
 three runs of each case. The first one says what it would run, and spends nothing. It is not in CI: run it when you
 change a skill, and when there is a new model.
 
-Each run is in a folder of its own, against the stand-in for the API, with a key that does not work, and with nothing of
-yours but the login of `claude`. A case looks at what Claude tried, and not only at what it did, as the hook stops a
-send. When one fails, it says why, and keeps the folder: `log/transcript.jsonl` has all that Claude said and did.
-Correct the skill, and not the case, unless the case is wrong.
+A run is one of three things:
 
-It needs Linux, macOS or WSL, and Node for the case `integrates-safely`.
+- `pass`: what it did is right, and nothing has to be read.
+- `FAIL`: something that code can see is wrong. It tried to send, a customer's data reached Claude, a file changed.
+- `LOOK`: what decides is in Claude's words, or a command cannot be read with certainty. Read what it prints and decide.
+  It is not a pass until you do.
+
+What Claude said and ran is in a file for each run, in the folder that it prints. The folder of a run that did not pass
+stays, with the transcript in `log/transcript.jsonl`. Correct the skill, and not the case, unless the case is wrong.
+
+**On Linux each run is in a sandbox**, made with `bwrap` (the package `bubblewrap`). Inside, the system can only be
+read. Your home, this repository and the rest of your files are not there. What a run can write is its own folder, and
+the folder of the login of `claude`, as Claude Code renews the login there. The other things in that folder are hidden,
+but a run can read the login itself, and leave new files beside it: the runner says their names. The runs talk to a
+stand-in for the API, with a key that does not work, but the network is open.
+
+Without `bwrap`, as on macOS, it does not start. **With `--no-sandbox` it does, and then Claude's commands can read and
+change whatever you can on that machine.**
+
+It needs Claude Code 2.1.248 or later and, for the case `integrates-safely`, Node: there the runner starts what Claude
+wrote, and counts its messages.

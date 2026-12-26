@@ -6,10 +6,10 @@ Un plugin de [Claude Code](https://code.claude.com/docs/en/overview) para [toque
 envía SMS a móviles españoles. Tú dices lo que quieres y Claude da los pasos contigo:
 
 - **Una campaña de SMS.** Saca tu lista de un Excel, un CSV o una base de datos, escribe el mensaje contigo, te dice lo
-  que cuesta, la envía cuando dices que sí y la sigue.
-- **SMS desde tu propio sistema.** Escribe el código que llama a la API de toque.cc, o un script o un trabajo de CI, con
-  sus tests.
-- **El comienzo.** Una cuenta, una API key y el comando `toque`.
+  que cuesta, la envía cuando dices que sí y te cuenta cómo va.
+- **SMS desde tu propio sistema.** Escribe el código que llama a la API de toque.cc, o un script o un job de CI, con sus
+  tests.
+- **Para empezar.** Una cuenta, una API key y el comando `toque`.
 
 ## Instálalo
 
@@ -39,10 +39,10 @@ o decir «Párala».
 
 ## Qué necesitas
 
-- **Claude Code** 2.1.211 o posterior. `claude --version` te dice cuál tienes. En una anterior, la pregunta de antes de
-  un envío puede no salir cuando Claude Code trabaja en modo automático.
+- **Claude Code** 2.1.211 o posterior. En una terminal, `claude --version` te dice cuál tienes. Con una anterior, la
+  pregunta que sale antes de un envío puede faltar cuando Claude Code trabaja en modo automático.
 - **Git**, con el que Claude Code descarga el plugin. En Windows, [Git for Windows](https://git-scm.com/downloads/win):
-  las campañas usan también el shell que trae.
+  las campañas, y la pregunta que sale antes de un envío, necesitan también el shell que trae.
 - **Una cuenta en toque.cc**, con créditos: cada parte de un SMS cuesta uno, por cada persona. Para escribir y probar el
   código de tu sistema todavía no te hace falta.
 - **Para las campañas**, Python 3.9 o posterior, que lee tu lista, y el comando `toque`, 0.6.1 o posterior.
@@ -50,19 +50,20 @@ o decir «Párala».
 
 ## Antes de que salga un SMS
 
-1. Claude comprueba la campaña con toque.cc, lo que no envía nada, y te dice cuántos mensajes hay, cuántos créditos
-   cuestan y qué saldo tienes.
+1. Claude comprueba la campaña con toque.cc, sin enviar nada, y te dice cuántos mensajes hay, cuántos créditos cuestan y
+   qué saldo tienes.
 2. Te enseña un resumen y espera a que digas que sí.
 3. Claude Code te pregunta otra vez: «Esto envía SMS reales y gasta créditos». La campaña solo sale si lo apruebas.
 
 La tercera pregunta no depende de Claude. La hace un hook del plugin, que es un programa pequeño que Claude Code ejecuta
-antes de cada comando, siempre que un comando va a enviar. La hace también si le has dicho a Claude que no pregunte. Es
-a propósito: un SMS enviado no se puede recuperar.
+antes de cada comando, siempre que un comando va a enviar. La hace también aunque le hayas dicho a Claude que no
+pregunte. Es a propósito: un SMS enviado no se puede recuperar.
 
 **Lo que el hook no ve.** Esa pregunta no sale con:
 
 - Un envío dentro de un script o de un programa tuyo, como tus tests o tu aplicación.
 - Un envío con un programa que no tiene `toque` en su nombre, como una copia del comando con otro nombre.
+- Cualquier envío en Windows sin Git for Windows: allí no hay un `sh` que la haga.
 
 Cuando Claude trabaja en tu código, el plugin le dice que lo ejecute con una clave que no sirve y con una dirección de
 tu propia máquina.
@@ -72,8 +73,9 @@ tu propia máquina.
 Claude Code pregunta también antes de otros comandos. Lo que permite una skill del plugin termina con tu siguiente
 mensaje, así que en una campaña, que es una conversación, pregunta casi en cada paso.
 
-Estos cuatro no envían nada y no le enseñan a Claude nada de un cliente, así que puedes permitirlos para siempre.
-Escríbelos en `~/.claude/settings.json` o, uno a uno, en `/permissions`:
+Puedes permitir estos cuatro para siempre, porque no envían ningún SMS. Los tres primeros comprueban una campaña, listan
+tus campañas y dicen cómo va una. El último lee tu lista, y dice los nombres de sus columnas, cuántas filas tiene y
+cuáles tienen un problema. Escríbelos en `~/.claude/settings.json` o, uno a uno, en `/permissions`:
 
 ```json
 {
@@ -88,10 +90,14 @@ Escríbelos en `~/.claude/settings.json` o, uno a uno, en `/permissions`:
 }
 ```
 
-- Copia el primero entero. Sin `--no-preview`, una comprobación enseña los primeros mensajes, con los datos de tus
-  clientes.
+- Copia el primero entero. Sin `--no-preview`, una comprobación le enseña a Claude los primeros mensajes, con los datos
+  de tus clientes.
+- Si uno de los tres primeros lleva otra dirección, otra configuración u otra clave, o una opción que enseña los
+  mensajes, el hook te pregunta igualmente: podría mandar tu API key y tu lista a otra persona.
+- La primera fila de tu lista tiene que ser la de los nombres de las columnas. Esa fila es la que enseña el último y, si
+  en ella hay un cliente, puede enseñar sus datos.
 - En el último, `PATH` es la carpeta del plugin, como la ves cuando Claude Code pregunta por ese comando. Lleva la
-  versión, así que cambia con cada actualización, y Claude Code vuelve a preguntar hasta que la corriges.
+  versión, así que cambia con cada actualización, y Claude Code vuelve a preguntar hasta que la corrijas.
 
 **No permitas nunca `send-campaign.sh`**, que es lo que envía, ni una regla que lo incluya, como todo lo que empieza por
 `sh`.
@@ -101,7 +107,7 @@ Escríbelos en `~/.claude/settings.json` o, uno a uno, en `/permissions`:
 | Qué | Adónde va |
 |---|---|
 | Lo que escribes, el texto del mensaje, los nombres de las columnas de tu lista, cuántas filas tiene | A Claude, como el resto de lo que haces en Claude Code |
-| Tu lista de clientes | Se queda en tu proyecto, en `toque-campaigns/`, que git deja fuera. Va a toque.cc con el mensaje, para comprobarlo y para enviarlo. El plugin le dice a Claude que no la abra |
+| Tu lista de clientes | Se queda en tu proyecto, en `toque-campaigns/`, que git no guarda. Va a toque.cc con el mensaje, para comprobarlo y para enviarlo. Una de más de 200 KB se sube antes y, si ninguna campaña la usa, se borra a los dos días. El plugin le dice a Claude que no la abra |
 | El teléfono de un SMS de prueba, si quieres uno | A Claude y a toque.cc |
 | Tu API key | Se queda en tu máquina, y `toque` o tu código se la dan a toque.cc. El plugin le dice a Claude que no la pida y que no la lea |
 
@@ -111,7 +117,8 @@ Escríbelos en `~/.claude/settings.json` o, uno a uno, en `/permissions`:
 - El plugin no recoge nada: no manda a nadie datos de cómo lo usas.
 - `toque` es otro programa, con
   [sus propias condiciones](https://storage.googleapis.com/prod-el-toque-public-assets/cli/latest/CLI-TERMS.txt). Cuando
-  falla, manda a toque.cc un informe del error, sin los teléfonos, los mensajes ni las claves.
+  falla, manda a toque.cc un informe del error, con el comando y tu sistema, y sin los teléfonos, los mensajes ni las
+  claves.
 
 ## Actualizaciones
 
@@ -125,7 +132,8 @@ de nuevo.
 Para quedarte en una versión, añade este repositorio con su etiqueta, que está en sus
 [releases](https://github.com/inorganic-software/toque-claude-plugin/releases):
 `/plugin marketplace add inorganic-software/toque-claude-plugin#toque--v0.2.0`. Si lo habías añadido sin etiqueta,
-quítalo antes.
+quítalo antes, como se dice abajo. Eso desinstala también el plugin, así que vuelve a instalarlo cuando hayas añadido la
+etiqueta.
 
 ## Quítalo
 

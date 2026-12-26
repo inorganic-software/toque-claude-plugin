@@ -9,7 +9,7 @@ service that sends SMS to Spanish mobiles. You say what you want, and Claude doe
   you what it costs, sends it when you say yes, and follows it.
 - **SMS from your own system.** It writes the code that calls the API of toque.cc, or a script or a CI job, with its
   tests.
-- **The start.** An account, an API key, and the `toque` command.
+- **Getting started.** An account, an API key, and the `toque` command.
 
 ## Install it
 
@@ -39,10 +39,11 @@ going?", or say "Stop it".
 
 ## What you need
 
-- **Claude Code** 2.1.211 or later. `claude --version` tells you which one you have. In an earlier one, the question
-  before a send may not come when Claude Code works in auto mode.
+- **Claude Code** 2.1.211 or later. In a terminal, `claude --version` tells you which one you have. In an earlier one,
+  the question before a send may not come when Claude Code works in auto mode.
 - **Git**, which Claude Code uses to download the plugin. On Windows,
-  [Git for Windows](https://git-scm.com/downloads/win): campaigns also use the shell that comes with it.
+  [Git for Windows](https://git-scm.com/downloads/win): campaigns, and the question before a send, also need the shell
+  that comes with it.
 - **An account at toque.cc**, with credits: each part of an SMS costs one, for each person. To write and test the code
   of your system you do not need it yet.
 - **For campaigns**, Python 3.9 or later, which reads your list, and the `toque` command, 0.6.1 or later. `/toque:setup`
@@ -64,6 +65,7 @@ purpose: an SMS that was sent cannot be taken back.
 
 - A send inside a script or a program of yours, such as your tests or your application.
 - A send with a program whose name does not have `toque` in it, such as a copy of the command with another name.
+- Any send on Windows without Git for Windows: there is no `sh` there to ask it.
 
 When Claude works on your code, the plugin tells it to run that code with a key that does not work and an address of
 your own machine.
@@ -73,8 +75,9 @@ your own machine.
 Claude Code also asks before other commands. What a skill of the plugin allows ends with your next message, so in a
 campaign, which is a conversation, it asks at almost every step.
 
-These four send nothing, and show Claude nothing of a customer, so you can allow them for good. Write them in
-`~/.claude/settings.json` or, one by one, in `/permissions`:
+You can allow these four for good, as they send no SMS. The first three check a campaign, list your campaigns and say
+how one is going. The last one reads your list, and says the names of its columns, how many rows it has and which ones
+have a problem. Write them in `~/.claude/settings.json` or, one by one, in `/permissions`:
 
 ```json
 {
@@ -89,7 +92,11 @@ These four send nothing, and show Claude nothing of a customer, so you can allow
 }
 ```
 
-- Copy the first one whole. Without `--no-preview`, a check shows the first messages, with your customers' data.
+- Copy the first one whole. Without `--no-preview`, a check shows Claude the first messages, with your customers' data.
+- If one of the first three has another address, another configuration or another key, or an option that shows the
+  messages, the hook asks you all the same: it could send your API key and your list to somebody else.
+- The first row of your list has to be the names of its columns. That row is what the last one shows, and with a
+  customer in it, it can show their data.
 - In the last one, `PATH` is the folder of the plugin, as you see it when Claude Code asks about that command. It has
   the version in it, so it changes with each update, and Claude Code asks again until you correct it.
 
@@ -101,7 +108,7 @@ These four send nothing, and show Claude nothing of a customer, so you can allow
 | What | Where it goes |
 |---|---|
 | What you write, the text of the message, the names of the columns of your list, how many rows it has | To Claude, as the rest of what you do in Claude Code |
-| Your list of customers | It stays in your project, in `toque-campaigns/`, which git leaves out. It goes to toque.cc with the message, to check it and to send it. The plugin tells Claude not to open it |
+| Your list of customers | It stays in your project, in `toque-campaigns/`, which git leaves out. It goes to toque.cc with the message, to check it and to send it. One of over 200 KB is uploaded before that and, if no campaign uses it, deleted two days after. The plugin tells Claude not to open it |
 | The phone for a test SMS, if you want one | To Claude and to toque.cc |
 | Your API key | It stays on your machine, and `toque` or your code gives it to toque.cc. The plugin tells Claude not to ask for it and not to read it |
 
@@ -111,7 +118,8 @@ These four send nothing, and show Claude nothing of a customer, so you can allow
 - The plugin collects nothing: it sends nobody any data on how you use it.
 - `toque` is another program, with
   [terms of its own](https://storage.googleapis.com/prod-el-toque-public-assets/cli/latest/CLI-TERMS.txt). When it
-  fails, it sends toque.cc a report of the error, with the phones, the messages and the keys taken out.
+  fails, it sends toque.cc a report of the error, with the command and your system in it, and with the phones, the
+  messages and the keys taken out.
 
 ## Updates
 
@@ -124,7 +132,7 @@ or type `/reload-plugins`. The [changelog](plugins/toque/CHANGELOG.md) says what
 To stay on one version, add this repository with its tag, which is in its
 [releases](https://github.com/inorganic-software/toque-claude-plugin/releases):
 `/plugin marketplace add inorganic-software/toque-claude-plugin#toque--v0.2.0`. If you had added it without a tag,
-remove it first.
+remove it first, as below. That uninstalls the plugin too, so install it again after you add the tag.
 
 ## Remove it
 

@@ -5,12 +5,14 @@ A plugin for Claude Code that works with [toque.cc](https://toque.cc), a service
 - `/toque:setup`: an account, an API key and the `toque` command. The key does not pass through the conversation.
 - `/toque:campaign`: an SMS campaign, from a list in Excel, CSV or a database to its last message. Claude does not need
   to see your customers' data, and the plugin tells it not to.
-- `/toque:integrate`: SMS from your own code, a script or CI, without sending the same one twice.
+- `/toque:integrate`: SMS from your own code, a script or CI. In your code each message has a key, so that a request
+  that is made again does not send a second one.
 
 You can also say it in your own words, in your language: "Set up toque", "Manda un SMS a los clientes de pedidos.xlsx".
 
 Before a command sends an SMS, Claude Code asks you: "This sends real SMS and spends credits". A hook of the plugin does
-it, and not Claude. It does not see a send inside a script or a program of yours.
+it, and not Claude. It does not see a send inside a script or a program of yours, and it does not run on Windows without
+Git for Windows.
 
 Install it with:
 
