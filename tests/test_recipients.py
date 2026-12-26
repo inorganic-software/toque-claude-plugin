@@ -475,6 +475,26 @@ class WorkbookTest(RecipientsTest):
         rows = text_rows(["telefono"], ["600000001"]).replace('<row r="1">', '<row r="1" hidden="1">')
         self.assertEqual(self.read("a.xlsx", workbook({"Hoja1": rows})).hidden, frozenset())
 
+    def test_a_row_with_only_an_error_of_excel_is_a_customer(self):
+        rows = text_rows(["movil", "nombre"], ["600000001", "Eva"]) + (
+            '<row r="3"><c r="A3" t="e"><v>#N/A</v></c></row><row r="4"><c r="A4" s="1"/></row>'
+            '<row r="5"><c r="B5" t="str"><f>""</f><v></v></c></row>'
+            '<row r="6"><c r="A6"><v>600000002</v></c><c r="D6" t="e"><f>1/0</f><v>#DIV/0!</v></c></row>'
+        )
+        table = self.read("a.xlsx", workbook({"Hoja1": rows}))
+        self.assertEqual(table.headers, ["movil", "nombre", "", ""])
+        self.assertEqual(
+            table.rows, [(2, ["600000001", "Eva", "", ""]), (3, [""] * 4), (6, ["600000002", "", "", ""])]
+        )
+        self.assertEqual(table.errors, {3: [0], 6: [3]})
+        # The ones above the first customer are of nobody.
+        rows = '<row r="1"><c r="B1" t="e"><v>#REF!</v></c></row>' + (
+            '<row r="2"><c r="A2" t="inlineStr"><is><t>movil</t></is></c><c r="B2" t="e"><v>#REF!</v></c></row>'
+            '<row r="3"><c r="A3"><v>600000001</v></c></row>'
+        )
+        table = self.read("a.xlsx", workbook({"Hoja1": rows}))
+        self.assertEqual((table.headers, table.rows, table.errors), (["movil"], [(3, ["600000001"])], {}))
+
     def test_two_sheets_with_the_same_name_to_the_eye(self):
         sheet = ONE_SHEET["Hoja1"]
         content = workbook({"Bajas": sheet, "Clientes": sheet, "Clientes ": sheet})
@@ -993,6 +1013,17 @@ class InspectTest(RecipientsTest):
         _, out, _ = self.inspect(self.write("a.xlsx", workbook({"Hoja1": rows})))
         self.assertNotIn("hidden", out)
 
+    def test_inspect_says_the_errors_of_excel(self):
+        rows = text_rows(["telefono", "saldo", "zona"], ["600000001", "8264,19", "x"]) + (
+            '<row r="3"><c r="A3" t="e"><v>#N/A</v></c></row>'
+            '<row r="4"><c r="A4"><v>600000002</v></c><c r="B4" t="e"><v>#REF!</v></c></row>'
+        )
+        _, out, _ = self.inspect(self.write("a.xlsx", workbook({"Hoja1": rows})))
+        self.assertIn('errors of Excel, such as #N/A: 2, in "telefono" and "saldo", rows 3 and 4', self.notes(out))
+        self.assertIn("Rows: 3,", out)
+        self.assertIn("2 of 3 rows", self.line(out, "telefono"))
+        self.assertNotIn("#N/A", self.inspect(self.write("a.xlsx", workbook(ONE_SHEET)))[1])
+
     def test_every_warning_at_once_says_no_value(self):
         headers = ["movil", "telefono", "nombre", "Nombre", "nota", "nota", "saldo", "", "2pedido"]
         cells = ["600000001", "+34 600 00 00 02", "Zulema", "MuÃ±oz Quintanilla", "xq7391", "no tiene"]
@@ -1376,6 +1407,13 @@ class BuildTest(CampaignTest):
         self.assertIn("rounded_by_a_spreadsheet: 2, rows 6 and 7", out)
         self.assertRegex(out, "2 of the accepted rows .* rows 5 and 9")  # the repeated ones
         self.assert_no_secret(out)
+
+    def test_a_phone_that_is_an_error_of_excel_is_rejected(self):
+        error = '<row r="{0}"><c r="A{0}" t="e"><v>#N/A</v></c></row>'
+        content = workbook({"Hoja1": text_rows(["movil"], ["600000001"]) + error.format(3) + error.format(4)})
+        out = self.build("a.xlsx", content, "--phone", "movil")
+        self.assertIn("1 accepted + 2 rejected + 0 skipped = 3 ", out)
+        self.assertEqual(self.table("rejected.csv"), [["row", "reason"], ["3", "empty"], ["4", "empty"]])
 
     def test_all_rejected_is_an_error(self):
         self.build("a.csv", "movil\n600000001\n", "--phone", "movil")

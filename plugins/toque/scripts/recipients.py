@@ -48,10 +48,11 @@ class Table(NamedTuple):
     encoding: str | None = None  # of a text, when it is not UTF-8
     hidden: frozenset[int] = frozenset()  # the numbers of the rows that the sheet hides, also with a filter
     partial: frozenset[int] = frozenset()  # the columns, from 0, that the sheet shows with more, or in another way
+    errors: dict[int, list[int]] = {}  # the columns that have an error of Excel, by the number of the row
 
 
 def read_table(path: Path, sheet: str | None = None) -> Table:
-    """The rows of a file that have a value, all as long as the headers.
+    """The rows of a file that have a value, all as long as the headers. An error of Excel is one, and is read as empty.
 
     The number of a row is the one a spreadsheet shows; in JSON, the object's place in the file. `sheet` is for a
     workbook: without it, the first sheet that is not hidden.
@@ -181,13 +182,15 @@ def _table(
     sheet: str | None = None,
     sheets: Iterable[str] = (),
     delimited: bool = False,
+    errors: dict[int, list[int]] = {},  # it can grow while the rows are read
 ) -> Table:
     sheets = list(sheets)
     where = "the file" if sheet is None else f'the sheet "{sheet}"'
     kept: list[tuple[int, list[str]]] = []
     width = _used_width(headers)
     for number, cells in rows:
-        cells = cells[:_used_width(cells)]
+        # A row with only a `#N/A` is a customer too, and has to be in the count.
+        cells = cells[:max([_used_width(cells), *(column + 1 for column in errors.get(number, ()))])]
         if cells:
             kept.append((number, cells))
             width = max(width, len(cells))
@@ -582,11 +585,13 @@ def _table_of_sheet(book: _Workbook, wanted: str | None) -> Table:
         shared = [_rich_text(item) for item in book.elements(parts["sharedStrings"], "si")]
     formats = _cell_formats(book.root(parts["styles"])) if "styles" in parts else []
     cells = _Cells(shared, formats, epoch)
-    table = _table(*_split_header(cells.rows(book.elements(chosen[0], "row"))), sheet=name, sheets=names)
+    header, rows = _split_header(cells.rows(book.elements(chosen[0], "row")))
+    table = _table(header, rows, sheet=name, sheets=names, errors=cells.errors)
     numbers = [number for number, _ in table.rows]
     return table._replace(
         hidden=frozenset(cells.hidden.intersection(numbers)),
         partial=frozenset(column for column, last in cells.partial.items() if last >= numbers[0]),
+        errors={number: cells.errors[number] for number in numbers if number in cells.errors},
     )
 
 
@@ -614,6 +619,7 @@ class _Cells:
         self._formats = formats
         self._epoch = epoch
         self.hidden: set[int] = set()
+        self.errors: dict[int, list[int]] = {}
         self.partial: dict[int, int] = {}  # a column that the sheet shows in another way, and its last such row
 
     def rows(self, elements: Iterable[ElementTree.Element]) -> Iterator[tuple[int, list[str]]]:
@@ -630,11 +636,14 @@ class _Cells:
                     continue
                 column = _column_index(cell.get("r")) if cell.get("r") else column + 1
                 value, more = self._read(cell, f"{_column_letters(column)}{number}")
-                if value:
-                    cells += [""] * (column + 1 - len(cells))
-                    cells[column] = value
-                    if more:
-                        self.partial[column] = number
+                if cell.get("t") == "e":
+                    self.errors.setdefault(number, []).append(column)
+                elif not value:
+                    continue
+                cells += [""] * (column + 1 - len(cells))
+                cells[column] = value
+                if more:
+                    self.partial[column] = number
             yield number, cells
 
     def _read(self, cell: ElementTree.Element, place: str) -> tuple[str, bool]:
@@ -1146,6 +1155,7 @@ def _describe(table: Table) -> list[str]:
     lines = [*_source_lines(table), f"Rows: {len(table.rows)}, without the headers"]
     lines += _to_check([
         *_phone_notes(table.headers, mobiles, candidates, phone),
+        *_error_notes(table),
         *_value_notes(table, phone),
         *_header_notes(table.headers, values, free_names),
     ])
@@ -1283,6 +1293,17 @@ def _value_notes(table: Table, phone: int | None) -> list[str]:
             "or the name of a month: here a number is alone and a date is dd/mm/yyyy, so write the rest in the message"
         )
     return notes
+
+
+def _error_notes(table: Table) -> list[str]:
+    columns = [column for columns in table.errors.values() for column in columns]
+    if not columns:
+        return []
+    return [
+        f"errors of Excel, such as #N/A: {len(columns)}, in {_columns_text(table.headers, sorted(set(columns)))}, "
+        f"{_rows_text(list(table.errors))}. They are read as empty, and a message would have a hole there: correct "
+        "them in the file"
+    ]
 
 
 def _header_notes(headers: list[str], values: list[list[str]], free_names: dict[int, str]) -> list[str]:
