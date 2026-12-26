@@ -1012,10 +1012,29 @@ def _csv_bytes(rows: Iterable[Iterable[object]]) -> bytes:
     return text.getvalue().encode("utf-8")
 
 
+def _leaves_all_out(folder: Path) -> bool:
+    """Whether the `.gitignore` of a folder has git leave out everything in it. Git does not obey one that is a link."""
+    ignore = folder / ".gitignore"
+    if ignore.is_symlink() or not ignore.is_file():
+        return False
+    lines = _read_bytes(ignore).decode("utf-8", "replace").split("\n")
+    rules = {re.sub(r" *\r?\Z", "", line) for line in lines if not line.startswith("#")} - {""}
+    return "*" in rules and rules <= {"*", "!.gitignore"}
+
+
 def _need_folder(folder: Path) -> None:
-    """It is not made here: with an error in its path, the data would be where git does not leave it out."""
+    """The data goes only in a folder inside the one of `init`: git would see it in any other, or in one made here."""
     if not folder.is_dir():
         raise SourceError(f'there is no folder "{_one_line(str(folder))}": make the one of a campaign with init')
+    place = folder.resolve()
+    while not (place / ".git").exists() and place != place.parent:  # git reads nothing above a repository
+        place = place.parent
+        if _leaves_all_out(place):
+            return
+    raise SourceError(
+        f'"{_one_line(str(folder))}" is not inside a folder that git leaves out whole: make the one of a campaign with '
+        "init"
+    )
 
 
 def _named_as_parts(folder: Path) -> list[Path]:
@@ -1113,19 +1132,14 @@ def _cut(data: bytes, max_bytes: int) -> tuple[list[bytes], list[int]]:
 def _make_root(root: Path) -> None:
     """The folder of all the campaigns, which git leaves out whole. One with other things is not made into it."""
     root.mkdir(mode=0o700, exist_ok=True)
-    ignore = root / ".gitignore"
-    if ignore.exists():
-        lines = _read_bytes(ignore).decode("utf-8", "replace").splitlines()
-        rules = {line.strip() for line in lines if line.strip() and not line.startswith("#")}
-        if "*" in rules and rules <= {"*", "!.gitignore"}:
-            return
-    elif not any(root.iterdir()):
-        _write_files(root, {ignore.name: b"*\n"})
+    if _leaves_all_out(root):
         return
-    raise SourceError(
-        f'"{_one_line(str(root))}" has other things, and git does not leave them out: give a folder only for campaigns '
-        "with --root, or put in this one a .gitignore with only a *"
-    )
+    if any(root.iterdir()):
+        raise SourceError(
+            f'"{_one_line(str(root))}" has other things, and git does not leave them out: give a folder only for '
+            "campaigns with --root, or put in this one a .gitignore with only a *"
+        )
+    _write_files(root, {".gitignore": b"*\n"})
 
 
 # --- What inspect says ---

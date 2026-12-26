@@ -1185,8 +1185,9 @@ class InspectTest(RecipientsTest):
 
     def test_an_error_nobody_expected_says_no_value(self):
         path = self.write("a.csv", "telefono\n600000001\n")
+        folder = Path(self.run_script("init", "enero", "--root", self.dir / "campaigns")[1].rstrip("\r\n"))
         with mock.patch.object(recipients, "read_table", side_effect=ValueError("Zulema\n600000001")):
-            for options in (["inspect", path], ["build", path, "--phone", "telefono", "--out", self.dir]):
+            for options in (["inspect", path], ["build", path, "--phone", "telefono", "--out", folder]):
                 code, out, err = self.run_here(*options)
                 self.assertEqual((code, out), (1, ""))
                 self.assertRegex(err, r"\Aerror: [^\n]*ValueError[^\n]* line [1-9][0-9]*\n\Z")
@@ -1249,6 +1250,7 @@ class InitTest(RecipientsTest):
             "a project": {"index.html": "x"},
             "a project with rules of its own": {".gitignore": "node_modules\n"},
             "rules that let a list in": {".gitignore": "*\n!*.csv\n"},
+            "a rule that git does not read as everything": {".gitignore": " *\n"},
         }.items():
             with self.subTest(name):
                 root = self.dir / name
@@ -1259,6 +1261,34 @@ class InitTest(RecipientsTest):
                 self.assertEqual((code, out), (1, ""))
                 self.assertIn("--root", err)
                 self.assertEqual({path.name: path.read_text(encoding="utf-8") for path in root.iterdir()}, files)
+
+    @unittest.skipIf(os.name == "nt", "a link needs permissions in Windows")
+    def test_a_link_is_not_the_rules_of_git(self):
+        (self.dir / "rules").write_bytes(b"*\n")
+        root = self.dir / "campaigns"
+        (root / "enero").mkdir(parents=True)
+        (root / ".gitignore").symlink_to(self.dir / "rules")
+        self.assertIn("--root", self.init("rebajas", "campaigns")[2])
+        source = self.write("a.csv", "movil\n600000001\n")
+        code, _, err = self.run_script("build", source, "--phone", "movil", "--out", root / "enero")
+        self.assertEqual(code, 1)
+        self.assertIn("init", err)
+
+    def test_what_git_reads_as_everything(self):
+        def git(*args):
+            return subprocess.run(["git", *args], cwd=self.dir, capture_output=True).stdout.decode("utf-8")
+
+        git("init", "-q")
+        (self.dir / "enero").mkdir()
+        (self.dir / "enero/recipients.csv").write_text("x", encoding="utf-8")
+        for rules, everything in {
+            b"*\n": True, b"*": True, b"*  \r\n": True, b"# data\n\n*\n!.gitignore\n": True,
+            b" *\n": False, b"*\t\n": False, b"*\x0c\n": False, b"*\r\r\n": False, b"#*\n": False, b"\n": False, b"*\n!*/\n!recipients.csv\n": False,
+        }.items():
+            with self.subTest(rules):
+                (self.dir / ".gitignore").write_bytes(rules)
+                self.assertEqual("enero" not in git("status", "--porcelain"), everything)
+                self.assertEqual(recipients._leaves_all_out(self.dir), everything)
 
     def test_init_takes_a_folder_that_git_leaves_out(self):
         (self.dir / "empty").mkdir()
@@ -1283,8 +1313,9 @@ class CampaignTest(RecipientsTest):
 
     def setUp(self):
         super().setUp()
-        self.out = self.dir / "campaña de enero"
-        self.out.mkdir()
+        self.out = self.dir / "campaigns/campaña de enero"
+        self.out.mkdir(parents=True)
+        (self.dir / "campaigns/.gitignore").write_bytes(b"*\n")
 
     def build(self, name, content, *options):
         """Run `build`, that has to go well, and return what it says."""
@@ -1568,13 +1599,32 @@ class BuildTest(CampaignTest):
         self.assertIn("rejected.csv", err)
         self.assertEqual(files_in(self.dir), before)
 
+    def test_the_data_goes_only_where_git_leaves_it_out(self):
+        source = self.write("a.csv", "movil\n600000001\n")
+        project = self.dir / "project"
+        (project / "src").mkdir(parents=True)
+        (project / ".gitignore").write_bytes(b"node_modules\n")
+        for folder in (project, project / "src", self.dir / "campaigns"):  # the last one is not a campaign's
+            with self.subTest(folder.name):
+                (folder / "recipients.csv").write_bytes(b"phone\n600000001\n")
+                self.assertIn("init", self.refuses("build", source, "--phone", "movil", "--out", folder))
+                self.assertIn("init", self.refuses("split", folder))
+        (project / ".git").mkdir()
+        (self.dir / ".gitignore").write_bytes(b"*\n")  # git does not read the one above a repository
+        self.assertIn("init", self.refuses("build", source, "--phone", "movil", "--out", project / "src"))
+        (self.out / "test-1").mkdir()
+        for folder in (self.out, self.out / "test-1"):
+            self.assertEqual(self.run_script("build", source, "--phone", "movil", "--out", folder)[0], 0)
+        (self.out / ".git").mkdir()
+        self.assertIn("init", self.refuses("build", source, "--phone", "movil", "--out", self.out))
+
     def test_build_makes_no_folder(self):
         # With an error in its path, the data would be out of the folder that git leaves out.
         source = self.write("a.csv", "movil\n600000001\n")
         err = self.refuses("build", source, "--phone", "movil", "--out", self.dir / "2027-01-15-enero")
-        self.assertIn("init", err)
+        self.assertIn("no folder", err)
         self.assertFalse((self.dir / "2027-01-15-enero").exists())
-        self.assertIn("init", self.refuses("build", source, "--phone", "movil", "--out", source))
+        self.assertIn("no folder", self.refuses("build", source, "--phone", "movil", "--out", source))
 
 
 class SplitTest(CampaignTest):
