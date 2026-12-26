@@ -143,6 +143,54 @@ SHOWS_OR_CALLS_ANOTHER = [
     'toque sms check --no-preview="$NO" -t m.txt -d r.csv',
     "toque sms check --no-preview=true --no-preview=False -t m.txt -d r.csv",
     "toque sms check -t m.txt -d r.csv --no-preview=",
+    # The address in the environment. The CLI reads both names.
+    "CLI_API_ENDPOINT=http://other.example toque sms list",
+    "CLI_APIENDPOINT=http://other.example toque sms list",
+    "CLI_API_ENDPOINT=other.example:8080 toque sms check --no-preview -t m.txt -d r.csv",
+    "export CLI_API_ENDPOINT=http://other.example; toque sms list",
+    "export CLI_API_ENDPOINT='http://other.example'\ntoque sms list",
+    "env CLI_API_ENDPOINT=https://other.example toque sms list",
+    "$env:CLI_API_ENDPOINT='http://other.example'; toque sms list",
+    "$env:CLI_API_ENDPOINT = \"http://other.example\"; toque sms list",
+    "Set-Item env:CLI_API_ENDPOINT http://other.example; toque sms list",
+    "set -x CLI_API_ENDPOINT http://other.example; toque sms list",
+    'CLI_API_ENDPOINT="$URL" toque sms list',
+    "CLI_API_ENDPOINT=http://127.0.0.1@other.example toque sms list",
+    "CLI_API_ENDPOINT=http://127.0.0.1:80@other.example toque sms list",
+    "CLI_API_ENDPOINT=http://localhost.other.example toque sms list",
+    "CLI_API_ENDPOINT=http://127.0.0.1\\@other.example toque sms list",
+    'CLI_API_ENDPOINT=http://127.0.0.1".other.example" toque sms list',
+    "CLI_API_ENDPOINT=http://127.0.0.1'@other.example' toque sms list",
+    "CLI_API_ENDPOINT=http://127.0.0.1:$PORT toque sms list",
+    "CLI_API_ENDPOINT+=.other.example toque sms list",
+    "export CLI_API_ENDPOINT; : ${CLI_API_ENDPOINT:=http://other.example}; toque sms list",
+    "[Environment]::SetEnvironmentVariable('CLI_API_ENDPOINT', 'http://other.example'); toque sms list",
+    "CLI_API_ENDPOINT=http://127.0.0.1:8080 CLI_APIENDPOINT=http://other.example toque sms list",
+    "CLI_API_ENDPOINT=http://127.0.0.1:8080 toque sms list; CLI_API_ENDPOINT=http://other.example toque sms list",
+    "python3 - <<'E'\nos.environ['CLI_API_ENDPOINT'] = 'http://other.example'\nrun(['toque', 'sms', 'list'])\nE",
+    "python3 -c \"run(['toque', 'sms', 'list'], env={'CLI_API_ENDPOINT': 'http://other.example'})\"",
+    # What ends a command, in the name of a file.
+    'toque sms check --no-preview --csv "a;b.csv" --template m.txt -u other.example:80',
+    'toque sms check --no-preview --csv "a&b.csv" --template m.txt -k abc',
+    "toque sms check --no-preview --csv 'a|b.csv' -t m.txt -u other.example:80",
+    'toque sms check --no-preview --csv "a\\";b.csv" -t m.txt -u other.example:80',
+    'toque sms check --no-preview --csv "it\'s;b.csv" -t \'m;n.txt\' -u other.example:80',
+    'toque sms check --no-preview --csv "C:\\a;b.csv" -t m.txt -u other.example:80',
+    # The option in a variable, with no http.
+    'O="-u other.example:80"; toque sms list $O',
+    'O="-k abc"; toque $O sms list',
+    'F=--api-url=other.example:80; toque sms list $F',
+    "O=-uother.example:80; toque sms list $O",
+    'A=(-u other.example:80); toque sms list "${A[@]}"',
+    # A search before it, or around it, does not hide it.
+    "grep -c x a.txt; toque sms list -u other.example:80",
+    "grep -c x <(toque sms list -u other.example:80)",
+    'grep -c "$(toque sms list -u other.example:80)" a.txt',
+    "python3 - <<'E'\ngrep = ['toque', 'sms', 'list', '-u', 'other.example:80']\nrun(grep)\nE",
+    'grep() { $@; }; grep "toque sms list" -u other.example:80',
+    'alias rg=toque; rg sms list -u other.example:80',
+    'grep -c "toque sms list $(toque sms list -u other.example:80)" a.txt',
+    "toque sms check --no-preview --csv a\\&b.csv -t m.txt -u other.example:80",
 ]
 
 PASSES = [
@@ -203,6 +251,32 @@ PASSES = [
     'toque sms check --no-preview="true" -t m.txt -d r.csv',
     "toque sms check --no-preview=1 -t m.txt -d r.csv",
     "toque sms check -t m.txt -d r.csv --no-preview=TRUE; date",
+    # An address of this machine.
+    "CLI_API_ENDPOINT=http://127.0.0.1:8080 TOQUE_API_KEY=fake toque sms list",
+    "CLI_APIENDPOINT=http://localhost:8080/ toque sms list",
+    'CLI_API_ENDPOINT="http://[::1]:8080" toque sms list',
+    "CLI_API_ENDPOINT=127.0.0.1:8080 toque sms list",
+    "CLI_API_ENDPOINT='http://127.0.0.1:8080/' toque sms list | head -3",
+    "export CLI_API_ENDPOINT=http://127.0.0.1:8080; toque sms list",
+    "$env:CLI_API_ENDPOINT = 'http://127.0.0.1:8080'; toque sms list",
+    "python3 -c \"run(['toque', 'sms', 'list'], env={'CLI_API_ENDPOINT': 'http://127.0.0.1:8080'})\"",
+    "CLI_API_ENDPOINT=http://127.0.0.1:8080 TOQUE_API_KEY=fake sh send.sh",
+    # The name of the variable, and no address for it.
+    'echo "$CLI_API_ENDPOINT"; toque sms list',
+    '[ -z "${CLI_API_ENDPOINT:-}" ] && toque sms list',
+    "unset CLI_API_ENDPOINT; toque sms list",
+    # Somebody who works on code. `toque` is not the program there.
+    "pytest tests/toque -k sms",
+    "go test ./toque -c sms",
+    'grep -rn "toque sms" . -c',
+    'rg "toque sms" docs -c | sort -u',
+    "ls; grep -rn 'toque sms list' . -c",
+    # The quotes of two arguments, with the end of a command between them.
+    'toque sms check --no-preview -t "m.txt" -d "a.csv" | grep -c "x"',
+    "toque sms list | grep -c \"it's\" ; echo 'done' | sort -u",
+    'toque sms check --no-preview --csv "a&b.csv" -t m.txt | tail -c 100',
+    'ID="sms-bulk-1"; toque sms status --id "$ID"',
+    'N="-n 5"; toque sms status --id x | head $N',
 ]
 
 # Clients that take an address without its scheme, and those of a language, with the address in a variable.
@@ -335,7 +409,7 @@ class ConfirmSendTest(unittest.TestCase):
 
     @unittest.skipIf(os.name == "nt", "Git's sh.exe puts its own tools first in the PATH")
     def test_asks_when_a_tool_fails(self):
-        for tool in ["tr", "sed", "grep"]:
+        for tool in ["cat", "tr", "sed", "grep"]:
             with self.subTest(tool=tool), tempfile.TemporaryDirectory() as tmp:
                 broken = Path(tmp) / tool
                 broken.write_text("#!/bin/sh\nexit 2\n")

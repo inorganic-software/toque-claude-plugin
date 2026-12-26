@@ -2,8 +2,9 @@
 # Makes Claude Code ask before a command that sends a real SMS: the CLI's `toque sms send` and `toque sms single`, the
 # plugin's send-campaign.sh, and a call to the API's two paths that send.
 #
-# With another question, it also asks before a `toque sms` that has another address, configuration or key, or that is told
-# to show the messages: a rule that allows `toque sms list *` for good lets those options in.
+# With another question, it also asks before a `toque sms` that has another address, configuration or key, or that is
+# told to show the messages: a rule that allows `toque sms list *` for good lets those options in. An address of this
+# machine in the environment is not another one.
 #
 # It reads the PreToolUse event and answers "ask", or nothing to let the command go on. A send it misses costs money and
 # cannot be undone; a needless question costs a click. So when in doubt, it asks. What it cannot see is a send inside a
@@ -24,7 +25,10 @@ ask_of_options() {
   because "This toque command can send your API key and your list to another address, or show Claude your customers' messages. Approve it only if you know why it has that option. / Este comando de toque puede mandar tu API key y tu lista a otra dirección, o enseñarle a Claude los mensajes de tus clientes. Apruébalo solo si sabes por qué lleva esa opción."
 }
 
-# The event as text that the patterns below can read. The first sed takes JSON away:
+event=$(cat)
+[ -n "$event" ] || ask
+
+# as_text EVENT: the text that the patterns below can read. The first sed takes JSON away:
 # - a backslash becomes a line end, which JSON cannot have inside a string, so that what is left are JSON's own escapes;
 # - a line end becomes `;`, as it ends a command, except after a backslash or a backtick;
 # - the fields that are not the command go away, and the quotes around the others become `;`.
@@ -32,8 +36,8 @@ ask_of_options() {
 # The second sed takes away what sends nothing, `send --help` and the options of a filter such as `| cut -d, -f1`, and
 # gives two lines: one with each $(...) as one word, and one with it as a command of its own.
 # shellcheck disable=SC2016 # the $ and the ` are for sed
-text=$(
-  tr '\n' ' ' |
+as_text() {
+  printf '%s\n' "$1" | tr '\n' ' ' |
     sed -E '
       s/\\\\/\
 /g
@@ -58,7 +62,8 @@ text=$(
       s/\$\([^()]*\)/$x/g
       G
     '
-)
+}
+text=$(as_text "$event")
 
 # Most commands end here. No text at all means that a tool above failed.
 case $text in
@@ -141,21 +146,61 @@ fi
 # No send. What is left is what the other question is for.
 [ -n "$cli" ] || exit 0
 
-# Without what does not end a command, as `2>&1`, and without the --no-preview that is true.
-text=$(
-  printf '%s' "$text" | sed -E '
-    s/[0-9]*[<>]&[0-9-]*|&>>?/ /g
-    s/--no-preview=[[:space:]]*(1|[tT]|true|True|TRUE)([[:space:];&|)])/ \2/g
+# The event again, while the shell's quotes can be told: \" and '. Without the address in the environment when it is of
+# this machine, and without the pattern of a search: in grep "toque sms" . -c, toque does not run.
+name='CLI_API_?ENDPOINT'
+quote='(\\"|'"'"')?'
+here='(https?://)?(127\.0\.0\.1|localhost|\[::1\])(:[0-9]+)?(/[^[:space:]"'"'"'\;&|)]*)?'
+end='([[:space:]";,&|)}]|\\[nrt])'
+search='((\\n|[[:space:]";&|(])(grep|egrep|rg)([[:space:]]+-[a-zA-Z-]+)*[[:space:]]+)'
+event=$(
+  printf '%s\n' "$event" | tr '\n' ' ' | sed -E '
+    s#'"$name$quote"'[]}]?[[:space:]]*[=:,]?[[:space:]]*'"$quote$here$quote$end"'# \8#g
+    /alias|function|\(\)/!{
+      s#'"$search"'\\"toque sms[^\\"$`]*\\"#\1word#g
+      s#'"$search"\''toque sms[^\\"'\'']*'\''#\1word#g
+    }
   '
 )
+
+# What does not end a command, as `2>&1`, and the --no-preview that is true.
+plain='
+  s/[0-9]*[<>]&[0-9-]*|&>>?/ /g
+  s/--no-preview=[[:space:]]*(1|[tT]|true|True|TRUE)([[:space:];&|)])/ \2/g
+'
+text=$(as_text "$event" | sed -E "$plain")
 [ -n "$text" ] || ask_of_options
 has -e '--no-preview=' && ask_of_options
 
-# In the same command: after `sms`, or between `toque` and it. After a `|` or before `toque`, they are of another program.
+# CLI_API_ENDPOINT=http://..., $env:CLI_API_ENDPOINT = '...', os.environ['CLI_API_ENDPOINT'] = '...', and what sets it
+# with no sign: set -x CLI_API_ENDPOINT http://... A name after a $ is only read.
+has -i '[^a-z_{$]'"$name"'[])}[:space:]]*[+=:,][[:space:]=]*[^[:space:];&|]' && ask_of_options
+has -i '\{'"$name"':?=' && ask_of_options
+has -i '[;&|[:space:]](set|setx|set-item)[[:space:]][^;&|]*'"$name"'[[:space:]]+[^[:space:];&|]' && ask_of_options
+
+# In the same command: after `sms`, or between `toque` and it, with its value. After a `|` or before `toque`, they are
+# of another program.
 option='[[:space:]](-[uck]|--(api-url|api-key|config)[[:space:]=;&|)])'
-has -i "$sms"'([[:space:]][^;&|]*)?'"$option" && ask_of_options
-has -i 'toque[^;&|]*'"$option"'[^;&|]*[[:space:]]sms'"$word_end" && ask_of_options
-# In a variable: O="-u http://..."; toque $O sms list
+valued='[[:space:]](-[uck]|--(api-url|api-key|config))([^[:space:]]+|[[:space:]]+[^[:space:]]+)'
+has_an_option() {
+  has -i "$sms"'([[:space:]][^;&|]*)?'"$option" ||
+    has -i 'toque[^;&|]*'"$valued"'[^;&|]*[[:space:]]sms'"$word_end"
+}
+has_an_option && ask_of_options
+# In a variable: O="-u other:80"; toque $O sms list
 has -i -e '(-u|--api-url)[[:space:]=]*https?:' && ask_of_options
+has -i '=[[:space:]]*\(?[[:space:]]*(-[uck]|--(api-url|api-key|config)[[:space:]=])' &&
+  has -i '(toque|sms)[[:space:]][^;&|]*\$' && ask_of_options
+
+# And with each argument in quotes as one word: a `;` in the name of a file, --csv "a;b.csv" -u other:80, ends nothing.
+event=$(
+  printf '%s\n' "$event" | sed -E '
+    s/\\"([^"\\]|\\[^"]|\\\\\\")*\\"|'"'"'([^'"'"'"\\]|\\.)*'"'"'/ word /g
+    s/\\\\[;&|]/x/g
+  '
+)
+text=$(as_text "$event" | sed -E "$plain")
+[ -n "$text" ] || ask_of_options
+has_an_option && ask_of_options
 
 exit 0
