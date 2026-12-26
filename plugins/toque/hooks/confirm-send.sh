@@ -17,7 +17,7 @@ ask() {
 
 # The event as text that the patterns below can read. The first sed takes JSON away:
 # - a backslash becomes a line end, which JSON cannot have inside a string, so that what is left are JSON's own escapes;
-# - a line end becomes `;`, as it ends a command, except after a backslash, a backtick or a comma;
+# - a line end becomes `;`, as it ends a command, except after a backslash or a backtick;
 # - the fields that are not the command go away, and the quotes around the others become `;`.
 # The shell's quotes become spaces, and `...` becomes $(...).
 # The second sed takes away what sends nothing, `send --help` and the options of a filter such as `| cut -d, -f1`, and
@@ -31,7 +31,6 @@ text=$(
       s/\\"/ /g
       s/\\r//g
       s/(\n|`)[[:space:]]*\\n/ /g
-      s/,[[:space:]]*\\n/, /g
       s/`([^`]*)`/\$(\1)/g
       s/\\n/;/g
       s/\\t/ /g
