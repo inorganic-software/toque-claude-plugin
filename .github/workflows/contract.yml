@@ -58,7 +58,8 @@ jobs:
 
   issue:
     needs: contract
-    if: ${{ always() && github.event_name == 'schedule' && needs.contract.result == 'failure' }}
+    # Any result but success: a job that a time limit cancelled is not a pass.
+    if: ${{ always() && github.event_name == 'schedule' && needs.contract.result != 'success' }}
     runs-on: ubuntu-latest
     permissions:
       issues: write
@@ -66,28 +67,49 @@ jobs:
       GH_TOKEN: ${{ github.token }}
       GH_REPO: ${{ github.repository }}
       RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+      RESULT: ${{ needs.contract.result }}
       STATUS: ${{ needs.contract.outputs.status }}
       REPORT: ${{ needs.contract.outputs.report }}
     steps:
-      - name: Open an issue, unless one is open
+      - name: Open an issue, unless one with the same title is open
         run: |
           set -eu
-          if [ "$(gh issue list --label contract --state open --limit 1 --json number --jq length)" != 0 ]; then
-            echo "An issue with the label contract is open."
+          # What went wrong decides the title: there is at most one open issue of each kind.
+          if [ "$RESULT" = cancelled ]; then
+            kind=cancelled
+          else
+            kind=$STATUS
+          fi
+          case "$kind" in
+            1)
+              title="The API or the CLI no longer has what the skills name"
+              text="The daily check found that something the skills name is missing or changed."
+              ;;
+            2)
+              title="The contract check could not run"
+              text="The daily check could not run, so it says nothing about the skills."
+              ;;
+            0)
+              title="The tests with the real CLI failed"
+              text="Nothing the skills name is missing, but the tests with the real CLI failed."
+              ;;
+            cancelled)
+              title="The contract check did not end"
+              text="The daily check was cancelled, for example by its time limit."
+              ;;
+            *)
+              title="The contract check failed before it could say what is missing"
+              text="A step of the daily check failed before the check could report, for example the install of the CLI."
+              ;;
+          esac
+          titles=$(gh issue list --label contract --state open --limit 100 --json title --jq '.[].title')
+          if printf '%s\n' "$titles" | grep -Fxq -- "$title"; then
+            echo "An issue with this title is open."
             exit 0
           fi
-          case "$STATUS" in
-            1) title="The API or the CLI no longer has what the skills name" ;;
-            2) title="The contract check could not run" ;;
-            *) title="The contract check failed before it could say what is missing" ;;
-          esac
           body="$RUNNER_TEMP/issue.md"
           {
-            case "$STATUS" in
-              1) echo "The daily check found that something the skills name is missing or changed." ;;
-              2) echo "The daily check could not run, so it says nothing about the skills." ;;
-              *) echo "A step of the daily check failed before the check could report (for example the install of the CLI, or the tests with it)." ;;
-            esac
+            echo "$text"
             echo
             echo "Run: $RUN_URL"
             if [ -n "$REPORT" ]; then
