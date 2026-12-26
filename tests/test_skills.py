@@ -3,9 +3,11 @@ here, and the lines of `setup` that store the API key, run in a terminal as peop
 
 from __future__ import annotations
 
+import calendar
 import contextlib
 import fnmatch
 import hashlib
+import http.client
 import http.server
 import json
 import os
@@ -20,6 +22,8 @@ import tempfile
 import threading
 import time
 import unittest
+import urllib.error
+import urllib.request
 from pathlib import Path
 from unittest import mock
 
@@ -484,12 +488,13 @@ class TestCampaign(unittest.TestCase):
 
 
 class Answer:
-    """What the API does with a request: what it answers, and whether the message goes out. With no status it closes the
-    connection, or says nothing until the client has gone. `kept` is what it answers from then on to the same key."""
+    """What the API does with a request: what it answers, and whether the message, or the campaign, goes out. With no
+    status it closes the connection, or says nothing until the client has gone. `kept` is what it answers from then on
+    to the same key."""
 
-    def __init__(self, status=None, body="", sends=False, after=None, silent=False, kept=None):
+    def __init__(self, status=None, body="", sends=False, after=None, silent=False, kept=None, location=None):
         self.status, self.body, self.sends, self.after, self.silent = status, body, sends, after, silent
-        self.kept = kept or (OK if sends else None)
+        self.kept, self.location = kept or (OK if sends else None), location
 
 
 def error(status: int, code: str, **more) -> Answer:
@@ -505,7 +510,7 @@ PAGE = "<html><h1>Service Unavailable</h1></html>"
 # For each row of the table of `integrate` on a single message, by its first cell: what the API does with the first
 # request, how many requests reach it until the message has a last state, and how many messages go out.
 ROWS = {
-    "200, `success: true`": [(SENT, 1, 1)],
+    "200, `success: true`": [(SENT, 1, 1), (Answer(200, '{"success": true}', sends=True), 1, 1)],
     "200, `success: false`": [(NOT_KNOWN, 1, 0)],
     "400": [(error(400, "invalid-request"), 1, 0)],
     "401": [(error(401, "unauthorized"), 2, 1)],
@@ -513,7 +518,10 @@ ROWS = {
     "409": [(error(409, "idempotency-key-in-progress", after="5", sends=True), 2, 1)],
     "422 `message-refused`": [(error(422, "message-refused"), 1, 0)],
     "422 `idempotency-key-reused`": [(error(422, "idempotency-key-reused"), 1, 0)],
-    "429": [(error(429, "too-many-sends", after="1"), 2, 1)],
+    "429": [
+        (error(429, "too-many-sends", after="600"), 2, 1),
+        (error(429, "too-many-sends", after="Wed, 21 Oct 2026 07:28:00 GMT"), 2, 1),
+    ],
     "500": [
         (error(500, "sms-send-failed", sends=True, kept=NOT_KNOWN), 1, 1),
         (error(500, "internal-error"), 1, 0),
@@ -530,6 +538,8 @@ ROWS = {
         (Answer(200, PAGE), 1, 0),
         (Answer(200, "[]"), 1, 0),
         (Answer(429, PAGE), 1, 0),
+        (Answer(200, '{"type": 5}'), 1, 0),
+        (Answer(302, location="/elsewhere"), 1, 0),
     ],
     "No answer: a timeout, a cut connection": [
         (Answer(sends=True), 2, 1),
@@ -538,16 +548,46 @@ ROWS = {
     ],
 }
 
+CREATED = Answer(202, sends=True)
+
+# The same for the table on a campaign: what the API does with the first request that creates it, the state that is left
+# at once, and whether the code may make that request again by itself.
+CAMPAIGN_ROWS = {
+    "202": ([CREATED], "created", "No"),
+    "400, 401, 404, 409, 413": (
+        [error(400, "invalid-template"), error(401, "unauthorized"), error(409, "campaign-conflict"), Answer(413)],
+        "refused", "No",
+    ),
+    "408, 429 or 503, with a `type`": (
+        [error(408, "request-too-slow"), error(429, "campaign-already-sending", after="300"),
+         error(503, "limits-unavailable")],
+        "pending", "Yes",
+    ),
+    "500 with a `type`": ([error(500, "internal-error"), error(500, "credit-check-failed")], "refused", "No"),
+    "504 `campaign-unconfirmed`": (
+        [error(504, "campaign-unconfirmed", sends=True, location=True),
+         error(504, "campaign-unconfirmed", location=True)],
+        "sending", "No",
+    ),
+    "No answer, or any other with no `type`": (
+        [Answer(sends=True), Answer(), Answer(503, PAGE, sends=True), Answer(429, PAGE), Answer(504, PAGE, sends=True),
+         Answer(500, PAGE)],
+        "sending", "No",
+    ),
+}  # fmt: skip
+
 
 class KeyedApi(http.server.ThreadingHTTPServer):
-    """An API that keeps each message by its key, as the one of toque does. What it has no order for, it sends."""
+    """An API that keeps each message by its key, as the one of toque does, and makes a campaign each time that it is
+    asked to. What it has no order for, it sends."""
 
     daemon_threads = True
 
     def __init__(self, *orders):
         super().__init__(("127.0.0.1", 0), KeyedHandler)
         self.orders, self.lock, self.closing = list(orders), threading.Lock(), threading.Event()
-        self.requests, self.messages, self.kept = [], [], {}
+        self.requests, self.messages, self.kept, self.reads = [], [], {}, []
+        self.creations, self.campaigns, self.blind, self.clock = 0, [], 0, time.time
         self.look = lambda: None  # what a test looks at while a request is here
         self.url = f"http://127.0.0.1:{self.server_port}"
 
@@ -567,9 +607,40 @@ class KeyedHandler(http.server.BaseHTTPRequestHandler):
     def log_message(self, *args):
         pass
 
+    def do_GET(self):
+        api, name = self.server, self.path.rsplit("/", 1)[-1]
+        with api.lock:
+            api.reads.append(self.headers["Authorization"])
+            if api.blind:
+                api.blind -= 1
+                return self.reply(error(500, "internal-error"))
+            found = [campaign for campaign in api.campaigns if campaign["id"] == name]
+            if name == "bulk":
+                return self.reply(Answer(200, json.dumps({"items": api.campaigns})))
+        self.reply(Answer(200, json.dumps(found[0])) if found else error(404, "not-found"))
+
+    def campaign(self, body: dict):
+        api = self.server
+        if self.path.endswith("/check"):
+            answer = {"valid": True, "creditsMissing": 0, "totalMessages": body["messages"]}
+            return self.reply(Answer(200, json.dumps(answer)))
+        api.look()
+        with api.lock:
+            api.creations += 1
+            answer = api.orders.pop(0) if api.orders else CREATED
+            number = f"sms-bulk-{api.creations:016x}-00000000"
+            if answer.sends:
+                now = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(api.clock()))
+                api.campaigns.append({"id": number, "createdAt": now, "totalMessages": body["messages"]})
+        body = json.dumps({"href": f"{self.path}/{number}"}) if answer.status == 202 else answer.body
+        location = f"{self.path}/{number}" if answer.location else None
+        self.reply(Answer(answer.status, body, after=answer.after, location=location))
+
     def do_POST(self):
         api, key = self.server, self.headers["X-Idempotency-Key"]
         body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        if "/sms/bulk" in self.path:
+            return self.campaign(body)
         with api.lock:
             api.look()
             api.requests.append((self.path, self.headers["Authorization"], key, body))
@@ -580,11 +651,15 @@ class KeyedHandler(http.server.BaseHTTPRequestHandler):
                 api.kept[key] = answer.kept
         if answer.silent:
             api.closing.wait(LIMIT)
+        self.reply(answer)
+
+    def reply(self, answer: Answer):
         if answer.status is None:
             return
         self.send_response(answer.status)
-        if answer.after:
-            self.send_header("Retry-After", answer.after)
+        for name, value in (("Retry-After", answer.after), ("Location", answer.location)):
+            if value:
+                self.send_header(name, value)
         self.send_header("Content-Length", str(len(answer.body.encode())))
         self.end_headers()
         with contextlib.suppress(OSError):
@@ -596,8 +671,8 @@ def part(path: Path, title: str) -> str:
 
 
 def table(path: Path, title: str) -> list:
-    """The rows of the first table under a title, each as its cells."""
-    lines = re.search(r"(?:^\|.*\n)+", part(path, title), re.M)[0].splitlines()
+    """The rows of the table of the answers under a title, each as its cells."""
+    lines = re.search(r"^\| What came back (?:.*\n)(?:^\|.*\n)+", part(path, title), re.M)[0].splitlines()
     return [[cell.strip() for cell in line.strip("|").split("|")] for line in lines[2:]]
 
 
@@ -608,7 +683,8 @@ class TestIntegrate(unittest.TestCase):
     def test_it_has_what_the_rules_need(self):
         for path, names in (
             (INTEGRATE, ("https://api.toque.cc/openapi.yaml", "`/toque:setup`", "`/toque:campaign`")),
-            (self.API, ("X-Idempotency-Key", "Retry-After", "/v1/toque/sms/bulk/check", "/v1/toque/sms/single/history")),
+            (self.API, ("X-Idempotency-Key", "Retry-After", "/v1/toque/sms/bulk/check",
+                        "/v1/toque/sms/single/history")),
             (self.CI, ("workflow_dispatch", "--no-preview", "--discard", "`pull_request_target`",
                        "https://github.com/inorganic-software/toque-campanas-plantilla")),
         ):  # fmt: skip
@@ -633,6 +709,49 @@ class TestIntegrate(unittest.TestCase):
                         self.assertRegex(code, r"TOQUE_API_KEY='?fake\b")
                         self.assertRegex(code, r"(TOQUE_API_URL|CLI_API_ENDPOINT)='?http://127\.0\.0\.1:\d+")
         self.assertGreaterEqual(runs, 2)
+
+    def test_every_run_of_their_code_is_with_a_fake(self):
+        rules = part(INTEGRATE, "Five rules")
+        block = re.findall(r"^( *)```sh\n(.*?)^\1```$", rules, re.M | re.S)
+        self.assertEqual(len(block), 1)
+        for path in self.FILES:
+            codes = [line for _, text in blocks(path) for line in text.splitlines()]
+            for code in codes + re.findall(r"`([^`\n]+)`", read(path)):
+                if re.search(r"\b(npm|pytest|go) test\b|\bpytest\b", code):
+                    with self.subTest(path.name, code=code):
+                        self.assertRegex(code, r"TOQUE_API_KEY='?fake\b.*TOQUE_API_URL='?http://127\.0\.0\.1:")
+        self.assertIn("npm test", block[0][1])
+
+    def test_the_rules_with_no_test_of_their_own_are_there(self):
+        # Each one is a mistake that sends twice or gives the key away, and that nothing here can run.
+        for path, rules in (
+            (INTEGRATE, (
+                "run nothing that can reach a send",
+                "Print the address that the code is going to use",
+                "No generic retry on a call that sends",
+            )),
+            (self.API, (
+                "Never a new key for a message whose end is not known",
+                "24 hours after the first request toque forgets the key",
+                "It follows no redirect",
+                "It goes on only if `valid` is `true`, `creditsMissing` is 0",
+                "The row is written first",
+                "Who changes no row stops",
+                "The code never creates it again after a 504 or after no answer",
+                "The parts are fixed, and written, before the first one is created",
+                "HttpURLConnection", "`-Dsun.net.http.retryPost=false`", "`CURLOPT_FRESH_CONNECT`", "`net/http`",
+                "takes the request and closes",
+            )),
+            (self.CI, (
+                "Never `pull_request_target`",
+                "They exist only in the environment",
+                "GitHub Free has no environments",
+            )),
+        ):  # fmt: skip
+            text = " ".join(read(path).split())
+            for rule in rules:
+                with self.subTest(path.name, rule=rule):
+                    self.assertIn(rule, text)
 
     def test_its_numbers_and_its_quotes_are_right(self):
         text = " ".join(" ".join(map(read, self.FILES)).split())
@@ -674,11 +793,11 @@ class TestTheExampleOfIntegrate(unittest.TestCase):
                 self.add(example, db)
                 yield api, example, db
 
-    def start(self, api: KeyedApi) -> dict:
+    def start(self, api: KeyedApi, key: str = "fake") -> dict:
         """The example as a program that has just started, with a clock that the test moves."""
         code = [text for language, text in blocks(TestIntegrate.API) if language == "python"]
         self.assertEqual(len(code), 1)
-        env = {"TOQUE_API_URL": api.url, "TOQUE_API_KEY": "fake", "no_proxy": "*"}
+        env = {"TOQUE_API_URL": api.url, "TOQUE_API_KEY": key, "no_proxy": "*"}
         patch = mock.patch.dict(os.environ, env)
         patch.start()
         self.addCleanup(patch.stop)
@@ -700,9 +819,9 @@ class TestTheExampleOfIntegrate(unittest.TestCase):
             db.row_factory = sqlite3.Row
             return dict(db.execute("SELECT * FROM sms").fetchone())
 
-    def add(self, example: dict, db) -> None:
-        example["add"](db, self.EVENT, self.PHONE, self.TEXT)
-        db.commit()
+    def add(self, example: dict, db, event: str = EVENT) -> bool:
+        with db:
+            return example["add"](db, event, self.PHONE, self.TEXT)
 
     def turn(self, example: dict, db) -> None:
         """One turn of the timer. A 401 stops it with an error, for a person."""
@@ -721,8 +840,9 @@ class TestTheExampleOfIntegrate(unittest.TestCase):
                     self.turn(example, db)
                     self.assertEqual(f"`{self.row()['state']}`", state)
                     self.assertEqual(re.match(r"\w+", again)[0], "Yes" if requests > 1 else "No")
-                    if order.after and requests > 1:
-                        self.assertGreaterEqual(self.row()["next_try"], self.now + int(order.after))
+                    if requests > 1:
+                        after = int(order.after) if (order.after or "").isdecimal() else 1
+                        self.assertGreaterEqual(self.row()["next_try"], self.now + after)
                     for _ in range(10):  # and nothing more goes out, however long it runs
                         self.now = max(self.now + 60, self.row()["next_try"])
                         self.turn(example, db)
@@ -736,7 +856,8 @@ class TestTheExampleOfIntegrate(unittest.TestCase):
             api.look = lambda: seen.append(self.row())
             self.turn(example, db)
             path, key_of_the_api, key, body = api.requests[0]
-            self.assertEqual([(row["state"], row["key"], row["first_try"]) for row in seen], [("pending", key, self.now)])
+            self.assertEqual(len(seen), 1)
+            self.assertEqual([seen[0][name] for name in ("state", "key", "first_try")], ["pending", key, self.now])
             self.assertEqual((path, key_of_the_api), ("/v1/toque/sms/single", "Bearer fake"))
             self.assertEqual(body, {"phoneNumber": self.PHONE, "message": self.TEXT})
             self.assertRegex(key, r"^[0-9a-f-]{36}$")
@@ -760,9 +881,12 @@ class TestTheExampleOfIntegrate(unittest.TestCase):
         with self.shop() as (api, example, db):
             for _ in range(2):  # a webhook that arrives again, a second click
                 self.turn(example, db)
-                self.add(example, db)
+                self.assertFalse(self.add(example, db), "it wrote nothing, and has to say so")
             self.turn(example, db)
             self.assertEqual((len(api.requests), len(api.messages)), (1, 1))
+            self.assertTrue(self.add(example, db, self.EVENT + ", again 1"))  # a person sends it again
+            self.turn(example, db)
+            self.assertEqual(len(api.messages), 2)
 
     def test_two_timers_at_once_are_one_message(self):
         def timer():
@@ -782,16 +906,358 @@ class TestTheExampleOfIntegrate(unittest.TestCase):
             self.assertEqual((self.row()["state"], len(api.requests), len(api.messages)), ("sent", 2, 1))
 
     def test_with_no_answer_it_stops_before_the_api_forgets_the_key(self):
-        hour = 3600
-        for wait, requests in ((60, 6), (5 * hour, 5), (24 * hour, 1)):  # the time between two turns of the timer
-            with self.subTest(wait), self.shop(*[Answer()] * 50) as (api, example, db):
-                times = []
-                api.look = lambda: times.append(self.now)
-                for _ in range(50):
+        for wait, requests in ((60, 6), (5 * self.HOUR, 5), (24 * self.HOUR, 1)):  # between two turns of the timer
+            with self.subTest(wait):
+                self.assertEqual(self.asked_until_it_ends([Answer()] * 90, wait)[:2], ("unconfirmed", requests))
+
+    HOUR = 3600
+
+    def asked_until_it_ends(self, orders: list, wait: int) -> tuple:
+        """The last state of a message, how many requests it had, and its last answer."""
+        with self.shop(*orders) as (api, example, db):
+            times = []
+            api.look = lambda: times.append(self.now)
+            for _ in range(90):
+                self.turn(example, db)
+                self.now += wait
+            self.assertLess(times[-1] - times[0], 24 * self.HOUR)
+            return self.row()["state"], len(times), self.row()["answer"]
+
+    def test_what_surely_did_not_go_out_does_not_end_in_doubt(self):
+        no_credits, busy = error(402, "insufficient-credits"), error(429, "too-many-sends", after="1")
+        for name, orders, wait, state, requests in (
+            ("no credits in the whole day", [no_credits] * 90, 60 * 20, "refused", 23),
+            ("credits after some hours", [no_credits] * 9, 60 * 20, "sent", 10),
+            ("always busy", [busy] * 90, 60, "refused", 6),
+            ("no answer, and then busy", [Answer()] + [busy] * 90, 60, "unconfirmed", 6),
+            ("no answer, and then no credits", [Answer()] + [no_credits] * 90, 60 * 20, "unconfirmed", 24),
+        ):
+            with self.subTest(name):
+                last, count, answer = self.asked_until_it_ends(orders, wait)
+                self.assertEqual((last, count), (state, requests))
+                if state == "refused":
+                    self.assertRegex(answer, "^4(02|29) ")  # whoever looks sees why
+
+    def test_no_error_shows_the_key(self):
+        with KeyedApi() as api:
+            self.assertEqual(self.start(api, "not-a-real-key\r\n")["HEADERS"]["Authorization"], "Bearer not-a-real-key")
+            for key in ("not-a-real\nkey", "not-a-real key", "not-a-real-ke\u00fd", " "):
+                with self.subTest(key), self.assertRaises(SystemExit) as stopped:
+                    self.start(api, key)
+                self.assertIn("TOQUE_API_KEY", str(stopped.exception))
+                self.assertNotIn("not-a-real", str(stopped.exception))
+
+    def test_the_key_goes_to_no_other_address(self):
+        with KeyedApi() as other:
+            for status in (301, 302, 303, 307, 308):
+                order = Answer(status, location=f"{other.url}/v1/toque/sms/single")
+                with self.subTest(status), self.shop(order) as (api, example, db):
                     self.turn(example, db)
-                    self.now += wait
-                self.assertEqual((self.row()["state"], len(times)), ("unconfirmed", requests))
-                self.assertLess(times[-1] - times[0], 24 * hour)
+                    self.assertEqual((self.row()["state"], len(api.requests)), ("unconfirmed", 1))
+            self.assertEqual((other.reads, other.requests), ([], []))
+
+    def test_an_odd_answer_does_not_stop_the_ones_behind(self):
+        odd = (error(429, "too-many-sends", after="soon"), Answer(200, "null"), Answer(200, '{"success": true}'))
+        for order in odd:
+            with self.subTest(order.body), self.shop(order) as (api, example, db):
+                self.add(example, db, "order 1043 shipped")
+                self.turn(example, db)
+                self.assertEqual((len(api.requests), len(api.messages)), (2, 1))
+
+
+class Died(BaseException):
+    """The process that was sending ends here, as with a kill."""
+
+
+class Campaigns:
+    """The rules of `integrate` on a campaign, as a project would have them. It is written by hand from `api.md`: its
+    states, its table and its look, with the two UPDATE of the text itself. **If a rule of the text changes, this has to
+    change by hand too.**"""
+
+    TABLE = """CREATE TABLE IF NOT EXISTS campaigns (name TEXT PRIMARY KEY, state TEXT DEFAULT 'pending',
+        next_try REAL DEFAULT 0, asked_at REAL, tries INTEGER DEFAULT 0, messages INTEGER, href TEXT)"""
+    SQL = "".join(text for language, text in blocks(TestIntegrate.API) if language == "sql")
+    TAKE, SEND_IT = re.findall(r"^UPDATE campaigns [^;]*", SQL, re.M)
+    STEPS = ("written", "checked", "taken", "asked", "answered")
+
+    def __init__(self, url: str, file: Path, clock, dies_at: str = "", most: int = 100):
+        self.url, self.clock, self.dies_at, self.most = url + "/v1/toque/sms/bulk", clock, dies_at, most
+        self.db = sqlite3.connect(file, timeout=LIMIT, isolation_level=None)
+        self.db.row_factory = sqlite3.Row
+        self.db.execute(self.TABLE)
+
+    def step(self, name: str) -> None:
+        if name == self.dies_at:
+            raise Died(name)
+
+    def call(self, url: str, body=None):
+        """The status, the end of the `type`, the headers and the body, or None with no answer."""
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        try:
+            try:
+                answer = opener.open(url, json.dumps(body).encode() if body else None, LIMIT)
+            except urllib.error.HTTPError as error:
+                answer = error
+            with answer:
+                status, headers, text = answer.status, answer.headers, answer.read()
+        except (OSError, http.client.HTTPException):
+            return None
+        try:
+            body = json.loads(text)
+        except ValueError:
+            body = {}
+        return status, body.get("type", "").rsplit("/", 1)[-1], headers, body
+
+    def change(self, name: str, was: str, **values) -> None:
+        names = ", ".join(f"{column} = ?" for column in values)
+        self.db.execute(f"UPDATE campaigns SET {names} WHERE name = ? AND state = ?", (*values.values(), name, was))
+
+    def row(self, name: str) -> dict:
+        return dict(self.db.execute("SELECT * FROM campaigns WHERE name = ?", (name,)).fetchone())
+
+    def turn(self, name: str, messages: int = 2) -> None:
+        """What the cron of the night does, and then the timer each minute."""
+        self.db.execute("INSERT OR IGNORE INTO campaigns (name) VALUES (?)", (name,))
+        self.step("written")
+        row = self.row(name)
+        if row["next_try"] > self.clock():
+            return
+        if row["state"] == "pending":
+            self.create(name, messages)
+        elif row["state"] == "sending":
+            self.look(row)
+
+    def create(self, name: str, messages: int) -> None:
+        answer = self.call(self.url + "/check", {"messages": messages})
+        if not answer or answer[0] != 200:
+            return self.change(name, "pending", next_try=self.clock() + 60)
+        check = answer[3]
+        if not check["valid"] or check["creditsMissing"] or check["totalMessages"] > self.most:
+            return self.change(name, "pending", state="refused")
+        self.step("checked")
+        values = {"name": name, "now": self.clock(), "messages": check["totalMessages"]}
+        if not self.db.execute(self.TAKE, values).rowcount:
+            return
+        self.step("taken")
+        answer = self.call(self.url, {"messages": messages})
+        self.step("asked")
+        if answer and answer[0] == 202:  # whatever the row says by now
+            href = answer[3]["href"]
+            self.db.execute("UPDATE campaigns SET state = 'created', href = ? WHERE name = ?", (href, name))
+        else:
+            self.change(name, "sending", **self.after(answer, self.row(name)["tries"]))
+        self.step("answered")
+
+    def after(self, answer, tries: int) -> dict:
+        soon = self.clock() + 60
+        if answer is None:
+            return {"next_try": soon}
+        status, code, headers, _ = answer
+        if status == 413 or code and status in (400, 401, 404, 409, 500):
+            return {"state": "refused"}
+        if code and status in (408, 429, 503):
+            wait = int(headers["Retry-After"] or 60)
+            return {"state": "pending" if tries < 6 else "refused", "next_try": self.clock() + wait}
+        return {"next_try": soon, "href": headers["Location"]}
+
+    def look(self, row: dict) -> None:
+        """It creates nothing. What it cannot read, it reads again a minute later."""
+        address = f"http://{self.url.split('/')[2]}{row['href']}" if row["href"] else self.url
+        answer = self.call(address)
+        if answer and (answer[0] == 200 or answer[1] == "status-unavailable"):
+            href = row["href"] or self.in_the_list(answer[3]["items"], row)
+            self.change(row["name"], "sending", state="created" if href else "unconfirmed", href=href)
+        elif answer and answer[0] == 404:
+            self.change(row["name"], "sending", state="unconfirmed")
+        else:
+            self.change(row["name"], "sending", next_try=self.clock() + 60)
+
+    def in_the_list(self, items: list, row: dict):
+        others = {href for (href,) in self.db.execute("SELECT href FROM campaigns WHERE name != ?", (row["name"],))}
+        for item in items:
+            href = f"/v1/toque/sms/bulk/{item['id']}"
+            when = calendar.timegm(time.strptime(item["createdAt"], "%Y-%m-%dT%H:%M:%SZ"))
+            same = item["totalMessages"] in (None, row["messages"])
+            if same and href not in others and when >= row["asked_at"] - 300:
+                return href
+        return None
+
+    def send_it(self, name: str) -> None:
+        """What a person does, once they have looked."""
+        self.db.execute(self.SEND_IT, {"name": name, "now": self.clock()})
+
+
+class TestACampaignOfIntegrate(unittest.TestCase):
+    """The rules on a campaign, run: whatever the API answers, wherever a process dies, one campaign and no more."""
+
+    NAME = "reminders 2026-12-26"
+
+    def setUp(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.folder, self.now = Path(folder.name), 1_800_000_000.0
+
+    @contextlib.contextmanager
+    def night(self, *orders):
+        self.file = self.folder / f"{len(list(self.folder.iterdir()))}.db"
+        with KeyedApi(*orders) as api:
+            api.clock = lambda: self.now
+            with self.process(api) as code:
+                yield api, code
+
+    @contextlib.contextmanager
+    def process(self, api: KeyedApi, dies_at: str = ""):
+        code = Campaigns(api.url, self.file, lambda: self.now, dies_at)
+        try:
+            yield code
+        finally:
+            code.db.close()
+
+    def at_once(self, api: KeyedApi, do, dies_at: str = "") -> None:
+        """Two processes, each with its own connection to the database, do the same. The first one can die."""
+        ready, failed = threading.Barrier(2), []
+
+        def one(dies_at):
+            try:
+                with self.process(api, dies_at) as code:
+                    ready.wait(LIMIT)
+                    do(code)
+            except Died:
+                pass
+            except BaseException as error:
+                failed.append(error)
+
+        both = [threading.Thread(target=one, args=(at,)) for at in (dies_at, "")]
+        for thread in both:
+            thread.start()
+        for thread in both:
+            thread.join(LIMIT * 2)
+        self.assertEqual(failed, [])
+
+    def later(self, api: KeyedApi, minutes: int = 40) -> None:
+        for _ in range(minutes // 5):
+            self.now += 300
+            self.at_once(api, lambda code: code.turn(self.NAME))
+
+    def test_the_table_is_the_one_that_runs_here(self):
+        rows = [
+            (name, state.strip("`"), re.search(r"\w+", again)[0])
+            for name, _, state, again in table(TestIntegrate.API, "A campaign")
+        ]
+        self.assertEqual(rows, [(name, state, again) for name, (_, state, again) in CAMPAIGN_ROWS.items()])
+
+    def test_the_text_takes_the_row_with_one_change(self):
+        self.assertIn("state = 'pending'", Campaigns.TAKE.split("WHERE", 1)[-1])
+        self.assertIn("state = 'unconfirmed'", Campaigns.SEND_IT.split("WHERE", 1)[-1])
+
+    def test_each_answer_leaves_its_state_and_one_campaign(self):
+        for name, (orders, state, again) in CAMPAIGN_ROWS.items():
+            for number, order in enumerate(orders):
+                with self.subTest(name, number=number), self.night(order) as (api, code):
+                    code.turn(self.NAME)
+                    self.assertEqual(code.row(self.NAME)["state"], state)
+                    if order.after:
+                        self.assertEqual(code.row(self.NAME)["next_try"], self.now + int(order.after))
+                    self.later(api)
+                    looked_for = "created" if order.sends else "unconfirmed"
+                    last = {"pending": "created", "sending": looked_for}.get(state, state)
+                    self.assertEqual(code.row(self.NAME)["state"], last)
+                    self.assertEqual(len(api.campaigns), last == "created")
+                    self.assertEqual(api.creations, 2 if again == "Yes" else 1)
+
+    def test_two_machines_and_a_death_at_each_step_make_one_campaign(self):
+        for orders, _, _ in CAMPAIGN_ROWS.values():
+            for number, order in enumerate(orders):
+                for dies_at in ("", *Campaigns.STEPS):
+                    case = {"answer": order.body[:60], "number": number, "dies_at": dies_at}
+                    with self.subTest(**case), self.night(order) as (api, code):
+                        self.at_once(api, lambda code: code.turn(self.NAME), dies_at)
+                        self.later(api)
+                        self.assertLessEqual(len(api.campaigns), 1)
+                        self.assertNotIn(code.row(self.NAME)["state"], ("pending", "sending"))
+                        if api.campaigns:
+                            self.assertEqual(code.row(self.NAME)["state"], "created")
+
+    def test_a_row_is_left_free_while_it_waits(self):
+        with self.night(error(429, "campaign-already-sending", after="3000")) as (api, code):
+            code.turn(self.NAME)
+            self.later(api, 45)
+            self.assertEqual((code.row(self.NAME)["state"], api.creations), ("pending", 1))
+            self.later(api, 10)
+            self.assertEqual((code.row(self.NAME)["state"], len(api.campaigns)), ("created", 1))
+
+    def test_what_is_always_busy_ends(self):
+        with self.night(*[error(429, "campaign-already-sending")] * 50) as (api, code):
+            self.later(api, 120)
+            self.assertEqual((code.row(self.NAME)["state"], api.creations), ("refused", 6))
+
+    def test_a_person_sends_it_again_and_it_is_one_more_request(self):
+        # The second one has no answer either, and the `Location` of the first one is of no campaign.
+        first = error(504, "campaign-unconfirmed", location=True)
+        for second in (CREATED, Answer(sends=True), Answer()):
+            with self.subTest(second.status, sends=second.sends), self.night(first, second) as (api, code):
+                code.turn(self.NAME)
+                self.later(api)
+                self.assertEqual((code.row(self.NAME)["state"], api.creations), ("unconfirmed", 1))
+                self.at_once(api, lambda code: code.send_it(self.NAME))
+                self.later(api)
+                if second.sends:  # a second click changes nothing
+                    self.at_once(api, lambda code: code.send_it(self.NAME))
+                self.later(api)
+                self.assertEqual((api.creations, len(api.campaigns)), (2, int(second.sends)))
+                self.assertEqual(code.row(self.NAME)["state"], "created" if second.sends else "unconfirmed")
+
+    def test_a_request_that_is_still_at_work_is_left_alone(self):
+        def another_machine():
+            self.now += 120
+            with self.process(api) as other:
+                other.turn(self.NAME)
+                seen.append(other.row(self.NAME)["state"])
+
+        with self.night() as (api, code):
+            seen, api.look = [], another_machine
+            code.turn(self.NAME)
+            self.assertEqual((seen, api.reads), (["sending"], []))
+            self.assertEqual((code.row(self.NAME)["state"], api.creations), ("created", 1))
+
+    def test_a_process_that_stopped_for_long_still_says_that_it_was_created(self):
+        def another_machine():
+            self.now += 700
+            with self.process(api) as other:
+                other.turn(self.NAME)
+                seen.append(other.row(self.NAME)["state"])
+
+        with self.night() as (api, code):
+            seen, api.look = [], another_machine
+            code.turn(self.NAME)
+            self.assertEqual((seen, code.row(self.NAME)["state"]), (["unconfirmed"], "created"))
+            self.at_once(api, lambda code: code.send_it(self.NAME))
+            self.later(api)
+            self.assertEqual(len(api.campaigns), 1)
+
+    def test_a_look_that_fails_is_no_answer(self):
+        with self.night(Answer(sends=True)) as (api, code):
+            code.turn(self.NAME)
+            api.blind = 3
+            for _ in range(3):
+                self.now += 60
+                code.turn(self.NAME)
+                self.assertEqual(code.row(self.NAME)["state"], "sending")
+            self.now += 60
+            code.turn(self.NAME)
+            self.assertEqual((code.row(self.NAME)["state"], api.creations), ("created", 1))
+
+    def test_the_campaign_of_another_row_is_not_this_one(self):
+        with self.night(CREATED, Answer()) as (api, code):
+            code.turn("offers")
+            code.turn(self.NAME)
+            self.later(api)
+            self.assertEqual((code.row(self.NAME)["state"], len(api.campaigns)), ("unconfirmed", 1))
+
+    def test_too_many_people_are_no_campaign(self):
+        with self.night() as (api, code):
+            code.turn(self.NAME, messages=101)
+            self.assertEqual((code.row(self.NAME)["state"], api.creations), ("refused", 0))
 
 
 def steps(workflow: str) -> list:
@@ -827,12 +1293,19 @@ class TestTheWorkflowsOfIntegrate(unittest.TestCase):
             with self.subTest(trigger):
                 self.assertRegex(text, rf"\npermissions:\n  contents: {permissions}\b[^\n]*\n\S")
                 self.assertNotRegex(text, r"pull_request_target:|\n  (push|schedule):|continue-on-error")
+                # Nothing but the checkout: a step that keeps files would keep the customers' list.
                 used = re.findall(r"uses: (\S+)", text)
                 self.assertTrue(used)
                 for action in used:
-                    self.assertRegex(action, r"^[\w-]+/[\w-]+@[0-9a-f]{40}$")
+                    self.assertRegex(action, r"^actions/checkout@[0-9a-f]{40}$")
+                self.assertEqual(text.count("          persist-credentials: false\n"), len(used))
                 for script in steps(text):
                     self.assertNotIn("${{", script, "what a person writes would be part of the script")
+
+    def test_the_check_is_not_for_a_fork_and_has_a_key_of_its_own(self):
+        text = self.workflow("pull_request")
+        self.assertIn("\n    if: github.event.pull_request.head.repo.full_name == github.repository\n", text)
+        self.assertEqual(set(re.findall(r"secrets\.(\w+)", text)), {"TOQUE_API_KEY"})
 
     def test_the_check_shows_no_message_and_leaves_no_list(self):
         checks = [step for step in steps(self.workflow("pull_request")) if "toque sms" in step]
@@ -842,8 +1315,15 @@ class TestTheWorkflowsOfIntegrate(unittest.TestCase):
 
     def test_the_send_needs_a_person_and_runs_once(self):
         text = self.workflow("workflow_dispatch")
-        for needed in (r"\nconcurrency:\n  group: ", r"\n    environment: ", r"\n    if: .*github\.run_attempt == 1"):
+        for needed in (
+            r"\nconcurrency:\n  group: sms-send\n  queue: max\n\S", r"\n    environment: sms\n",
+            r"\n    if: github\.run_attempt == 1 && github\.ref_name == github\.event\.repository\.default_branch\n",
+        ):  # fmt: skip
             self.assertRegex(text, needed)
+        self.assertNotIn("cancel-in-progress: true", text)
+        self.assertEqual(sum(step.count("toque sms send ") for step in steps(text)), 1)
+        # A secret with the name of the check's would be the check's where the environment is not there.
+        self.assertEqual(set(re.findall(r"secrets\.(\w+)", text)), {"TOQUE_SEND_API_KEY", "SMS_DATABASE_URL"})
 
     def test_the_client_comes_from_where_the_plugin_takes_it(self):
         plugin = read(PLUGINS / "toque/scripts/install-cli.sh")
@@ -895,11 +1375,11 @@ class TestTheWorkflowsOfIntegrate(unittest.TestCase):
         path.chmod(0o755)
 
     def send(self, **inputs) -> str:
-        """Run the last steps of the job as GitHub does, until one fails, and return what they show."""
+        """Run the job as GitHub does, but for the client and the list, until a step fails, and return what it shows."""
         (self.folder / "list.csv").write_text("phone,Nombre\n600000001,Lucía\n", encoding="utf-8")
         shown = ""
         for step in steps(self.workflow("workflow_dispatch")):
-            if "toque sms" in step or "gh api" in step:
+            if "install-toque.sh" not in step and "sms-list.sh" not in step:
                 result = subprocess.run(
                     ["bash", "-e", "-c", step], capture_output=True, cwd=self.folder, env={**self.env(), **inputs}
                 )
@@ -915,6 +1395,7 @@ class TestTheWorkflowsOfIntegrate(unittest.TestCase):
         everything = ["toque sms check", "gh api repos/shop/web/git/refs", "toque sms send"]
         for case, check, at_most, marked, expected in (
             ("all is right", right, "120", False, everything),
+            ("the send fails", right, "120", False, everything),
             ("more than they said", right, "119", False, everything[:1]),
             ("not a number", right, "all", False, everything[:1]),
             ("a number in quotes", right, '"9"', False, everything[:1]),
@@ -927,7 +1408,10 @@ class TestTheWorkflowsOfIntegrate(unittest.TestCase):
                 self.log.write_text("", encoding="utf-8")
                 (self.folder / "answer.json").write_text(json.dumps(check) if check else "", encoding="utf-8")
                 failed = int(not (check and check["valid"]))
-                self.command("toque", f'[ "$2" != check ] || {{ cat "{self.folder}/answer.json"; exit {failed}; }}')
+                self.command("toque", f"""case "$2" in
+                    check) cat "{self.folder}/answer.json"; exit {failed} ;;
+                    send) exit {int(case == "the send fails")} ;;
+                esac""")
                 self.command("gh", f"exit {int(marked)}")
                 shown = self.send(AT_MOST=at_most, CAMPAIGN="rebajas-enero")
                 log = self.log.read_text(encoding="utf-8").splitlines()
@@ -935,6 +1419,20 @@ class TestTheWorkflowsOfIntegrate(unittest.TestCase):
                 self.assertNotIn("Lucia", shown)
                 if len(log) > 1:
                     self.assertIn("ref=refs/tags/sms/rebajas-enero", log[1])
+                # Whoever reads the failure does not start it again with another name.
+                if case in ("the send fails", "sent before"):
+                    for words in ("::error::", "may have gone out", "toque sms list", "another name"):
+                        self.assertIn(words, shown)
+                else:
+                    self.assertNotIn("may have gone out", shown)
+
+    @unittest.skipUnless(shutil.which("bash"), "bash is not here")
+    def test_with_no_key_for_the_send_nothing_starts(self):
+        self.command("toque", "")
+        self.command("gh", "")
+        shown = self.send(AT_MOST="120", CAMPAIGN="rebajas-enero", TOQUE_API_KEY="")
+        self.assertIn("::error::Nothing was sent: the environment", shown)
+        self.assertEqual(self.log.read_text(encoding="utf-8"), "")
 
     @unittest.skipUnless(os.environ.get("TEST_TOQUE") and shutil.which("jq"), "TEST_TOQUE is not set, or no jq")
     def test_with_the_real_client(self):

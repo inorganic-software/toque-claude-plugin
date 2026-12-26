@@ -4,11 +4,14 @@ The rules, for whatever language they have. The paths and the fields are in `ope
 
 ## The request
 
-- `Authorization: Bearer` and the key, from `TOQUE_API_KEY`. Without it, the program does not start.
+- `Authorization: Bearer` and the key, from `TOQUE_API_KEY`. The program takes off the spaces and the line end that it
+  has around, and does not start with an empty one, nor with one that a header cannot have. It says so **without showing
+  it**: many HTTP clients write the whole value in the error of a header that they refuse, and it ends in the log.
 - The phone has nine digits and begins with 6 or 7: take `+34` and the spaces off before it is stored. What is not a
   Spanish mobile is not stored as a message: somebody corrects the data.
 - Leave `from` out: the messages leave from the number assigned to the service, and another one is refused.
 - Wait 30 seconds or more for the answer. To stop waiting does not stop the send: it only leaves you without knowing.
+- It follows no redirect: some clients take `Authorization` to the new address. A 3xx is one more answer.
 - The HTTP client repeats nothing by itself: "What sends twice by itself", below.
 
 ## What the code keeps
@@ -23,29 +26,33 @@ A row for each message, in their database. It is written in the transaction of w
 | `state` | One of the four below |
 | `first_try` | When the first request was made, written before it. toque forgets a key 24 hours after that |
 | `tries`, `next_try` | How many requests, and when the next one may be made |
+| `unanswered` | How many requests have no answer that says that they sent nothing: one more before each request, one less after such an answer. With 0, nothing went out |
 | `answer` | The status and the `type` of the last answer, or the `messageId`, for whoever looks |
 
 The states:
 
-- `pending`: it has to go out, or it is not known how its request ended. It is the only state that the code asks for,
-  a few times at most (6, for example), and for less than 24 hours (23, for example) from `first_try`.
+- `pending`: it has to go out, or it is not known how its request ended. It is the only state that the code asks for:
+  a few times (6, for example), each one a longer time after the one before, and for less than 24 hours (23, for
+  example) from `first_try`.
 - `sent`: it went out.
-- `refused`: nothing went out, and the same message would be refused again. A person corrects it.
-- `unconfirmed`: it may have gone out. The code never asks for it again.
+- `refused`: nothing went out, and the code does not ask again. A person corrects what `answer` says.
+- `unconfirmed`: it may have gone out, and the code never asks for it again.
 
 **When the process dies half way**, the row says `pending` and has a `first_try`. The next turn makes the same request
-with the same key, and toque answers how the first one ended, or sends it if it never arrived. When the time or the
-tries are over it is `unconfirmed`, and its `answer` says why.
+with the same key, and toque answers how the first one ended, or sends it if it never arrived.
 
-**When it is late**, a code or a reminder makes no sense any more. That hour is then the limit, in place of the 23. One
-that was never asked for by then is `refused`, with `too late` as its answer, and one that was is `unconfirmed`.
+**When the time or the tries are over**, it is `refused` if `unanswered` is 0, and `unconfirmed` if not. For a message
+that makes no sense after an hour, such as a code or a reminder, that hour is the time, in place of the 23.
 
 **Somebody looks** at `refused`, `unconfirmed`, and what is `pending` for more than an hour. The code tells them where
 they look already: their error tracker, an email, a page of their own. For one that is `unconfirmed`, they look for its
 phone, its time and the SHA-256 of its text (`contentSha256`) in `GET /v1/toque/sms/single/history`, or in
 https://toque.cc/dashboard/singlesms. If it is there as `sent` or `delivered`, it went out. If it is not there, or is
-`failed` for a timeout, **that does not prove that it was not sent**: they decide, and what they send is a new row, with
-a new key.
+`failed` for a timeout, **that does not prove that it was not sent**, and they decide.
+
+**What a person sends again** is a new row, with a new key and an `event` of its own, such as
+`order 1042 shipped, again 1`. Only what a person does writes one of those. With the same `event` nothing would be
+written: the code that adds a row says when it added none.
 
 **First the commit, then the request.** An SMS that is sent inside a transaction that goes back was sent all the same,
 and nothing says so.
@@ -66,8 +73,8 @@ not the API's**: a proxy or a gateway gave it, and it says nothing of the messag
 | 200, `success: true` | It went out. `messageId` is its ID | `sent` | No |
 | 200, `success: false` | An earlier request with this key failed, or nobody knows how it ended | `unconfirmed` | No |
 | 400 | Nothing went out: the phone, the text or another field is wrong | `refused` | No. Once corrected, it is a new row |
-| 401 | Nothing went out: the API key is wrong or revoked, and the rest would fail too. Stop, and tell somebody | `pending` | Yes, when the API key is right |
-| 402 | This request sent nothing: the credits do not cover it, and what is in progress counts as spent | `pending` | Yes, later, as in an hour |
+| 401 | This request sent nothing: the API key is wrong or revoked, and the rest would fail too. Stop, and tell somebody | `pending` | Yes, when the API key is right. It does not count in `tries` |
+| 402 | This request sent nothing: the credits do not cover it, and what is in progress counts as spent | `pending` | Yes, each hour, as long as the key lasts. It does not count in `tries` |
 | 409 | `idempotency-key-in-progress`: the first request is still at work | `pending` | Yes, after `Retry-After`: it gets the first one's answer |
 | 422 `message-refused` | Nothing went out: the operator does not take the number or the text | `refused` | No, nor with another key. Once corrected, it is a new row |
 | 422 `idempotency-key-reused` | An error of the code: the key was used with another phone or text | `unconfirmed` | No, nor with another key |
@@ -75,7 +82,7 @@ not the API's**: a proxy or a gateway gave it, and it says nothing of the messag
 | 500 | `sms-send-failed`, or any other: it may have gone out | `unconfirmed` | No |
 | 503 with a `type` | This request sent nothing: `operator-unavailable`, `credit-check-unavailable` or `idempotency-check-unavailable` | `pending` | Yes, after `Retry-After`, or a minute if it has none |
 | 503 with no `type` | It is of a proxy: it may have gone out | `unconfirmed` | No |
-| 504, or anything else | Any other answer, and any with no `type`: it may have gone out | `unconfirmed` | No |
+| 504, or anything else | Any other answer, a redirect, and any with no `type`: it may have gone out | `unconfirmed` | No |
 | No answer: a timeout, a cut connection | It may have gone out | `pending` | Yes: the answer says how the first one ended |
 
 - **"This request sent nothing" is of that request alone**: an earlier one of the same message may have sent it. That is
@@ -83,45 +90,77 @@ not the API's**: a proxy or a gateway gave it, and it says nothing of the messag
 - **Never a new key for a message whose end is not known**: with a new key it is another message.
 - 24 hours after the first request toque forgets the key, and the same request would send again. Before that, stop.
 
+An answer that has something odd, such as a `Retry-After` that is not a number, is one more case of the table: it does
+not stop the messages behind it.
+
 To many people, it is not a loop of these: from 40 in progress they are refused. It is a campaign.
 
 ## A campaign
 
-**It has no key against sending twice**, so what is below takes its place.
+**It has no key against sending twice**, so its row takes that place. **The code never creates it again after a 504 or
+after no answer**: it looks for it, and if it is not there a person decides. It has a cost, and you tell them: a
+campaign of the night that a 504 stopped waits until somebody comes. It is cheaper than two.
 
-1. The code makes the list each time, with a CSV library: `phone` and the columns of the template, one row for each
-   phone, without those who said no. A column `Name` is `{{.Name}}` in the template: a capital, and only letters. Up to
-   204800 bytes it goes in the request.
-2. `POST /v1/toque/sms/bulk/check`, with the same files. It sends and charges nothing, and can be repeated. **It answers
-   200 to a campaign with errors too.** Go on only if `valid` is `true`, `creditsMissing` is 0 (if not, only the first
-   ones of the list would get it) and `totalMessages` is not over a maximum that the person gave: a query with an error
-   can bring every customer. Ask them which `warnings` stop it: a `duplicate_phone` gets the message twice. If it does
-   not go on, there is no campaign, and somebody is told.
-3. A row for the campaign, before the request: a unique `name`, as `reminders 2026-12-26`, its `state`, `first_try`,
-   `totalMessages`, and the `href` when it comes. The second run of the same night finds it, and stops.
-4. `POST /v1/toque/sms/bulk`, once.
+| State | What it means |
+|---|---|
+| `pending` | Nothing is out. It can go from `next_try` on |
+| `sending` | One process has it, and its request may be out |
+| `created` | It was created, at its `href` |
+| `refused` | Nothing was created, and the code does not try again |
+| `unconfirmed` | Nobody knows. It was looked for, and it was not there |
+
+The cron of the night, and then a timer each minute as the one of the messages, do this:
+
+1. **The row is written first**, `pending`, with a unique `name` such as `reminders 2026-12-26`. If it is there, nothing
+   is written, and its state says what comes next. One that is still `pending` when it makes no sense any more, as the
+   one of last night, is `refused`.
+2. The code makes the list, with a CSV library: `phone` and the columns of the template, one row for each phone, without
+   those who said no. A column `Name` is `{{.Name}}` in the template: a capital, and only letters. Up to 204800 bytes it
+   goes in the request.
+3. `POST /v1/toque/sms/bulk/check`, with the same files. It sends and charges nothing, and can be repeated. **It answers
+   200 to a campaign with errors too.** It goes on only if `valid` is `true`, `creditsMissing` is 0 (if not, only the
+   first ones of the list would get it) and `totalMessages` is not over a maximum that the person gave: a query with an
+   error can bring every customer. Ask them which `warnings` stop it: a `duplicate_phone` gets the message twice. If it
+   does not go on, it is `refused`, and somebody is told. If the check could not be made, it is made again in a minute.
+4. **One process takes the row**, with the first of these. **Who changes no row stops**: another one has it. So does
+   who gets an error.
+
+   ```sql
+   UPDATE campaigns SET state = 'sending', asked_at = :now, next_try = :now + 600, tries = tries + 1,
+     messages = :messages, href = NULL
+     WHERE name = :name AND state = 'pending' AND next_try <= :now;
+   -- What a person does to send it, once they have looked:
+   UPDATE campaigns SET state = 'pending', next_try = :now, tries = 0
+     WHERE name = :name AND state = 'unconfirmed';
+   ```
+
+5. After the commit, `POST /v1/toque/sms/bulk`, once, on a new connection, and with a limit of time well under those 600
+   seconds. What came back goes in its `answer`, for whoever looks, and changes the row only if it is still `sending`,
+   but for a 202, which is always written:
 
 | What came back | What it means | State | The same request again? |
 |---|---|---|---|
 | 202 | It was created, and goes on by itself. Keep its `href` | `created` | No |
 | 400, 401, 404, 409, 413 | Nothing was created | `refused` | No: a person corrects it first |
-| 408, 429 or 503, with a `type` | Nothing was created: it was slow to arrive, or another large one is going out | `pending` | Yes, after `Retry-After` or a minute, a few times. Then it is `refused` |
-| 500 with a `type` | Nothing was created | `refused` | Not by the code. A person can start it again, but not with `credit-check-failed` |
-| 504 `campaign-unconfirmed` | It may be running. `Location` says where, if it is | `unconfirmed` | **No.** First, look for it |
-| No answer, or any other with no `type` | It may be running | `unconfirmed` | **No.** First, look for it |
+| 408, 429 or 503, with a `type` | Nothing was created: it was slow to arrive, or another large one is going out | `pending` | Yes, from step 2, when `Retry-After` says, or in a minute. After a few times, it is `refused` |
+| 500 with a `type` | Nothing was created | `refused` | No. A person can start it again, but not with `credit-check-failed` |
+| 504 `campaign-unconfirmed` | It may be running, at its `Location`, which goes in `href` | `sending` | No: in a minute, it is looked for |
+| No answer, or any other with no `type` | It may be running | `sending` | No: in a minute, it is looked for |
 
-A row that is `pending`, with a `first_try` of more than ten minutes ago, is of a process that died half way: it is
-`unconfirmed` too. A later one may be of another machine, which is still at work: it is left alone.
+A person who has corrected one that was `refused` puts it back in `pending` in the same way.
 
-**To look for it**, now and again after a minute, as it can take that long to show:
+**To look for it.** The timer takes each row in `sending` whose `next_try` has come: that minute after the request, or
+the 600 seconds of a process that died. It creates nothing, and never goes back to `pending`:
 
-- With a `Location`, `GET /v1/toque/sms/bulk/{bulkId}`. A 200, or a 503 `status-unavailable`: it was created. A 404,
-  still after that minute: it was not, and it can be created, once more. A 500: it is not known yet.
-- With none, `GET /v1/toque/sms/bulk`: one of its time (`createdAt`, and five minutes before, as two clocks do not
-  agree), that no other row has, with the same `totalMessages` or with none yet. If it is there, it is that one. If it
-  is not, the code leaves it `unconfirmed`, and a person decides, with https://toque.cc/dashboard/bulksms too.
+- With an `href`, `GET /v1/toque/sms/bulk/{bulkId}`. A 200, or a 503 `status-unavailable`: `created`. A 404:
+  `unconfirmed`.
+- With none, `GET /v1/toque/sms/bulk`: one with a `createdAt` from five minutes before `asked_at`, as two clocks do not
+  agree, that no other row has, and with the same `totalMessages` or with none yet. If it is there, `created`, with its
+  `href`. If it is not, `unconfirmed`.
+- With any other answer, or none, nothing is known yet: again in a minute.
 
-To look repeats nothing, so the code can do it by itself. One night with no campaign is better than two campaigns.
+Whoever gets an `unconfirmed` looks in https://toque.cc/dashboard/bulksms before they send it: what is not there now can
+have been late to show.
 
 **To follow it**, `GET /v1/toque/sms/bulk/{bulkId}` each minute, until `status` is `completed`, `cancelled` or `failed`.
 `completed` does not say that everybody got it: tell somebody of `failedCount`, `notSentCount` and `unconfirmedCount`.
@@ -131,83 +170,102 @@ The code does not send to those again. Before the end, nobody does: the campaign
 **Over 204800 bytes**, the list is uploaded first: `POST /v1/toque/sms/bulk/uploads` answers an `uploadId` and an
 `uploadUrl`. The file is `PUT` there with no `Authorization`, and that address is a secret, which no log has. Then the
 check and the campaign take `user_data_upload_id` in place of `user_data_csv`. This check answers 202, and
-`GET /v1/toque/sms/bulk/check/{checkId}` says how it ended. Keep the `uploadId` in the row before the campaign is
-created: **an upload makes one campaign**, so after no answer or a 504 the same request, with the same template, can be
-repeated, for 24 hours from the upload. If the answer to an upload is `large-campaigns-unavailable`, make files of up to
-204800 bytes, each with the row of the headers and with its own row in the database. Create one when the one before has
-ended.
+`GET /v1/toque/sms/bulk/check/{checkId}` says how it ended. The `uploadId` goes in the row with the change to `sending`:
+**an upload makes one campaign**, so that a row in `sending` that has one is not looked for. The same request, with the
+same template, is made again, for 24 hours from the upload. After them, it is looked for.
+
+**In parts**, if the answer to an upload is `large-campaigns-unavailable`: files of up to 204800 bytes, each with the
+row of the headers. **The parts are fixed, and written, before the first one is created**: each has its row
+(`reminders 2026-12-26, part 1 of 3`) with its own list, which is not made again. With another query in the middle,
+somebody would be in two of them. One is created when the one before has ended.
 
 ## An example
 
-A single message in Python, with no library: the four states, the key and the table. It is here to see the decisions,
+A single message in Python, with no library: the row, the four states and the table. It is here to see the decisions,
 not to be copied into a project that has another language, another database or a queue.
 
 ```python
 import json
 import os
+import re
 import time
 import uuid
 from http.client import HTTPException
 from urllib.error import HTTPError
-from urllib.request import Request, urlopen
+from urllib.request import HTTPRedirectHandler, Request, build_opener
 
 URL = os.environ.get("TOQUE_API_URL", "https://api.toque.cc") + "/v1/toque/sms/single"
-HEADERS = {"Authorization": "Bearer " + os.environ["TOQUE_API_KEY"], "Content-Type": "application/json"}
-TIMEOUT, WAIT, TRIES, LAST = 30, 60, 6, 23 * 3600  # seconds, but for the tries
+KEY = os.environ["TOQUE_API_KEY"].strip()
+if not re.fullmatch("[!-~]+", KEY):
+    raise SystemExit("TOQUE_API_KEY is empty, or has something that a key does not have")
+HEADERS = {"Authorization": f"Bearer {KEY}", "Content-Type": "application/json"}
+TIMEOUT, MINUTE, HOUR, TRIES = 30, 60, 3600, 6
 TABLE = """CREATE TABLE IF NOT EXISTS sms (event TEXT PRIMARY KEY, key TEXT, phone TEXT, text TEXT,
-    state TEXT DEFAULT 'pending', first_try REAL, next_try REAL DEFAULT 0, tries INTEGER DEFAULT 0, answer TEXT)"""
+    state TEXT DEFAULT 'pending', first_try REAL, next_try REAL DEFAULT 0, tries INTEGER DEFAULT 0,
+    unanswered INTEGER DEFAULT 0, answer TEXT)"""
+
+
+class NoRedirect(HTTPRedirectHandler):
+    def redirect_request(self, *args):
+        return None
 
 
 def add(db, event, phone, text):
-    """Called in the transaction of the event. The same event again adds nothing."""
-    db.execute("INSERT OR IGNORE INTO sms (event, key, phone, text) VALUES (?, ?, ?, ?)",
-               (event, str(uuid.uuid4()), phone, text))
+    """Called in the transaction of the event. False if the event had its row already, and nothing was added."""
+    return db.execute("INSERT OR IGNORE INTO sms (event, key, phone, text) VALUES (?, ?, ?, ?)",
+                      (event, str(uuid.uuid4()), phone, text)).rowcount == 1
 
 
 def send_pending(db):
     """Called each minute, by one timer or by several: one request for each message whose time has come."""
     now = time.time()
-    for event, key, phone, text, first, tries, answer in db.execute(
-            "SELECT event, key, phone, text, first_try, tries, answer FROM sms"
+    for event, key, phone, text, first, tries in db.execute(
+            "SELECT event, key, phone, text, first_try, tries FROM sms"
             " WHERE state = 'pending' AND next_try <= ?", (now,)).fetchall():
-        state, wait = "unconfirmed", 0
-        if tries < TRIES and now - (first or now) < LAST:
-            db.execute("UPDATE sms SET first_try = COALESCE(first_try, ?), tries = tries + 1 WHERE event = ?",
-                       (now, event))
-            db.commit()  # it is on disk before the request
-            state, answer, wait = ask(key, phone, text)
-        db.execute("UPDATE sms SET state = ?, answer = ?, next_try = ? WHERE event = ? AND state = 'pending'",
-                   (state, answer, now + wait, event))
+        if tries >= TRIES or now - (first or now) >= 23 * HOUR:
+            db.execute("UPDATE sms SET state = CASE unanswered WHEN 0 THEN 'refused' ELSE 'unconfirmed' END"
+                       " WHERE event = ? AND state = 'pending'", (event,))
+            db.commit()
+            continue
+        db.execute("UPDATE sms SET first_try = COALESCE(first_try, ?), tries = tries + 1,"
+                   " unanswered = unanswered + 1 WHERE event = ?", (now, event))
+        db.commit()  # it is on disk before the request
+        state, answer, wait = ask(key, phone, text)
+        nothing = state == "pending" and answer != "no answer"  # this request, for sure, sent nothing
+        free = nothing and answer[:3] in ("401", "402")  # and it is no fault of the message
+        db.execute("UPDATE sms SET state = ?, answer = ?, next_try = ?, tries = tries - ?, unanswered = unanswered - ?"
+                   " WHERE event = ? AND state = 'pending'",
+                   (state, answer, now + max(wait, MINUTE * 2 ** tries), free, nothing, event))
         db.commit()
-        if state == "pending" and answer.startswith("401"):
+        if nothing and answer.startswith("401"):
             raise RuntimeError("toque refuses the API key: nothing goes out until somebody changes it")
 
 
 def ask(key, phone, text):
-    """The state that an answer leaves, the answer for whoever looks, and the seconds until the next request."""
+    """The state that an answer leaves, the answer for whoever looks, and the seconds that it asks to wait."""
     request = Request(URL, json.dumps({"phoneNumber": phone, "message": text}).encode(),
                       {**HEADERS, "X-Idempotency-Key": key})
     try:
         try:
-            response = urlopen(request, timeout=TIMEOUT)
+            response = build_opener(NoRedirect).open(request, timeout=TIMEOUT)
         except HTTPError as error:
             response = error
         with response:
-            status, after, body = response.status, response.headers["Retry-After"], response.read()
+            status, after, body = response.status, response.headers["Retry-After"] or "", response.read()
     except (HTTPException, OSError):
-        return "pending", "no answer", WAIT
+        return "pending", "no answer", 0
     try:
         body = json.loads(body)
         code = body.get("type", "").rsplit("/", 1)[-1]
     except (AttributeError, ValueError):
         body, code = {}, ""
     if status == 200 and body.get("success") is True:
-        return "sent", body["messageId"], 0
+        return "sent", str(body.get("messageId")), 0
     answer = f"{status} {code}"
     if code and status in (401, 402):
-        return "pending", answer, 3600
+        return "pending", answer, HOUR
     if code and status in (409, 429, 503):
-        return "pending", answer, int(after or WAIT)
+        return "pending", answer, min(int(after), HOUR) if after.isdecimal() else 0
     if code and status == 400 or code == "message-refused":
         return "refused", answer, 0
     return "unconfirmed", answer, 0
@@ -220,10 +278,23 @@ Look for each of these in their project. It sends twice, and nobody wrote that i
 | What there is | What it does | What to do |
 |---|---|---|
 | **A queue that runs a job again**: Sidekiq, 25 times if nobody says otherwise; Celery with `autoretry_for` or `acks_late`; BullMQ with `attempts`, or a job that it takes for stalled; Laravel with `tries`, or a `retry_after` shorter than the job; SQS, which can give a message twice | The job runs again, also when it had sent | The job gets the `event`, never makes the key, and does what the row says. With `sent`, `refused` or `unconfirmed` it ends well and does nothing. With `pending` it comes back at `next_try`, or a timer takes it. A campaign's job is not repeated by the queue |
-| **An HTTP client that repeats**: `Retry` of `urllib3`, `axios-retry`, `go-retryablehttp`, a middleware of Guzzle, `retryOnConnectionFailure` of OkHttp, a `@retry` over the function, a proxy or a service mesh on the way out | It repeats what the table says not to | Turn it off for toque: the code follows the table. In Go, `net/http` itself repeats a POST that has an `X-Idempotency-Key` when its connection is cut: that is right for a message, and it is why a campaign must not have that header |
+| **An HTTP client that repeats, because somebody asked it to**: `Retry` of `urllib3`, `axios-retry`, `go-retryablehttp`, a middleware of Guzzle, a `@retry` over the function, a proxy or a service mesh on the way out | It repeats what the table says not to | Turn it off for toque: the code follows the table |
+| **One that repeats and nobody asked**, when the connection is cut: see below | Two POST for one call. A message has its key. A campaign has nothing | The campaign goes on a new connection, with the options of below, and with the test |
 | **An event that comes twice**: a webhook, a double click, a page that is sent again | Two messages for one thing | The `event` is the thing, as `order 1042 shipped`, and not the ID of the request nor the time. What stops the second is the unique column, and not a look before the insert |
 | **The same cron in two machines**, or a Job of Kubernetes, which starts again 6 times if nobody says otherwise | Two campaigns | The row with the unique name of that night, before the request. `backoffLimit: 0` in the Job |
 | **A transaction that is repeated** or goes back | The request is made again, or nobody knows of it | The row inside, the request after the commit |
+
+**A POST that the client repeats by itself.** The server takes it, closes with no answer, and the client sends it again:
+
+- PHP, and whatever is made on curl (libcurl) in any language: on a connection that was used before, which is what "the
+  check, then the campaign" does with one handle. `CURLOPT_FRESH_CONNECT` for the campaign.
+- Java, `HttpURLConnection`: on a new connection too. `-Dsun.net.http.retryPost=false`, or `java.net.http.HttpClient`,
+  which sends one.
+- Go, `net/http`: if the request has an `X-Idempotency-Key`. A campaign never has that header.
+- OkHttp: `retryOnConnectionFailure(false)`.
+
+**In any language, a test says it**: a server of the test that answers one request and leaves the connection open, then
+takes the request and closes with no answer, and counts. With the same client, it has to count one.
 
 ## The logs
 

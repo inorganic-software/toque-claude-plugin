@@ -21,9 +21,9 @@ toque.cc sends SMS to Spanish mobiles only, each part of an SMS costs a credit, 
    TOQUE_API_KEY=fake TOQUE_API_URL=http://127.0.0.1:8080 npm test
    ```
 
-   In PowerShell, `$env:TOQUE_API_KEY='fake'; $env:TOQUE_API_URL='http://127.0.0.1:8080'; npm test`. A key alone is not
-   enough, as a program can read it from somewhere else. Step 4 says how their code gets the address, and what to do
-   until it does.
+   In PowerShell, `$env:TOQUE_API_KEY='fake'; $env:TOQUE_API_URL='http://127.0.0.1:8080'; npm test`. The address is what
+   protects you, as a program can read its key from somewhere else: step 4 says how their code gets it, what to do until
+   it does, and step 5 how you see it before the first run.
 2. **No real SMS, not even one to try, unless the person asks for it and gives the number.** Then, "A real one", below.
 3. **No generic retry on a call that sends.** What may be sent again, when, and with which key, is in a table of
    [reference/api.md](reference/api.md), and the code does what the table says.
@@ -114,17 +114,19 @@ as toque does, and it counts the requests and the messages. With it, at least:
 | The process dies between the row and the request, and starts again | 1 | `sent` |
 | 503 with a `type`, and then 200 | 1, both with the same key | `sent` |
 | 500, or a 503 that is an HTML page | No second request | `unconfirmed` |
-| A campaign with no answer, and the job runs again | No second campaign | `created` if it is found, or `unconfirmed` |
+| A campaign with no answer, and the job runs again | No second request | `created` if it is found, or `unconfirmed` |
+| Two processes start the same campaign at once | 1 | `created` |
+| The server takes the campaign and closes, on a connection used before | One request arrives | `sending`, until it is looked for |
 | A test with no fake | Nothing | The test fails |
 
-Before the first run, make sure that nothing with the real key is in the way:
+**Print the address that the code is going to use, before the first run and in every project**, from their own settings
+and never with the key: a `.env` that is read over the environment, or a secret manager, takes the place of what the
+command says. If it is not of this machine, nothing runs. And nothing with the real key can be in the way:
 
 - **What was running already has its own key.** Do not call a server that they had started, nor put a job where a worker
   of theirs takes it, nor use its database. Start your own, with the fake key, an empty database and another queue.
 - A container does not see the variables of the command: `docker compose run -e TOQUE_API_KEY=fake`, and the address the
   same way.
-- A project that reads `.env` over the environment, or takes the key from a secret manager, ignores the key of the
-  command. The address still protects you: print the one that the code is going to use, never the key.
 
 Then break it yourself, once, with those cases, and count.
 
@@ -154,7 +156,8 @@ found, with file and line, before you change it:
 1. **The key where others can read it**: in the code, in git, in an app, in the JavaScript of a page. Do not print it:
    `git grep -l` gives only names. It is lost, and also in the history: they revoke it and make another.
 2. **A send that is repeated with no key, or with a new one for each try**: a loop, a decorator, the queue, the HTTP
-   client, a UUID that is made next to the request. "It retries three times" is up to three SMS.
+   client (also by itself, as PHP's curl and Java's `HttpURLConnection`), a UUID that is made next to the request. "It
+   retries three times" is up to three SMS.
 3. **A campaign that is created again** after a timeout or a 504, by the code, by the queue or by a second cron.
 4. **A 500, or a 200 with `success: false`, taken as "it was not sent"**, and sent again.
 5. Tests, or a staging system, that reach the real address.
