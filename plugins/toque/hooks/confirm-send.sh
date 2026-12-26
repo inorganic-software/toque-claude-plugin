@@ -79,8 +79,9 @@ if has -i 'toque' || has -i '\$\{?[a-z_][a-z0-9_]*\}?[[:space:]]+sms[[:space:]]'
   has -i "$sms"'[[:space:]]([^;&|]*[[:space:]])?(send|single)'"$word_end" && ask
   # The subcommand in a variable: toque sms -k "$KEY" "$step"
   has -i "$sms$options"'[[:space:]]+\$' && ask
-  # The subcommand in another place: T="toque sms"; $T send, for step in ('check', 'send'): run(['toque', 'sms', step])
-  has -i "$sms$options"'[[:space:])]*[;&|,]' && has -i '[^a-z0-9._/-](send|single)'"$word_end" && ask
+  # The subcommand in another place, so that `sms` ends a command, a string or a list, or a placeholder follows it:
+  # T="toque sms"; $T send, base = ['toque', 'sms'], f"toque sms {step}"
+  has -i "$sms$options"'[[:space:])]*[];&|,#<{%]' && has -i '[^a-z0-9._/-](send|single)'"$word_end" && ask
 fi
 
 # A path alone may be a search, as in grep -rn "/sms/single" src: it counts next to a sign of a call.
