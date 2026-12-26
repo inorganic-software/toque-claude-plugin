@@ -1549,6 +1549,37 @@ class BuildTest(CampaignTest):
         (self.out / "test-1/sent.txt").write_text("x", encoding="utf-8")
         self.build("b.csv", "movil\n600000002\n", "--phone", "movil")
 
+    def test_a_campaign_is_open_when_all_its_sends_were_refused(self):
+        source = self.write("a.csv", "movil\n600000001\n")
+        build = ("build", source, "--phone", "movil", "--out", self.out)
+        now = "2027-01-15T09:30:00Z"
+        for steps, is_open in {
+            ("sending", "failed"): True,
+            ("sending", "failed", "sending", "failed"): True,
+            ("sending",): False,
+            ("sending", "sent sms-bulk-1"): False,
+            ("sending", "not-confirmed"): False,
+            ("sending", "failed", "sending"): False,
+            ("sending", "sent sms-bulk-1", "sending", "failed"): False,
+            ("sending", "sending", "failed"): False,
+            ("failed",): False,
+            ("sending", "failed", "failed"): False,
+            ("sending", "failed", "something else"): False,
+            ("sending", "failed", ""): False,
+            (): False,
+        }.items():
+            for end in ("\n", "\r\n"):
+                for place in ("sent.txt", "part-2/sent.txt"):
+                    with self.subTest(steps, end=end, place=place):
+                        mark = self.out / place
+                        mark.parent.mkdir(exist_ok=True)
+                        mark.write_bytes("".join(f"{now} {step}{end}" for step in steps).encode("ascii"))
+                        if is_open:
+                            self.assertEqual(self.run_here(*build)[0], 0)
+                        else:
+                            self.assertIn("sent.txt", self.refuses(*build))
+                        mark.unlink(missing_ok=True)
+
     def test_build_does_not_replace_the_file_that_it_reads(self):
         for name in ("recipients.csv", "rejected.csv"):
             source = self.out / name
@@ -1716,6 +1747,15 @@ class SplitTest(CampaignTest):
                 self.assertIn("sent.txt", self.refuses_to_split("--max-bytes", 200))
                 self.assertIn("sent.txt", self.refuses_to_split())
                 (self.out / sent).unlink()
+
+    def test_parts_whose_sends_were_all_refused_are_replaced(self):
+        self.list_of(10)
+        self.split("--max-bytes", 200)
+        for place in (self.out, self.out / "part-1"):
+            (place / "sent.txt").write_bytes(b"2027-01-15T09:30:00Z sending\n2027-01-15T09:30:01Z failed")
+        self.split("--max-bytes", 200)
+        self.assertEqual(sorted(files_in(self.out / "part-1")), ["message.txt", "recipients.csv"])
+        self.assertIn("sent.txt", files_in(self.out))
 
     def test_split_removes_only_what_a_split_makes(self):
         self.list_of(10)

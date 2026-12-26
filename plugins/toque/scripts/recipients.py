@@ -1003,7 +1003,9 @@ def _describe_build(table: Table, columns: list[Column], selection: Selection) -
 # --- The folder of a campaign ---
 
 _RECIPIENTS, _REJECTED, _MESSAGE = "recipients.csv", "rejected.csv", "message.txt"
-_SENT = "sent.txt"  # the script that sends makes it before it starts
+_SENT = "sent.txt"  # the script that sends writes a line in it for each step
+# `failed` is a send that the API refused, and nobody had a message. Any other thing may have been a send.
+_NOTHING_SENT = re.compile(r"(?:\S+ sending\r?\n\S+ failed(?:\r?\n|\Z))+")
 
 
 def _csv_bytes(rows: Iterable[Iterable[object]]) -> bytes:
@@ -1045,10 +1047,12 @@ def _named_as_parts(folder: Path) -> list[Path]:
 def _refuse_a_sent_campaign(folder: Path) -> None:
     """The list of a campaign that was sent is what says who has the message: another one cannot take its place."""
     for place in (folder, *filter(Path.is_dir, _named_as_parts(folder))):
-        if _SENT in os.listdir(place):
+        if _SENT not in os.listdir(place):
+            continue
+        if not _NOTHING_SENT.fullmatch(_read_bytes(place / _SENT).decode("utf-8", "replace")):
             raise SourceError(
-                f'"{_one_line(str(place))}" has a {_SENT}: it was sent, or somebody tried to, so its lists stay as '
-                "they are. Make another campaign with init"
+                f'"{_one_line(str(place))}" has a {_SENT} with a send that did not fail: it may have been sent, so its '
+                "lists stay as they are. Make another campaign with init"
             )
 
 
@@ -1075,7 +1079,7 @@ def _earlier_parts(folder: Path) -> list[Path]:
     for part in parts:
         is_folder = part.is_dir() and not part.is_symlink()
         made_here = is_folder and re.fullmatch("part-[1-9][0-9]*", part.name)
-        if not made_here or not {_RECIPIENTS, _MESSAGE}.issuperset(os.listdir(part)):
+        if not made_here or not {_RECIPIENTS, _MESSAGE, _SENT}.issuperset(os.listdir(part)):
             raise SourceError(
                 f'"{_one_line(str(part))}" is not as a split leaves it, so it is not removed: take it out of the '
                 "campaign's folder"
@@ -1085,7 +1089,7 @@ def _earlier_parts(folder: Path) -> list[Path]:
 
 def _remove_parts(parts: Iterable[Path]) -> None:
     for part in parts:
-        for name in (_RECIPIENTS, _MESSAGE):
+        for name in (_RECIPIENTS, _MESSAGE, _SENT):
             (part / name).unlink(missing_ok=True)
         part.rmdir()
 
