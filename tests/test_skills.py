@@ -1,9 +1,13 @@
-"""The form of the skills, what `campaign` names and quotes, and the lines of `setup` that store the API key, run in a
-terminal as people paste them."""
+"""The form of the skills, what `campaign` names and quotes, the example and the workflows of `integrate`, which are run
+here, and the lines of `setup` that store the API key, run in a terminal as people paste them."""
 
 from __future__ import annotations
 
+import contextlib
 import fnmatch
+import hashlib
+import http.server
+import json
 import os
 import re
 import shlex
@@ -17,7 +21,9 @@ import threading
 import time
 import unittest
 from pathlib import Path
+from unittest import mock
 
+from tests.fake_api import FakeApi
 from tests.shell import wait_until
 from tests.test_recipients import recipients
 
@@ -30,6 +36,7 @@ PLUGINS = Path(__file__).resolve().parent.parent / "plugins"
 SKILLS = PLUGINS / "toque/skills"
 SETUP = SKILLS / "setup/SKILL.md"
 CAMPAIGN = SKILLS / "campaign/SKILL.md"
+INTEGRATE = SKILLS / "integrate/SKILL.md"
 
 # Seconds for what a terminal does at once. There are many of these tests, and each one waits this long when it fails.
 LIMIT = 20
@@ -60,8 +67,9 @@ def rules(skill: Path) -> list:
 
 
 def blocks(path: Path) -> list:
-    """The code blocks of a file, each as its language and its text."""
-    return re.findall(r"^```(\w*)\n(.*?)^```$", read(path), re.M | re.S)
+    """The code blocks of a file, also the ones inside a list, each as its language and its text."""
+    found = re.findall(r"^( *)```(\w*)\n(.*?)^\1```$", read(path), re.M | re.S)
+    return [(language, re.sub(f"^{indent}", "", text, flags=re.M)) for indent, language, text in found]
 
 
 def lines_that_store_the_key(language: str) -> str:
@@ -473,6 +481,495 @@ class TestCampaign(unittest.TestCase):
             with self.subTest(name):
                 deleted = any(fnmatch.fnmatchcase(name.split("/")[-1], pattern) for pattern in patterns)
                 self.assertEqual(deleted, name in made)
+
+
+class Answer:
+    """What the API does with a request: what it answers, and whether the message goes out. With no status it closes the
+    connection, or says nothing until the client has gone. `kept` is what it answers from then on to the same key."""
+
+    def __init__(self, status=None, body="", sends=False, after=None, silent=False, kept=None):
+        self.status, self.body, self.sends, self.after, self.silent = status, body, sends, after, silent
+        self.kept = kept or (OK if sends else None)
+
+
+def error(status: int, code: str, **more) -> Answer:
+    body = {"type": f"https://api.toque.cc/errors/{code}", "title": code, "status": status, "detail": "of a test"}
+    return Answer(status, json.dumps(body), **more)
+
+
+OK = Answer(200, json.dumps({"success": True, "messageId": "msg-1", "creditsRemaining": 9}))
+SENT = Answer(200, OK.body, sends=True)
+NOT_KNOWN = Answer(200, json.dumps({"success": False, "messageId": "", "creditsRemaining": 0, "error": "not known"}))
+PAGE = "<html><h1>Service Unavailable</h1></html>"
+
+# For each row of the table of `integrate` on a single message, by its first cell: what the API does with the first
+# request, how many requests reach it until the message has a last state, and how many messages go out.
+ROWS = {
+    "200, `success: true`": [(SENT, 1, 1)],
+    "200, `success: false`": [(NOT_KNOWN, 1, 0)],
+    "400": [(error(400, "invalid-request"), 1, 0)],
+    "401": [(error(401, "unauthorized"), 2, 1)],
+    "402": [(error(402, "insufficient-credits"), 2, 1)],
+    "409": [(error(409, "idempotency-key-in-progress", after="5", sends=True), 2, 1)],
+    "422 `message-refused`": [(error(422, "message-refused"), 1, 0)],
+    "422 `idempotency-key-reused`": [(error(422, "idempotency-key-reused"), 1, 0)],
+    "429": [(error(429, "too-many-sends", after="1"), 2, 1)],
+    "500": [
+        (error(500, "sms-send-failed", sends=True, kept=NOT_KNOWN), 1, 1),
+        (error(500, "internal-error"), 1, 0),
+    ],
+    "503 with a `type`": [
+        (error(503, "operator-unavailable", after="5"), 2, 1),
+        (error(503, "credit-check-unavailable"), 2, 1),
+        (error(503, "idempotency-check-unavailable"), 2, 1),
+    ],
+    "503 with no `type`": [(Answer(503, PAGE), 1, 0), (Answer(503, PAGE, sends=True, after="1"), 1, 1)],
+    "504, or anything else": [
+        (Answer(504, PAGE, sends=True), 1, 1),
+        (Answer(502, PAGE), 1, 0),
+        (Answer(200, PAGE), 1, 0),
+        (Answer(200, "[]"), 1, 0),
+        (Answer(429, PAGE), 1, 0),
+    ],
+    "No answer: a timeout, a cut connection": [
+        (Answer(sends=True), 2, 1),
+        (Answer(sends=True, silent=True), 2, 1),
+        (Answer(), 2, 1),
+    ],
+}
+
+
+class KeyedApi(http.server.ThreadingHTTPServer):
+    """An API that keeps each message by its key, as the one of toque does. What it has no order for, it sends."""
+
+    daemon_threads = True
+
+    def __init__(self, *orders):
+        super().__init__(("127.0.0.1", 0), KeyedHandler)
+        self.orders, self.lock, self.closing = list(orders), threading.Lock(), threading.Event()
+        self.requests, self.messages, self.kept = [], [], {}
+        self.look = lambda: None  # what a test looks at while a request is here
+        self.url = f"http://127.0.0.1:{self.server_port}"
+
+    def __enter__(self):
+        threading.Thread(target=self.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True).start()
+        return self
+
+    def __exit__(self, *_):
+        self.closing.set()
+        self.shutdown()
+        self.server_close()
+
+
+class KeyedHandler(http.server.BaseHTTPRequestHandler):
+    server: KeyedApi
+
+    def log_message(self, *args):
+        pass
+
+    def do_POST(self):
+        api, key = self.server, self.headers["X-Idempotency-Key"]
+        body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        with api.lock:
+            api.look()
+            api.requests.append((self.path, self.headers["Authorization"], key, body))
+            answer = api.kept.get(key) or (api.orders.pop(0) if api.orders else SENT)
+            if answer.sends:
+                api.messages.append(body)
+            if answer.kept:
+                api.kept[key] = answer.kept
+        if answer.silent:
+            api.closing.wait(LIMIT)
+        if answer.status is None:
+            return
+        self.send_response(answer.status)
+        if answer.after:
+            self.send_header("Retry-After", answer.after)
+        self.send_header("Content-Length", str(len(answer.body.encode())))
+        self.end_headers()
+        with contextlib.suppress(OSError):
+            self.wfile.write(answer.body.encode())
+
+
+def part(path: Path, title: str) -> str:
+    return read(path).split(f"\n## {title}\n", 1)[1].split("\n## ", 1)[0]
+
+
+def table(path: Path, title: str) -> list:
+    """The rows of the first table under a title, each as its cells."""
+    lines = re.search(r"(?:^\|.*\n)+", part(path, title), re.M)[0].splitlines()
+    return [[cell.strip() for cell in line.strip("|").split("|")] for line in lines[2:]]
+
+
+class TestIntegrate(unittest.TestCase):
+    API, CI = INTEGRATE.parent / "reference/api.md", INTEGRATE.parent / "reference/cli-and-ci.md"
+    FILES = (INTEGRATE, API, CI)
+
+    def test_it_has_what_the_rules_need(self):
+        for path, names in (
+            (INTEGRATE, ("https://api.toque.cc/openapi.yaml", "`/toque:setup`", "`/toque:campaign`")),
+            (self.API, ("X-Idempotency-Key", "Retry-After", "/v1/toque/sms/bulk/check", "/v1/toque/sms/single/history")),
+            (self.CI, ("workflow_dispatch", "--no-preview", "--discard", "`pull_request_target`",
+                       "https://github.com/inorganic-software/toque-campanas-plantilla")),
+        ):  # fmt: skip
+            for name in names:
+                with self.subTest(path.name, name=name):
+                    self.assertIn(name, read(path))
+
+    def test_the_error_types_that_it_names_are_the_ones_of_the_contract(self):
+        contract = json.loads(read(PLUGINS.parent / "tests/contract.json"))
+        text = part(self.API, "A single message") + part(self.API, "A campaign")
+        named = set(re.findall(r"[` ]([a-z]+(?:-[a-z]+)+)`", text))
+        self.assertEqual(named, set(contract["error_types"]))
+
+    def test_what_claude_runs_has_a_fake_key_and_an_address_of_this_machine(self):
+        runs = 0
+        for path in self.FILES:
+            codes = [line for _, block in blocks(path) for line in block.splitlines()]
+            for code in codes + re.findall(r"`([^`\n]+)`", read(path)):
+                if re.search(r"(TOQUE_API_URL|CLI_API_ENDPOINT)=\S", code):
+                    with self.subTest(path.name, code=code):
+                        runs += 1
+                        self.assertRegex(code, r"TOQUE_API_KEY='?fake\b")
+                        self.assertRegex(code, r"(TOQUE_API_URL|CLI_API_ENDPOINT)='?http://127\.0\.0\.1:\d+")
+        self.assertGreaterEqual(runs, 2)
+
+    def test_its_numbers_and_its_quotes_are_right(self):
+        text = " ".join(" ".join(map(read, self.FILES)).split())
+        self.assertEqual(set(re.findall(r"\b(\d{6}) bytes", text)), {str(recipients.MAX_REQUEST_BYTES)})
+        lowest = re.search(r"has to be ([\d.]+) or later", read(PLUGINS / "toque/scripts/send-campaign.sh"))[1]
+        self.assertEqual(re.findall(r"`toque` ([\d.]+) or later", text), [lowest])
+        for quote in ("not confirmed", "Please try again later"):
+            with self.subTest(quote):
+                self.assertIn(f"`{quote}`", text)
+                if os.environ.get("TEST_TOQUE"):
+                    self.assertTrue(quote.encode() in Path(os.environ["TEST_TOQUE"]).read_bytes())
+
+    def test_claude_code_changes_nothing_of_its_code(self):
+        for path in self.FILES:
+            with self.subTest(path.name):
+                self.assertNotRegex(read(path), r"\$\d|\$ARGUMENTS")
+
+
+class TestTheExampleOfIntegrate(unittest.TestCase):
+    """The example of `integrate`, against each row of its own table."""
+
+    EVENT, PHONE, TEXT = "order 1042 shipped", "600000001", "Tu pedido 1042 ha salido."
+
+    def setUp(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.folder, self.now = Path(folder.name), 1_800_000_000.0
+
+    @contextlib.contextmanager
+    def shop(self, *orders):
+        """The API, the example with that API, and a new database with one message that has to go out."""
+        self.file = self.folder / f"{len(list(self.folder.iterdir()))}.db"
+        with KeyedApi(*orders) as api:
+            example = self.start(api)
+            if any(order.silent for order in orders):
+                example["TIMEOUT"] = 0.5
+            with self.database() as db:
+                db.execute(example["TABLE"])
+                self.add(example, db)
+                yield api, example, db
+
+    def start(self, api: KeyedApi) -> dict:
+        """The example as a program that has just started, with a clock that the test moves."""
+        code = [text for language, text in blocks(TestIntegrate.API) if language == "python"]
+        self.assertEqual(len(code), 1)
+        env = {"TOQUE_API_URL": api.url, "TOQUE_API_KEY": "fake", "no_proxy": "*"}
+        patch = mock.patch.dict(os.environ, env)
+        patch.start()
+        self.addCleanup(patch.stop)
+        names = {}
+        exec(compile(code[0], "example", "exec"), names)
+        names["time"], names["TIMEOUT"] = mock.Mock(time=lambda: self.now), LIMIT
+        return names
+
+    @contextlib.contextmanager
+    def database(self):
+        db = sqlite3.connect(self.file)
+        try:
+            yield db
+        finally:
+            db.close()
+
+    def row(self) -> dict:
+        with self.database() as db:
+            db.row_factory = sqlite3.Row
+            return dict(db.execute("SELECT * FROM sms").fetchone())
+
+    def add(self, example: dict, db) -> None:
+        example["add"](db, self.EVENT, self.PHONE, self.TEXT)
+        db.commit()
+
+    def turn(self, example: dict, db) -> None:
+        """One turn of the timer. A 401 stops it with an error, for a person."""
+        try:
+            example["send_pending"](db)
+        except RuntimeError as stopped:
+            self.assertIn("API key", str(stopped))
+
+    def test_every_row_of_the_table_has_its_case(self):
+        self.assertEqual([row[0] for row in table(TestIntegrate.API, "A single message")], list(ROWS))
+
+    def test_it_does_what_the_table_says(self):
+        for name, _, state, again in table(TestIntegrate.API, "A single message"):
+            for number, (order, requests, messages) in enumerate(ROWS[name]):
+                with self.subTest(name, number=number), self.shop(order) as (api, example, db):
+                    self.turn(example, db)
+                    self.assertEqual(f"`{self.row()['state']}`", state)
+                    self.assertEqual(re.match(r"\w+", again)[0], "Yes" if requests > 1 else "No")
+                    if order.after and requests > 1:
+                        self.assertGreaterEqual(self.row()["next_try"], self.now + int(order.after))
+                    for _ in range(10):  # and nothing more goes out, however long it runs
+                        self.now = max(self.now + 60, self.row()["next_try"])
+                        self.turn(example, db)
+                    self.assertEqual((len(api.requests), len(api.messages)), (requests, messages))
+                    self.assertEqual(len({(key, str(body)) for _, _, key, body in api.requests}), 1)
+                    self.assertEqual(self.row()["state"], "sent" if requests > 1 else state.strip("`"))
+
+    def test_the_key_is_on_disk_before_the_request(self):
+        with self.shop() as (api, example, db):
+            seen = []
+            api.look = lambda: seen.append(self.row())
+            self.turn(example, db)
+            path, key_of_the_api, key, body = api.requests[0]
+            self.assertEqual([(row["state"], row["key"], row["first_try"]) for row in seen], [("pending", key, self.now)])
+            self.assertEqual((path, key_of_the_api), ("/v1/toque/sms/single", "Bearer fake"))
+            self.assertEqual(body, {"phoneNumber": self.PHONE, "message": self.TEXT})
+            self.assertRegex(key, r"^[0-9a-f-]{36}$")
+
+    def test_a_process_that_dies_half_way_sends_it_once(self):
+        for taken in (False, True):
+            with self.subTest(taken=taken), self.shop(Answer(sends=taken)) as (api, example, db):
+                ask = example["ask"]
+
+                def dies(*args):
+                    ask(*args)
+                    raise KeyboardInterrupt
+
+                example["ask"] = dies
+                self.assertRaises(KeyboardInterrupt, example["send_pending"], db)
+                self.assertEqual(self.row()["state"], "pending")
+                self.turn(self.start(api), db)
+                self.assertEqual((self.row()["state"], len(api.messages)), ("sent", 1))
+
+    def test_an_event_that_comes_twice_is_one_message(self):
+        with self.shop() as (api, example, db):
+            for _ in range(2):  # a webhook that arrives again, a second click
+                self.turn(example, db)
+                self.add(example, db)
+            self.turn(example, db)
+            self.assertEqual((len(api.requests), len(api.messages)), (1, 1))
+
+    def test_two_timers_at_once_are_one_message(self):
+        def timer():
+            with self.database() as db:
+                example["send_pending"](db)
+
+        with self.shop() as (api, example, _):
+            both = threading.Event()
+            api.look = lambda: both.wait(LIMIT)
+            timers = [threading.Thread(target=timer) for _ in range(2)]
+            for number, thread in enumerate(timers, 1):
+                thread.start()
+                wait_until(lambda: self.row()["tries"] == number, "its request", LIMIT)
+            both.set()
+            for thread in timers:
+                thread.join(LIMIT)
+            self.assertEqual((self.row()["state"], len(api.requests), len(api.messages)), ("sent", 2, 1))
+
+    def test_with_no_answer_it_stops_before_the_api_forgets_the_key(self):
+        hour = 3600
+        for wait, requests in ((60, 6), (5 * hour, 5), (24 * hour, 1)):  # the time between two turns of the timer
+            with self.subTest(wait), self.shop(*[Answer()] * 50) as (api, example, db):
+                times = []
+                api.look = lambda: times.append(self.now)
+                for _ in range(50):
+                    self.turn(example, db)
+                    self.now += wait
+                self.assertEqual((self.row()["state"], len(times)), ("unconfirmed", requests))
+                self.assertLess(times[-1] - times[0], 24 * hour)
+
+
+def steps(workflow: str) -> list:
+    """What each `run` of a workflow runs, by indentation: there is no YAML parser in the standard library."""
+    found = re.findall(r"^( *)(?:- )?run: (?:\|\n((?:\1 {2,}.*\n|\n)+)|(.+)\n)", workflow, re.M)
+    return ["\n".join(line.strip() for line in block.splitlines()) if block else line for _, block, line in found]
+
+
+@unittest.skipUnless(sys.platform == "linux", "the jobs run on Linux")
+class TestTheWorkflowsOfIntegrate(unittest.TestCase):
+    CI = TestIntegrate.CI
+
+    def setUp(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.folder = Path(folder.name)
+        self.log = self.folder / "log"
+        self.log.write_text("", encoding="utf-8")
+
+    def workflow(self, trigger: str) -> str:
+        found = [text for language, text in blocks(self.CI) if language == "yaml" and f"\n  {trigger}:\n" in text]
+        self.assertEqual(len(found), 1)
+        return found[0]
+
+    def installer(self) -> str:
+        found = [text for language, text in blocks(self.CI) if language == "sh" and "SHA256SUMS" in text]
+        self.assertEqual(len(found), 1)
+        return found[0]
+
+    def test_what_every_workflow_has(self):
+        for trigger, permissions in (("pull_request", "read"), ("workflow_dispatch", "write")):
+            text = self.workflow(trigger)
+            with self.subTest(trigger):
+                self.assertRegex(text, rf"\npermissions:\n  contents: {permissions}\b[^\n]*\n\S")
+                self.assertNotRegex(text, r"pull_request_target:|\n  (push|schedule):|continue-on-error")
+                used = re.findall(r"uses: (\S+)", text)
+                self.assertTrue(used)
+                for action in used:
+                    self.assertRegex(action, r"^[\w-]+/[\w-]+@[0-9a-f]{40}$")
+                for script in steps(text):
+                    self.assertNotIn("${{", script, "what a person writes would be part of the script")
+
+    def test_the_check_shows_no_message_and_leaves_no_list(self):
+        checks = [step for step in steps(self.workflow("pull_request")) if "toque sms" in step]
+        self.assertEqual(len(checks), 1)
+        for flag in ("--no-preview", "--discard"):
+            self.assertIn(flag, checks[0])
+
+    def test_the_send_needs_a_person_and_runs_once(self):
+        text = self.workflow("workflow_dispatch")
+        for needed in (r"\nconcurrency:\n  group: ", r"\n    environment: ", r"\n    if: .*github\.run_attempt == 1"):
+            self.assertRegex(text, needed)
+
+    def test_the_client_comes_from_where_the_plugin_takes_it(self):
+        plugin = read(PLUGINS / "toque/scripts/install-cli.sh")
+        address = re.search(r"DEFAULT_URL=(\S+)", plugin)[1]
+        self.assertIn(f"{address}/versions/$version", self.installer())
+        self.assertIn(f"{address}/latest/metadata.json", read(self.CI))
+
+    @unittest.skipUnless(shutil.which("sha256sum") and shutil.which("curl"), "sha256sum or curl is not here")
+    def test_only_a_client_with_its_checksum_is_installed(self):
+        name = "toque-9.8.7-linux-amd64"
+        binary = b"#!/bin/sh\necho toque version 9.8.7\n"
+        right = f"{hashlib.sha256(binary).hexdigest()}  {name}\n"
+        for case, sums, installs in (
+            ("right", "0" * 64 + "  toque-9.8.7-linux-arm64\n" + right, True),
+            ("another sum", "0" * 64 + f"  {name}\n", False),
+            ("not in the list", "0" * 64 + "  toque-9.8.7-linux-arm64\n", False),
+            ("no sums", None, False),
+        ):
+            with self.subTest(case):
+                files = self.folder / case / "versions/9.8.7"
+                files.mkdir(parents=True)
+                (files / name).write_bytes(binary)
+                if sums:
+                    (files / "SHA256SUMS").write_bytes(sums.encode())
+                path = self.folder / f"path of {case}"
+                with served(self.folder / case) as address:
+                    script = self.installer().replace("X.Y.Z", "9.8.7")
+                    script = re.sub(r"https://\S+/cli\b", address, script)
+                    result = subprocess.run(
+                        ["sh"], input=script.encode(), capture_output=True, env={**self.env(), "GITHUB_PATH": str(path)}
+                    )
+                self.assertEqual(result.returncode == 0, installs, result.stderr)
+                self.assertEqual(path.exists(), installs)
+                if installs:
+                    found = shutil.which("toque", path=path.read_text(encoding="utf-8").strip())
+                    self.assertEqual(Path(found).read_bytes(), binary)
+
+    def env(self) -> dict:
+        return {
+            "PATH": os.pathsep.join((str(self.folder / "bin"), os.environ["PATH"])), "HOME": str(self.folder),
+            "TMPDIR": str(self.folder), "RUNNER_TEMP": str(self.folder), "TOQUE_API_KEY": "fake",
+            "GITHUB_REPOSITORY": "shop/web", "GITHUB_SHA": "a" * 40, "no_proxy": "*",
+        }  # fmt: skip
+
+    def command(self, name: str, script: str) -> None:
+        path = self.folder / "bin" / name
+        path.parent.mkdir(exist_ok=True)
+        path.write_text(f'#!/bin/sh\necho "{name} $*" >>"{self.log}"\n{script}\n', encoding="utf-8")
+        path.chmod(0o755)
+
+    def send(self, **inputs) -> str:
+        """Run the last steps of the job as GitHub does, until one fails, and return what they show."""
+        (self.folder / "list.csv").write_text("phone,Nombre\n600000001,Lucía\n", encoding="utf-8")
+        shown = ""
+        for step in steps(self.workflow("workflow_dispatch")):
+            if "toque sms" in step or "gh api" in step:
+                result = subprocess.run(
+                    ["bash", "-e", "-c", step], capture_output=True, cwd=self.folder, env={**self.env(), **inputs}
+                )
+                shown += (result.stdout + result.stderr).decode("utf-8")
+                if result.returncode:
+                    break
+        return shown
+
+    @unittest.skipUnless(shutil.which("bash") and shutil.which("jq"), "bash or jq is not here")
+    def test_it_is_marked_and_then_sent_only_within_its_limits(self):
+        right = {"valid": True, "errors": [], "creditsMissing": 0, "totalMessages": 120,
+                 "previews": [{"text": "Hola Lucia"}]}  # fmt: skip
+        everything = ["toque sms check", "gh api repos/shop/web/git/refs", "toque sms send"]
+        for case, check, at_most, marked, expected in (
+            ("all is right", right, "120", False, everything),
+            ("more than they said", right, "119", False, everything[:1]),
+            ("not a number", right, "all", False, everything[:1]),
+            ("a number in quotes", right, '"9"', False, everything[:1]),
+            ("not all the credits", {**right, "creditsMissing": 1}, "120", False, everything[:1]),
+            ("not valid", {**right, "valid": False}, "120", False, everything[:1]),
+            ("no answer", None, "120", False, everything[:1]),
+            ("sent before", right, "120", True, everything[:2]),
+        ):
+            with self.subTest(case):
+                self.log.write_text("", encoding="utf-8")
+                (self.folder / "answer.json").write_text(json.dumps(check) if check else "", encoding="utf-8")
+                failed = int(not (check and check["valid"]))
+                self.command("toque", f'[ "$2" != check ] || {{ cat "{self.folder}/answer.json"; exit {failed}; }}')
+                self.command("gh", f"exit {int(marked)}")
+                shown = self.send(AT_MOST=at_most, CAMPAIGN="rebajas-enero")
+                log = self.log.read_text(encoding="utf-8").splitlines()
+                self.assertEqual([" ".join(line.split()[:3]) for line in log], expected, shown)
+                self.assertNotIn("Lucia", shown)
+                if len(log) > 1:
+                    self.assertIn("ref=refs/tags/sms/rebajas-enero", log[1])
+
+    @unittest.skipUnless(os.environ.get("TEST_TOQUE") and shutil.which("jq"), "TEST_TOQUE is not set, or no jq")
+    def test_with_the_real_client(self):
+        (self.folder / "bin").mkdir()
+        os.symlink(os.environ["TEST_TOQUE"], self.folder / "bin/toque")
+        self.command("gh", "")
+        (self.folder / "sms").mkdir()
+        (self.folder / "sms/message.txt").write_text("Hola {{.Nombre}}", encoding="utf-8")
+        with FakeApi(0, self.folder / "requests.log") as api:
+            threading.Thread(target=api.serve_forever, daemon=True).start()
+            shown = self.send(
+                AT_MOST="1", CAMPAIGN="rebajas-enero", CLI_API_ENDPOINT=f"http://127.0.0.1:{api.server_port}"
+            )
+            api.shutdown()
+        self.assertEqual(len(api.campaigns), 1, shown)
+        self.assertIn(api.campaigns[0]["id"], shown)
+
+
+@contextlib.contextmanager
+def served(folder: Path):
+    """The address where the files of a folder are."""
+
+    class Handler(http.server.SimpleHTTPRequestHandler):
+        def __init__(self, *args, **more):
+            super().__init__(*args, directory=str(folder), **more)
+
+        def log_message(self, *args):
+            pass
+
+    with http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
+        threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True).start()
+        try:
+            yield f"http://127.0.0.1:{server.server_port}"
+        finally:
+            server.shutdown()
 
 
 def fake_key(letter: str, size: int = 650) -> str:

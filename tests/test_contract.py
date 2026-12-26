@@ -732,6 +732,32 @@ class TestSkillsNameOnlyTheContract(unittest.TestCase):
         problems = unknown_in_folder(SKILLS, contract, script_flags(SCRIPTS))
         self.assertEqual(problems, [], "\n".join(problems))
 
+    def test_the_contract_has_only_what_the_skills_name(self):
+        # A name that nobody uses would open an issue the day that it goes away.
+        contract = json.loads(CONTRACT.read_text(encoding="utf-8"))
+        text = "\n\n".join(path.read_text(encoding="utf-8") for path in skill_files(SKILLS))
+        words = " ".join(text.split())
+        for operation in contract["operations"]:
+            with self.subTest(operation):
+                self.assertRegex(words, re.escape(operation) + r"(?![/\w{])")
+        for error_type in contract["error_types"]:
+            with self.subTest(error_type):
+                self.assertIn(f"`{error_type}`", text)
+
+        def named(commands):
+            return unknown_names(text, {**contract, "commands": commands}, script_flags(SCRIPTS))
+
+        commands = contract["commands"]
+        for command, flags in commands.items():
+            with self.subTest(command):
+                self.assertTrue(named({name: flags for name, flags in commands.items() if name != command}))
+            for flag in flags:
+                with self.subTest(command, flag=flag):
+                    here = {**commands, command: [f for f in flags if f != flag]}
+                    nowhere = {name: [f for f in those if f != flag] for name, those in commands.items()}
+                    # With its command, or alone, which can be of any command that has it.
+                    self.assertTrue(named(here) or f"flag `{flag}`" in named(nowhere))
+
 
 class TestTheContractFile(unittest.TestCase):
     def test_it_is_well_formed(self):

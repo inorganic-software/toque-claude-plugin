@@ -7,12 +7,9 @@
     "POST /v1/toque/sms/bulk/check",
     "GET /v1/toque/sms/bulk/check/{checkId}",
     "POST /v1/toque/sms/bulk/uploads",
-    "DELETE /v1/toque/sms/bulk/uploads/{uploadId}",
     "GET /v1/toque/sms/bulk/{bulkId}",
     "POST /v1/toque/sms/bulk/{bulkId}/cancel",
-    "GET /v1/toque/sms/bulk/{bulkId}/messages",
-    "GET /v1/toque/sms/bulk/{bulkId}/report.pdf",
-    "GET /v1/checkout/balance"
+    "GET /v1/toque/sms/bulk/{bulkId}/messages"
   ],
   "error_types": [
     "idempotency-key-in-progress",
@@ -24,6 +21,8 @@
     "idempotency-check-unavailable",
     "sms-send-failed",
     "campaign-unconfirmed",
+    "credit-check-failed",
+    "status-unavailable",
     "large-campaigns-unavailable"
   ],
   "commands": {
@@ -48,19 +47,12 @@
       "--from"
     ],
     "sms list": [
-      "--limit",
-      "--cursor"
+      "--limit"
     ],
     "sms status": [
       "--id"
     ],
-    "sms messages": [
-      "--id",
-      "--all",
-      "--cursor",
-      "--limit",
-      "--json"
-    ],
+    "sms messages": [],
     "sms cancel": [
       "--id",
       "--yes"
