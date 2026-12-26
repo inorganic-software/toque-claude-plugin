@@ -1,0 +1,626 @@
+import contextlib
+import importlib.util
+import io
+import json
+import subprocess
+import sys
+import tempfile
+import unittest
+import zipfile
+from pathlib import Path
+from unittest import mock
+from xml.sax.saxutils import escape, quoteattr
+
+SCRIPT = Path(__file__).resolve().parent.parent / "plugins/toque/scripts/recipients.py"
+
+
+def load_script():
+    spec = importlib.util.spec_from_file_location("recipients", SCRIPT)
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = module
+    with mock.patch.object(sys, "dont_write_bytecode", True):  # no __pycache__ inside the plugin
+        spec.loader.exec_module(module)
+    return module
+
+
+recipients = load_script()
+
+MAIN_NS = "http://schemas.openxmlformats.org/spreadsheetml/2006/main"
+OFFICE_NS = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
+PACKAGE_NS = "http://schemas.openxmlformats.org/package/2006/relationships"
+
+# The number formats of the cells: `s="1"` in a cell is the second one.
+GENERAL, DATE, DATE_TIME, TIME, MONEY, HOURS = range(6)
+STYLES = f"""<styleSheet xmlns="{MAIN_NS}">
+<numFmts>
+  <numFmt numFmtId="164" formatCode="dd\\/mm\\/yyyy\\ hh:mm;@"/>
+  <numFmt numFmtId="165" formatCode="#,##0.00\\ &quot;de saldo&quot;;[Red]\\-#,##0.00"/>
+  <numFmt numFmtId="166" formatCode="[h]:mm"/>
+</numFmts>
+<cellStyleXfs><xf numFmtId="22"/></cellStyleXfs>
+<cellXfs>
+  <xf numFmtId="0"/><xf numFmtId="14"/><xf numFmtId="164"/><xf numFmtId="20"/><xf numFmtId="165"/><xf numFmtId="166"/>
+</cellXfs>
+</styleSheet>"""
+
+
+def rels(*targets):
+    """The relationships file for (id, type, target)."""
+    items = "".join(
+        f'<Relationship Id="{id_}" Type="{OFFICE_NS}/{type_}" Target="{target}"/>' for id_, type_, target in targets
+    )
+    return f'<Relationships xmlns="{PACKAGE_NS}">{items}</Relationships>'
+
+
+def workbook(sheets, shared="", date1904=False, hidden=(), charts=()):
+    """The bytes of an .xlsx. `sheets` has the rows of each sheet, as XML, and `shared` the shared strings.
+
+    `hidden` and `charts` name the sheets that are not seen and the ones that are a chart.
+    """
+    names = "".join(
+        f'<sheet name={quoteattr(name)} sheetId="{n}" r:id="rId{n}"'
+        f'{" state=" + quoteattr("hidden") if name in hidden else ""}/>'
+        for n, name in enumerate(sheets, 1)
+    )
+    parts = {
+        "_rels/.rels": rels(("rId1", "officeDocument", "xl/workbook.xml")),
+        "xl/workbook.xml": f'<workbook xmlns="{MAIN_NS}" xmlns:r="{OFFICE_NS}">'
+                           f'<workbookPr{" date1904=" + quoteattr("1") if date1904 else ""}/>'
+                           f"<sheets>{names}</sheets></workbook>",
+        "xl/_rels/workbook.xml.rels": rels(
+            *[
+                (f"rId{n}", "chartsheet" if name in charts else "worksheet", f"worksheets/sheet{n}.xml")
+                for n, name in enumerate(sheets, 1)
+            ],
+            ("rId98", "sharedStrings", "/xl/sharedStrings.xml"),
+            ("rId99", "styles", "styles.xml"),
+        ),
+        "xl/sharedStrings.xml": f'<sst xmlns="{MAIN_NS}">{shared}</sst>',
+        "xl/styles.xml": STYLES,
+    }
+    for n, rows in enumerate(sheets.values(), 1):
+        parts[f"xl/worksheets/sheet{n}.xml"] = (
+            f'<worksheet xmlns="{MAIN_NS}"><sheetData>{rows}</sheetData></worksheet>'
+        )
+    return zipped(parts)
+
+
+def with_entity(content):
+    """The same workbook, where the first sheet has a value that is an entity."""
+    parts = {}
+    with zipfile.ZipFile(io.BytesIO(content)) as archive:
+        for name in archive.namelist():
+            parts[name] = archive.read(name).decode("utf-8")
+    sheet = "xl/worksheets/sheet1.xml"
+    parts[sheet] = '<!DOCTYPE x [<!ENTITY a "Zulema">]>' + parts[sheet].replace("Zulema", "&a;")
+    return zipped(parts)
+
+
+def zipped(parts):
+    buffer = io.BytesIO()
+    with zipfile.ZipFile(buffer, "w", zipfile.ZIP_DEFLATED) as archive:
+        for name, content in parts.items():
+            archive.writestr(name, content)
+    return buffer.getvalue()
+
+
+def text_rows(*rows):
+    """Rows of inline text, from row 1 and column A."""
+    return "".join(
+        f'<row r="{number}">'
+        + "".join(
+            f'<c r="{"ABCDEFGH"[column]}{number}" t="inlineStr"><is><t>{escape(value)}</t></is></c>'
+            for column, value in enumerate(row)
+        )
+        + "</row>"
+        for number, row in enumerate(rows, 1)
+    )
+
+
+class RecipientsTest(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.dir = Path(tmp.name)
+
+    def write(self, name, content):
+        path = self.dir / name
+        path.write_bytes(content if isinstance(content, bytes) else content.encode("utf-8"))
+        return path
+
+    def read(self, name, content, sheet=None):
+        return recipients.read_table(self.write(name, content), sheet)
+
+    def refused(self, name, content, sheet=None):
+        """The text of the SourceError that the file gives."""
+        with self.assertRaises(recipients.SourceError) as caught:
+            self.read(name, content, sheet)
+        return str(caught.exception)
+
+
+class DelimitedTest(RecipientsTest):
+    def test_reads_what_a_spanish_excel_saves(self):
+        text = "Teléfono;Apellido;Saldo\r\n600000001;Muñoz;12,50\r\n600000002;Peña;3,00\r\n"
+        commas = text.replace(",", ".").replace(";", ",")
+        files = {
+            "; Windows-1252": text.encode("cp1252"),
+            "; UTF-8": text.encode("utf-8"),
+            ", UTF-8": commas.encode("utf-8"),
+            ", UTF-8 with BOM": commas.encode("utf-8-sig"),
+            "tabs UTF-16": text.replace(";", "\t").encode("utf-16"),
+            "| UTF-8": text.replace(";", "|").encode("utf-8"),
+        }
+        for name, content in files.items():
+            with self.subTest(name):
+                table = self.read("clientes.csv", content)
+                self.assertEqual(table.headers, ["Teléfono", "Apellido", "Saldo"])
+                self.assertEqual([number for number, _ in table.rows], [2, 3])
+                self.assertEqual([cells[1] for _, cells in table.rows], ["Muñoz", "Peña"])
+                self.assertEqual((table.sheet, table.sheets), (None, []))
+
+    def test_a_separator_inside_quotes_is_not_one(self):
+        table = self.read("a.csv", 'Dirección;Nombre\n"Gran Vía, 1";Ana\n"Calle Mayor; 2, 3º";Eva\n')
+        self.assertEqual(table.headers, ["Dirección", "Nombre"])
+        self.assertEqual(table.rows, [(2, ["Gran Vía, 1", "Ana"]), (3, ["Calle Mayor; 2, 3º", "Eva"])])
+
+    def test_a_comma_in_every_record_is_not_the_separator(self):
+        table = self.read("a.csv", "Apellidos, nombre;Teléfono\nMuñoz, Ana;600000001\nPeña, Eva;600000002\n")
+        self.assertEqual(table.headers, ["Apellidos, nombre", "Teléfono"])
+
+    def test_one_column_has_no_separator(self):
+        table = self.read("a.csv", "telefono\n600000001\n600000002\n")
+        self.assertEqual((table.headers, table.rows), (["telefono"], [(2, ["600000001"]), (3, ["600000002"])]))
+
+    def test_rows_have_the_number_that_a_spreadsheet_shows(self):
+        table = self.read("a.csv", '\ntelefono;nota\n600000001;"dos\nlíneas"\n;\n600000002;\n')
+        self.assertEqual(table.rows, [(3, ["600000001", "dos\nlíneas"]), (5, ["600000002", ""])])
+
+    def test_every_row_has_a_cell_for_each_header(self):
+        table = self.read("a.csv", "telefono;nombre;nota;;\n600000001;Ana;;;\n600000002\n600000003;Eva;x;sobra;\n")
+        self.assertEqual(table.headers, ["telefono", "nombre", "nota", ""])
+        self.assertEqual([len(cells) for _, cells in table.rows], [4, 4, 4])
+        table = self.read("a.csv", "telefono;nombre;nota;;\n600000001;Ana;;;\n")
+        self.assertEqual(table.headers, ["telefono", "nombre", "nota"])
+
+    def test_a_header_is_one_line_with_nothing_hidden(self):
+        table = self.read("a.csv", 'telefono;"  fecha\r\nde  entrega ";"\x1b[31mnombre \u202e\u200b y"\n600000001;;\n')
+        self.assertEqual(table.headers, ["telefono", "fecha de entrega", "[31mnombre y"])
+        # The same letter in one character or in two.
+        self.assertEqual(self.read("a.csv", "u\u0301ltima\nx\n").headers, ["última"])
+
+
+class WorkbookTest(RecipientsTest):
+    def cells(self, cells, **options):
+        """The values of a row with these cells, as XML, below a header in A1:H1."""
+        header = text_rows([f"Columna {letter}" for letter in "ABCDEFGH"])
+        table = self.read("a.xlsx", workbook({"Hoja1": f'{header}<row r="2">{cells}</row>'}, **options))
+        return table.rows[0][1]
+
+    def test_xlsx_cells(self):
+        shared = (
+            "<si><t>Muñoz</t></si>"
+            "<si><r><rPr><b/></rPr><t>Ana </t></r><r><t>María</t></r><rPh sb='0' eb='1'><t>no</t></rPh></si>"
+        )
+        values = self.cells(
+            '<c r="A2" t="s"><v>0</v></c>'
+            '<c r="B2" t="s"><v>1</v></c>'
+            '<c r="C2" t="inlineStr"><is><r><t>Gran </t></r><r><t>Vía</t></r></is></c>'
+            '<c r="D2"><v>600000001</v></c>'
+            f'<c r="E2" s="{DATE}"/>'
+            f'<c r="G2" s="{DATE}"><v>46402</v></c>'
+            f'<c r="H2" s="{DATE_TIME}"><v>46402.395833333336</v></c>',
+            shared=shared,
+        )
+        self.assertEqual(
+            values, ["Muñoz", "Ana María", "Gran Vía", "600000001", "", "", "15/01/2027", "15/01/2027 09:30"]
+        )
+
+    def test_xlsx_dates_that_count_from_1904(self):
+        values = self.cells(
+            f'<c r="A2" s="{DATE}"><v>44940</v></c><c r="B2" s="{DATE_TIME}"><v>44940.395833333336</v></c>',
+            date1904=True,
+        )
+        self.assertEqual(values[:2], ["15/01/2027", "15/01/2027 09:30"])
+
+    def test_xlsx_other_values(self):
+        cases = [
+            ("a number stored with an exponent", '<c r="A2"><v>6.00000001E8</v></c>', "600000001"),
+            ("a number with .0", '<c r="A2"><v>600000001.0</v></c>', "600000001"),
+            ("a number with decimals", f'<c r="A2" s="{MONEY}"><v>12.5</v></c>', "12.5"),
+            ("1.1 as a spreadsheet stores it", '<c r="A2"><v>1.1000000000000001</v></c>', "1.1"),
+            ("a yes", '<c r="A2" t="b"><v>1</v></c>', "TRUE"),
+            ("a no", '<c r="A2" t="b"><v>0</v></c>', "FALSE"),
+            ("a formula", '<c r="A2" t="str"><f>B2&amp;C2</f><v>Ana</v></c>', "Ana"),
+            ("an error is no value", '<c r="A2" t="e"><f>VLOOKUP(1,B:C,2)</f><v>#N/A</v></c>', ""),
+            ("midnight is not a time", f'<c r="A2" s="{DATE_TIME}"><v>46402</v></c>', "15/01/2027"),
+            ("a time a moment short", f'<c r="A2" s="{DATE_TIME}"><v>46402.00347222222</v></c>', "15/01/2027 00:05"),
+            ("a time that the format hides", f'<c r="A2" s="{DATE}"><v>46402.5</v></c>', "15/01/2027"),
+            ("a time alone", f'<c r="A2" s="{TIME}"><v>0.39583333333333331</v></c>', "09:30"),
+            ("a time with the format of a date", f'<c r="A2" s="{DATE_TIME}"><v>0.39583333333333331</v></c>', "09:30"),
+            ("the time of a date", f'<c r="A2" s="{TIME}"><v>46402.395833333336</v></c>', "09:30"),
+            ("hours over a day", f'<c r="A2" s="{HOURS}"><v>1.1041666666666667</v></c>', "26:30"),
+            ("a date as text", '<c r="A2" t="d"><v>2027-01-15T09:30:00</v></c>', "15/01/2027 09:30"),
+            ("no date is so far", f'<c r="A2" s="{DATE}"><v>600000001</v></c>', "600000001"),
+            ("a line break of Windows", '<c r="A2" t="inlineStr"><is><t>a_x000D_\nb</t></is></c>', "a\r\nb"),
+            ("cells without a reference", '<c><v>1</v></c><c r="B2"><v>2</v></c>', "1"),
+        ]
+        for name, cell, expected in cases:
+            with self.subTest(name):
+                # A second value, so that no case is an empty row.
+                self.assertEqual(self.cells(cell + '<c r="H2"><v>1</v></c>')[0], expected)
+
+    def test_a_formula_that_gives_nothing_is_a_value(self):
+        self.assertEqual(self.cells('<c r="A2" t="str"><f>""</f><v></v></c><c r="B2"><v>1</v></c>')[:2], ["", "1"])
+
+    def test_xlsx_rows_keep_their_number(self):
+        rows = (
+            '<row r="3"><c r="B3" t="inlineStr"><is><t>telefono</t></is></c></row>'
+            '<row r="4" ht="20"/><row r="5"><c r="B5" s="1"/></row>'
+            '<row r="7"><c r="B7"><v>600000001</v></c></row>'
+        )
+        table = self.read("a.xlsx", workbook({"Hoja1": rows}))
+        self.assertEqual((table.headers, table.rows), (["", "telefono"], [(7, ["", "600000001"])]))
+
+    def test_xlsx_sheets(self):
+        content = workbook(
+            {
+                "Gráfico": "",
+                "Listas": text_rows(["zona"], ["Norte"]),
+                "Marzo & abril": text_rows(["telefono"], ["600000001"]),
+                "Bajas": text_rows(["movil"], ["600000002"]),
+            },
+            hidden=["Listas"],
+            charts=["Gráfico"],
+        )
+        names = ["Listas", "Marzo & abril", "Bajas"]
+        table = self.read("a.xlsx", content)
+        self.assertEqual((table.sheet, table.sheets, table.headers), ("Marzo & abril", names, ["telefono"]))
+        table = self.read("a.xlsx", content, sheet="Bajas")
+        self.assertEqual((table.sheet, table.sheets, table.headers), ("Bajas", names, ["movil"]))
+        message = self.refused("a.xlsx", content, sheet="Abril")
+        for name in names:
+            self.assertIn(name, message)
+        self.assertNotIn("Gráfico", message)
+
+    def test_a_file_without_sheets_has_none_to_choose(self):
+        self.assertIn("sheet", self.refused("a.csv", "telefono\n600000001\n", sheet="Hoja1"))
+
+
+OLD_EXCEL = b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1" + b"\0" * 24 + b"Zulema 600000001"
+ONE_SHEET = {"Hoja1": text_rows(["telefono", "nombre"], ["600000001", "Zulema"])}
+
+
+def damaged(content):
+    """The same zip with a byte of its first sheet changed."""
+    with zipfile.ZipFile(io.BytesIO(content)) as archive:
+        entry = archive.getinfo("xl/worksheets/sheet1.xml")
+    at = entry.header_offset + 30 + len(entry.filename) + entry.compress_size // 2
+    return content[:at] + bytes([content[at] ^ 0xFF]) + content[at + 1:]
+
+
+# Each file that is refused, with a piece of the advice that its error gives. The ones with data have SECRETS in them.
+REFUSED = {
+    "an old .xls": ("a.xls", OLD_EXCEL, ".xlsx"),
+    "a workbook with a password": ("a.xlsx", OLD_EXCEL, "password"),
+    "a web page called .xls": ("a.xls", "<table><tr><td>Zulema</td><td>600000001</td></tr></table>", ".xlsx"),
+    "a formula with no value": (
+        "a.xlsx",
+        workbook({"Hoja1": text_rows(["telefono"], ["600000001"])
+                  + '<row r="3"><c r="A3"><f>"Zulema"</f></c></row>'}),
+        "cell A3",
+    ),
+    "a formula with an empty value": (
+        "a.xlsx",
+        workbook({"Hoja1": text_rows(["telefono"], ["600000001"])
+                  + '<row r="3"><c r="A3"><f>"Zulema"</f><v></v></c></row>'}),
+        "cell A3",
+    ),
+    "an empty file": ("a.csv", "", "empty"),
+    "a file with blank lines": ("a.csv", "\n;;\n\n", "empty"),
+    "an empty sheet": ("a.xlsx", workbook({"Hoja1": "", **{"Clientes": ONE_SHEET["Hoja1"]}}), "Clientes"),
+    "an empty list": ("a.json", "[]", "empty"),
+    "a header with no rows": ("a.csv", "telefono;nombre\n;\n", "no rows"),
+    "text with zeros": ("a.csv", b"telefono\n600000001\0Zulema\n", "UTF-8"),
+    "text in an unknown encoding": ("a.csv", b"telefono\n600000001 Zulema\x81\n", "UTF-8"),
+    "UTF-8 with a byte that is not": (
+        "a.csv", "telefono\n600000001 Zulema".encode("utf-8-sig") + b"\xf1\n", "UTF-8"
+    ),
+    "UTF-16 cut in half": ("a.csv", "telefono\n600000001 Zulema".encode("utf-16")[:-1], "UTF-8"),
+    "a quote that is not closed": ("a.csv", 'telefono;nombre\n600000002;Eva\n600000001;"Zulema\n', "row 3"),
+    "no zip": ("a.xlsx", b"PK\x03\x04 Zulema 600000001", "Excel"),
+    "a zip that is not a workbook": ("a.xlsx", zipped({"Zulema 600000001.csv": "telefono\n600000001\n"}), "Excel"),
+    "a damaged workbook": ("a.xlsx", damaged(workbook(ONE_SHEET)), "Excel"),
+    "a sheet that is not XML": ("a.xlsx", workbook({"Hoja1": "<row><c>Zulema 600000001"}), "Excel"),
+    "a number that is not one": (
+        "a.xlsx",
+        workbook({"Hoja1": text_rows(["telefono"]) + '<row r="2"><c r="A2"><v>Zulema</v></c></row>'}),
+        "Excel",
+    ),
+    "a date without an end": (
+        "a.xlsx",
+        workbook({"Hoja1": text_rows(["telefono"]) + '<row r="2"><c r="A2" s="1"><v>1e999</v></c></row>'}),
+        "Excel",
+    ),
+    "a text that is not there": (
+        "a.xlsx",
+        workbook({"Hoja1": text_rows(["telefono"]) + '<row r="2"><c r="A2" t="s"><v>7</v></c></row>'}),
+        "Excel",
+    ),
+    "a zip with the shape of a workbook and none in it": (
+        "a.xlsx", zipped({"_rels/.rels": rels(("rId1", "thumbnail", "Zulema.png"))}), "Excel"
+    ),
+    "a sheet with entities": ("a.xlsx", with_entity(workbook(ONE_SHEET)), "Excel"),
+    "JSON that is cut": ("a.json", '[{"telefono": "600000001",\n "nombre": "Zulema"', "line 2"),
+    "a line that is not JSON": (
+        "a.jsonl", '{"telefono": "600000002"}\n{"telefono": "600000001" "Zulema"}\n', "line 2"
+    ),
+    "JSON that is a text": ("a.json", '"Zulema 600000001"', "list of objects"),
+    "a list with no objects": ("a.json", '[["600000001", "Zulema"]]', "list of objects"),
+    "an object with a key for each customer": ("a.json", '{"Zulema": "600000001"}', "list of objects"),
+    "objects with other keys each": ("a.json", '[{"Zulema": "600000001"}, {"Eva": "600000002"}]', "same keys"),
+    "a value with more inside": (
+        "a.json", '[{"telefono": "600000001", "envio": {"nombre": "Zulema"}}]', '"envio"'
+    ),
+    "no header row": ("a.csv", "600000001,Zulema\n600000002,Eva\n", "names of its columns"),
+    "no header row, in a workbook": ("a.xlsx", workbook({"Hoja1": text_rows(["Zulema", "+34 600 00 00 01"])}), "names"),
+    "no header row, with a phone from abroad": ("a.csv", "Zulema,910000001\nEva,600000001\n", "names of its columns"),
+    "no header row, with a mobile cut short": ("a.csv", "Zulema,60000000\nEva,600000001\n", "names of its columns"),
+    "no header row, with a rounded mobile": ("a.csv", "Zulema;6,00E+08\nEva;600000001\n", "names of its columns"),
+    "no header row, with no phone": ("a.csv", "Zulema,\nEva,600000001\n", "names of its columns"),
+    "no header row, with an e-mail": ("a.csv", "Zulema;zulema@example.com\nEva;-\n", "names of its columns"),
+    "no header row, with an identity number": ("a.csv", "Zulema;12345678Z\nEva;87654321X\n", "names of its columns"),
+    "a phone as a key": ("a.json", '[{"600000001": "Zulema"}, {"600000001": "Eva"}]', "names of its columns"),
+    "no key": ("a.json", '[{"": "600000001"}, {"": "600000002"}]', "names of its columns"),
+}
+
+
+class RefusedTest(RecipientsTest):
+    def test_refuses_what_it_cannot_read(self):
+        for name, (file, content, advice) in REFUSED.items():
+            with self.subTest(name):
+                message = self.refused(file, content)
+                self.assertIn(advice, message)
+                self.assertEqual(len(message.splitlines()), 1)
+
+    def test_a_file_with_no_header_row_is_refused(self):
+        message = self.refused("a.csv", "600000001,Lucía\n600000002,Eva\n")
+        self.assertNotIn("600000001", message)
+        self.assertNotIn("Lucía", message)
+
+    def test_refuses_a_path_that_is_no_file(self):
+        with self.assertRaises(recipients.SourceError) as caught:
+            recipients.read_table(self.dir / "nada.csv")
+        self.assertIn("nada.csv", str(caught.exception))
+        with self.assertRaises(recipients.SourceError):
+            recipients.read_table(self.dir)
+
+    def test_a_file_too_big_is_refused_before_it_fills_the_memory(self):
+        big = workbook({"Hoja1": text_rows(["telefono"], ["0" * 100_000])})
+        self.assertLess(len(big), 20_000)
+        with mock.patch.object(recipients, "MAX_BYTES", 20_000):
+            self.assertIn("too big", self.refused("a.xlsx", big))
+            self.assertIn("too big", self.refused("a.csv", "telefono\n" + "600000001\n" * 3_000))
+        far = text_rows(["telefono"], ["600000001"], ["600000002"]) + '<row r="4"><c r="XFD4"><v>1</v></c></row>'
+        with mock.patch.object(recipients, "MAX_CELLS", 40_000):
+            self.assertIn("too big", self.refused("a.xlsx", workbook({"Hoja1": far})))
+
+
+class JsonTest(RecipientsTest):
+    def test_json(self):
+        people = [
+            {"telefono": 600000001, "nombre": "Muñoz", "saldo": 12.5, "alta": True},
+            {"telefono": "600000002", "saldo": 3.0, "nombre": None, "zona": "Norte\u2028Sur"},
+        ]
+        expected = (
+            ["telefono", "nombre", "saldo", "alta", "zona"],
+            [
+                (1, ["600000001", "Muñoz", "12.5", "TRUE", ""]),
+                (2, ["600000002", "", "3", "", "Norte\u2028Sur"]),
+            ],
+        )
+        lines = "\r\n\r\n".join(json.dumps(person, ensure_ascii=False) for person in people)
+        files = {
+            "a list": ("a.json", json.dumps(people)),
+            "a list on many lines": ("a.json", json.dumps(people, indent=2, ensure_ascii=False)),
+            "an object in each line": ("a.jsonl", lines),
+            "an object in each line, called .json": ("a.json", lines),
+            "a list with no known extension": ("a.txt", json.dumps(people)),
+        }
+        for name, (file, content) in files.items():
+            with self.subTest(name):
+                table = self.read(file, content)
+                self.assertEqual((table.headers, table.rows), expected)
+        one = self.read("a.jsonl", json.dumps(people[0]))
+        self.assertEqual(one.rows, [(1, ["600000001", "Muñoz", "12.5", "TRUE"])])
+
+        for nested in ({"calle": "Gran Vía"}, ["Gran Vía"]):
+            message = self.refused("a.json", json.dumps([{"telefono": "600000001", "direccion": nested}]))
+            self.assertIn('"direccion"', message)
+            self.assertNotIn("Vía", message)
+
+    def test_a_csv_with_brackets_in_its_header_is_no_json(self):
+        self.assertEqual(self.read("a.csv", "[telefono],[nombre]\n600000001,Ana\n").headers, ["[telefono]", "[nombre]"])
+
+
+class NamesTest(unittest.TestCase):
+    def test_template_names(self):
+        cases = {
+            "fecha_entrega": "FechaEntrega",
+            "FechaEntrega": "Fechaentrega",
+            "última compra": "ÚltimaCompra",
+            "fecha-de\nentrega": "FechaDeEntrega",
+            "  PVP_2027 ": "Pvp2027",
+            "importe (€)": None,
+            "2pedido": None,
+            "m²": None,
+            "_": None,
+            "": None,
+        }
+        for header, name in cases.items():
+            with self.subTest(header):
+                self.assertEqual(recipients.template_name(header), name)
+
+
+class PhonesTest(unittest.TestCase):
+    def test_phones(self):
+        for raw in (
+            "600000001",
+            "+34 600 00 00 01",
+            "0034600000001",
+            "34600000001",
+            "600.000.001",
+            "600-000-001",
+            "600000001.0",
+            "34600000001.0",
+            "600\u00a0000\u00a0001",
+            "(+34) 600 000 001",
+            "\u202a600000001\u202c",
+            " 600000001\n",
+        ):
+            with self.subTest(raw):
+                self.assertEqual(recipients.normalize_phone(raw), "600000001")
+        self.assertEqual(recipients.normalize_phone("+34 700 00 00 01"), "700000001")
+        for raw in (
+            "910000001",
+            "60000000",
+            "60000000.0",
+            "6000000010",
+            "6,00E+08",
+            "",
+            "+33 600000001",
+            "600000001 600000002",
+            "600000001 (Ana)",
+            "\u0666\u0660\u0660\u0660\u0660\u0660\u0660\u0660\u0661",
+        ):
+            with self.subTest(raw):
+                self.assertIsNone(recipients.normalize_phone(raw))
+
+
+# Values of the files below. None of them can be in the output by chance.
+SECRETS = ["Zulema", "Quintanilla", "zulema@example.com", "600000001", "600 00 00 01", "600000002", "600000003",
+           "no tiene", "xq7391", "8264.19", "8264,19"]
+HEADERS = ["Teléfono móvil", "nombre", "importe (€)", "nota", "nota", "vacía"]
+ROWS = [
+    ["+34 600 00 00 01", "Zulema", "8264,19", "xq7391", "a", ""],
+    ["600000002", "Quintanilla", "8264,19", "zulema@example.com", "", ""],
+    ["600000003", "", "8264,19", "", "", ""],
+    ["no tiene", "Zulema Quintanilla", "8264,19", "", "", ""],
+]
+
+
+def delimited(separator):
+    return "".join(separator.join(row) + "\r\n" for row in [HEADERS, *ROWS])
+
+
+class InspectTest(RecipientsTest):
+    def inspect(self, path, *options):
+        """Run the script as a user does, from another folder."""
+        with tempfile.TemporaryDirectory() as elsewhere:
+            result = subprocess.run(
+                [sys.executable, "-I", str(SCRIPT), "inspect", str(path), *options], cwd=elsewhere, capture_output=True
+            )
+        return result.returncode, result.stdout.decode("utf-8"), result.stderr.decode("utf-8")
+
+    def assert_no_secret(self, *outputs):
+        for output in outputs:
+            for secret in SECRETS:
+                self.assertNotIn(secret.lower(), output.lower())
+
+    def line(self, output, header):
+        """The one line of the output about a column."""
+        lines = [line for line in output.splitlines() if line.startswith(f'- "{header}"')]
+        self.assertEqual(len(lines), 1, output)
+        return lines[0]
+
+    def test_inspect_says_the_shape_and_no_value(self):
+        files = {
+            "clientes marzo.csv": delimited(";").encode("cp1252"),
+            "clientes marzo.tsv": delimited("\t").encode("utf-16"),
+            "clientes marzo.xlsx": workbook({"Hoja1": text_rows(HEADERS, *ROWS), "Bajas": ""}),
+        }
+        for name, content in files.items():
+            with self.subTest(name):
+                code, out, err = self.inspect(self.write(name, content))
+                self.assertEqual((code, err), (0, ""))
+                self.assert_no_secret(out)
+                self.assertIn("clientes marzo", out)
+                self.assertIn("Rows: 4", out)
+
+                phone = self.line(out, "Teléfono móvil")
+                self.assertIn("{{.TeléfonoMóvil}}", phone)
+                self.assertIn("4 of 4", phone)
+                self.assertIn("16 characters", phone)
+                self.assertIn("PHONE", phone)
+                self.assertIn("3 are Spanish mobiles", phone)
+                self.assertEqual(out.count("PHONE"), 1)
+
+                people = self.line(out, "nombre")
+                self.assertIn("{{.Nombre}}", people)
+                self.assertIn("3 of 4", people)
+                self.assertIn("18 characters", people)
+
+                self.assertIn('--column "importe (€)=importe"', self.line(out, "importe (€)"))
+                self.assertIn("0 of 4", self.line(out, "vacía"))
+                self.assertIn('"nota" is the header of columns 4 and 5', out)
+                if name.endswith(".xlsx"):
+                    self.assertIn('Sheet: "Hoja1"', out)
+                    self.assertIn('"Bajas"', out)
+
+    def test_inspect_json(self):
+        people = [dict(zip(["telefono", "nombre", "importe (€)", "nota"], row)) for row in ROWS]
+        for name, content in {
+            "a.json": json.dumps(people),
+            "a.jsonl": "\n".join(json.dumps(person) for person in people),
+        }.items():
+            with self.subTest(name):
+                code, out, err = self.inspect(self.write(name, content))
+                self.assertEqual((code, err), (0, ""))
+                self.assert_no_secret(out)
+                self.assertIn("PHONE", self.line(out, "telefono"))
+                self.assertIn("3 of 4", self.line(out, "nombre"))
+                self.assertIn('--column "importe (€)=importe"', self.line(out, "importe (€)"))
+
+    def test_inspect_says_no_value_of_a_file_it_refuses(self):
+        for name, (file, content, _) in REFUSED.items():
+            with self.subTest(name):
+                code, out, err = self.inspect(self.write(file, content))
+                self.assertEqual((code, out), (1, ""))
+                self.assertRegex(err, r"\Aerror: [^\r\n]+\r?\n\Z")
+                self.assert_no_secret(err)
+
+    def test_inspect_a_sheet(self):
+        path = self.write("a.xlsx", workbook({"Hoja1": text_rows(["zona"], ["x"]), "Clientes": ONE_SHEET["Hoja1"]}))
+        code, out, _ = self.inspect(path, "--sheet", "Clientes")
+        self.assertEqual(code, 0)
+        self.assertIn('Sheet: "Clientes"', out)
+        self.assertIn("{{.Telefono}}", out)
+
+    def test_a_name_to_use_when_the_header_gives_none(self):
+        headers = ["telefono", "2pedido", "%", 'saldo "$(id)"', ""]
+        path = self.write("a.xlsx", workbook({"Hoja1": text_rows(headers, ["600000001", "x", "x", "x", "x"])}))
+        _, out, _ = self.inspect(path)
+        self.assertIn('--column "2pedido=pedido"', out)
+        self.assertIn('--column "%=column_3"', out)
+        # In double quotes a shell would run it.
+        self.assertIn("""--column 'saldo "$(id)"=saldo_id'""", out)
+        self.assertIn("- column 5, with no header", out)
+
+    def test_no_column_is_the_phone_when_few_are_mobiles(self):
+        path = self.write("a.csv", "telefono,nombre\n600000001,Ana\n910000001,Eva\n")
+        _, out, _ = self.inspect(path)
+        self.assertNotIn("PHONE", out)
+        self.assertIn("No column", out)
+
+    def test_an_error_nobody_expected_says_no_value(self):
+        path = self.write("a.csv", "telefono\n600000001\n")
+        out, err = io.StringIO(), io.StringIO()
+        with mock.patch.object(recipients, "read_table", side_effect=ValueError("Zulema\n600000001")):
+            with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                code = recipients.main(["inspect", str(path)])
+        self.assertEqual((code, out.getvalue()), (1, ""))
+        self.assertRegex(err.getvalue(), r"\Aerror: [^\n]*ValueError[^\n]* line [1-9][0-9]*\n\Z")
+        self.assert_no_secret(err.getvalue())
+
+
+if __name__ == "__main__":
+    unittest.main()

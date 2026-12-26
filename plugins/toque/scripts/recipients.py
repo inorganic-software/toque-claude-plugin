@@ -1,0 +1,652 @@
+"""Reads a customers' file (CSV, Excel or JSON) and says its shape: its columns and counts, never a value.
+
+Claude runs this and reads what it prints, so a value of the file in the output, in an error or in a traceback would
+put a customer's data in a conversation. An error names a column, a row or a cell, and nothing else of the file.
+"""
+from __future__ import annotations
+
+import argparse
+import codecs
+import csv
+import io
+import json
+import posixpath
+import re
+import shlex
+import sys
+import unicodedata
+import zipfile
+import zlib
+from collections import Counter
+from datetime import datetime, timedelta
+from decimal import Decimal
+from pathlib import Path
+from typing import Iterable, Iterator, NamedTuple
+from xml.etree import ElementTree
+
+# What is read of a file, and of the zip that a workbook is. A campaign has at most 100,000 recipients.
+MAX_BYTES = 200_000_000
+# Cells in memory: one value in the last column of a sheet makes every row 16,384 cells long.
+MAX_CELLS = 50_000_000
+
+
+class SourceError(Exception):
+    """The file cannot be used. Its text is for the user: names and row numbers, never a value of the file."""
+
+
+class Table(NamedTuple):
+    headers: list[str]
+    rows: list[tuple[int, list[str]]]  # the row's number in the source, and a value for each header
+    sheet: str | None
+    sheets: list[str]
+
+
+def read_table(path: Path, sheet: str | None = None) -> Table:
+    """The rows of a file that have a value, all as long as the headers.
+
+    The number of a row is the one a spreadsheet shows; in JSON, the object's place in the file. `sheet` is for a
+    workbook: without it, the first sheet that is not hidden.
+    """
+    data = _read_bytes(path)
+    if data.startswith(b"\xd0\xcf\x11\xe0"):
+        raise SourceError(
+            "the file is an old .xls or a workbook with a password: open it in Excel and save it as .xlsx, "
+            "without a password"
+        )
+    if data.startswith(b"PK\x03\x04"):
+        return _read_workbook(data, sheet)
+    if sheet is not None:
+        raise SourceError("only an Excel workbook has sheets, and the file is not one: leave the sheet out")
+    text = _decode(data)
+    start = text.lstrip()[:1]
+    suffix = path.suffix.lower()
+    if start == "<":
+        raise SourceError("the file is a web page or XML, not a table: open it in Excel and save it as .xlsx")
+    if suffix in (".json", *_JSON_LINES) or (start in ("[", "{") and suffix != ".csv"):
+        return _table(*_read_json(text, suffix))
+    return _table(*_split_header(_read_delimited(text)))
+
+
+def template_name(header: str) -> str | None:
+    """The name that a message uses for a column, as the API makes it, or None when no message can use it."""
+    words = re.split(r"[_\-\s]+", header)
+    name = "".join(word[:1].upper() + word[1:].lower() for word in words)
+    if name[:1].isalpha() and all(char.isalpha() or char.isdecimal() for char in name):
+        return name
+    return None
+
+
+# What people and programs put between the digits of a phone, and characters that no one sees.
+_PHONE_FILLING = re.compile(r"[\s.()\-\u2010-\u2015\u2212\u200b-\u200f\u202a-\u202e\u2060-\u2069\ufeff]+")
+
+
+def normalize_phone(raw: str) -> str | None:
+    """The nine digits of a Spanish mobile, or None when it is not one."""
+    # First the decimals of a number: without its dot, 60000000.0 would be the phone of someone else.
+    whole = re.sub(r"^\s*(\+?[0-9]+)\.0\s*$", r"\1", raw)
+    match = re.fullmatch(r"(?:\+34|0034|34)?([67][0-9]{8})", _PHONE_FILLING.sub("", whole))
+    return match[1] if match else None
+
+
+# --- The table: headers and rows of any format ---
+
+
+def _one_line(text: str) -> str:
+    """A name on one line, without the characters that a terminal obeys or that no one sees."""
+    shown = "".join(char for char in text if char.isprintable() or char.isspace())
+    return " ".join(unicodedata.normalize("NFC", shown).split())
+
+
+# What is in a customer's row and in no header.
+_CUSTOMER_VALUE = re.compile(
+    r"""
+      (?:[0-9]\D*){9}                   # a phone or an account
+    | \S@\S                             # an e-mail
+    | ^[XYZ]?[0-9]{7,8}-?[A-Z]$         # a DNI or a NIE
+    | ^[0-9]+(?:[.,][0-9]+)?E\+[0-9]+$  # a number that a spreadsheet has rounded
+    """,
+    re.VERBOSE | re.IGNORECASE,
+)
+
+
+def _no_names(column: int) -> SourceError:
+    return SourceError(
+        f"the first row has a customer's data, or nothing, where the name of column {column + 1} should be: the file "
+        "needs a first row with the names of its columns (in JSON, the keys)"
+    )
+
+
+def _clean_headers(cells: Iterable[str]) -> list[str]:
+    headers = [_one_line(cell) for cell in cells]
+    for column, header in enumerate(headers):
+        if _CUSTOMER_VALUE.search(header):
+            raise _no_names(column)
+    return headers
+
+
+def _is_blank(cells: list[str]) -> bool:
+    return not any(cell.strip() for cell in cells)
+
+
+def _split_header(rows: Iterable[tuple[int, list[str]]]) -> tuple[list[str], Iterator[tuple[int, list[str]]]]:
+    """The headers, which are the first row that has something, and the rows after them."""
+    rows = iter(rows)
+    for _, cells in rows:
+        if not _is_blank(cells):
+            return _clean_headers(cells), rows
+    return [], rows
+
+
+def _used_width(cells: list[str]) -> int:
+    width = len(cells)
+    while width and not cells[width - 1].strip():
+        width -= 1
+    return width
+
+
+def _table(
+    headers: list[str], rows: Iterable[tuple[int, list[str]]], sheet: str | None = None, sheets: Iterable[str] = ()
+) -> Table:
+    rows = [(number, cells) for number, cells in rows if not _is_blank(cells)]
+    sheets = list(sheets)
+    where = "the file" if sheet is None else f'the sheet "{sheet}"'
+    others = [name for name in sheets if name != sheet]
+    advice = f", or choose another sheet with --sheet: {_quoted(others)}" if others else ""
+    if not headers and not rows:
+        raise SourceError(f"{where} is empty: it needs a row with the names of its columns and a row for each customer"
+                          + advice)
+    if not rows:
+        raise SourceError(f"{where} has the names of its columns and no rows: add a row for each customer" + advice)
+
+    width = max(_used_width(headers), max(_used_width(cells) for _, cells in rows))
+    if width * len(rows) > MAX_CELLS:
+        raise SourceError(f"{where} is too big: {len(rows)} rows by {width} columns. Leave only the columns you need")
+    headers = headers[:width] + [""] * (width - len(headers))
+    rows = [(number, cells[:width] + [""] * (width - len(cells))) for number, cells in rows]
+    for column, header in enumerate(headers):
+        # A first row with a phone that is missing or wrong is a customer too, and so is a title above the headers.
+        if not any(char.isalpha() for char in header) and _has_phones(_filled(rows, column)):
+            raise _no_names(column)
+    return Table(headers, rows, sheet, sheets)
+
+
+def _filled(rows: list[tuple[int, list[str]]], column: int) -> list[str]:
+    return [cells[column] for _, cells in rows if cells[column].strip()]
+
+
+def _count_mobiles(values: list[str]) -> int:
+    return sum(normalize_phone(value) is not None for value in values)
+
+
+def _has_phones(values: list[str]) -> bool:
+    return _count_mobiles(values) * 2 > len(values)
+
+
+def _quoted(names: Iterable[str]) -> str:
+    return ", ".join(f'"{name}"' for name in names)
+
+
+# --- Bytes and text ---
+
+
+def _too_big() -> SourceError:
+    return SourceError(
+        f"the file is too big: over {MAX_BYTES // 1_000_000} MB of data. Leave only the rows and columns you need"
+    )
+
+
+def _read_bytes(path: Path) -> bytes:
+    name = _one_line(path.name)
+    try:
+        if not path.exists():
+            raise SourceError(f'there is no file "{name}": check its path')
+        if not path.is_file():
+            raise SourceError(f'"{name}" is not a file: give the path of a CSV, .xlsx or JSON file')
+        if path.stat().st_size > MAX_BYTES:
+            raise _too_big()
+        return path.read_bytes()
+    except OSError as error:
+        raise SourceError(
+            f'"{name}" cannot be read ({error.strerror}): check its permissions, and close it in other programs'
+        ) from None
+
+
+def _decode(data: bytes) -> str:
+    if data.startswith((codecs.BOM_UTF16_LE, codecs.BOM_UTF16_BE)):
+        encodings = ["utf-16"]
+    elif data.startswith(codecs.BOM_UTF8):
+        encodings = ["utf-8-sig"]
+    else:
+        encodings = ["utf-8", "cp1252"]
+    for encoding in encodings:
+        try:
+            text = data.decode(encoding)
+        except UnicodeDecodeError:
+            continue
+        if "\0" not in text:
+            return text
+    raise SourceError("the file is not text that can be read: open it in Excel and save it as .xlsx or as CSV UTF-8")
+
+
+# --- CSV ---
+
+
+def _records(text: str, separator: str) -> Iterator[list[str]]:
+    # strict: without it, a quote that is not closed takes the customers after it into one value, in silence.
+    return csv.reader(io.StringIO(text, newline=""), delimiter=separator, strict=True)
+
+
+def _find_separator(text: str) -> str:
+    """The separator that gives the same number of columns, over one, in the most of the first records."""
+
+    def agreement(separator: str) -> int:
+        widths: Counter[int] = Counter()
+        try:
+            for cells in _records(text, separator):
+                if cells:
+                    widths[len(cells)] += 1
+                if sum(widths.values()) == 20:
+                    break
+        except csv.Error:
+            pass  # what was read until here counts
+        return max((count for width, count in widths.items() if width > 1), default=0)
+
+    # When two are equal the first wins, and the comma is last: it is the one that is inside values.
+    return max((";", "\t", "|", ","), key=agreement)
+
+
+def _read_delimited(text: str) -> Iterator[tuple[int, list[str]]]:
+    records = _records(text, _find_separator(text))
+    number = 0
+    try:
+        for number, cells in enumerate(records, 1):
+            yield number, cells
+    except csv.Error:
+        raise SourceError(
+            f"row {number + 1} cannot be read: a quote is not closed, or has text after it. Correct the row, or open "
+            "the file in Excel and save it as .xlsx"
+        ) from None
+
+
+# --- JSON ---
+
+_JSON_LINES = (".jsonl", ".ndjson")
+
+
+def _number_text(stored: str) -> str:
+    """A number as it is stored, without a trailing `.0` nor an exponent."""
+    if not re.fullmatch(r"-?[0-9]+|-?[0-9.]{1,16}", stored):
+        # A spreadsheet stores 1.1 as 1.1000000000000001: `repr` gives the short form of the same number.
+        stored = format(Decimal(repr(float(stored))), "f")
+    return re.sub(r"\.0+$", "", stored)
+
+
+def _load_json(text: str) -> object:
+    return json.loads(text, parse_int=_number_text, parse_float=_number_text, parse_constant=str)
+
+
+def _load_json_lines(text: str) -> list[object]:
+    items = []
+    for number, line in enumerate(text.split("\n"), 1):
+        if line.strip():
+            try:
+                items.append(_load_json(line))
+            except ValueError:
+                raise SourceError(f"line {number} is not valid JSON: export the file again") from None
+    return items
+
+
+def _load_objects(text: str, suffix: str) -> list[dict]:
+    try:
+        document = _load_json(text)
+    except json.JSONDecodeError as error:
+        first_line = text.lstrip().split("\n", 1)[0]
+        try:
+            _load_json(first_line)
+        except ValueError:
+            raise SourceError(f"the JSON is not valid at line {error.lineno}: export the file again") from None
+        document = _load_json_lines(text)
+    # One object alone may have a key for each customer, so it counts only where each line is an object.
+    if isinstance(document, dict) and suffix in _JSON_LINES:
+        document = [document]
+    if not isinstance(document, list) or not all(isinstance(item, dict) for item in document):
+        raise SourceError(
+            "the JSON is not a list of objects: it needs one for each customer, with the names of the columns as keys, "
+            "in a list or one in each line"
+        )
+    return document
+
+
+def _read_json(text: str, suffix: str) -> tuple[list[str], list[tuple[int, list[str]]]]:
+    if not text.strip():
+        return [], []
+    objects = _load_objects(text, suffix)
+    uses = Counter(key for item in objects for key in item)
+    if len(objects) > 1 and uses and max(uses.values()) == 1:
+        raise SourceError("no key is in two objects of the JSON: give all of them the same keys, one for each column")
+    headers = _clean_headers(uses)
+    rows = []
+    for number, item in enumerate(objects, 1):
+        cells = []
+        for header, key in zip(headers, uses):
+            value = item.get(key)
+            if isinstance(value, (dict, list)):
+                raise SourceError(
+                    f'the column "{header}" has a list or an object in row {number}: each value must be a text or a '
+                    "number"
+                )
+            cells.append({None: "", True: "TRUE", False: "FALSE"}.get(value, value))
+        rows.append((number, cells))
+    return headers, rows
+
+
+# --- Excel: a zip of XML files ---
+
+# Its formats by number, when the styles do not say them: dates, times and hours.
+_BUILT_IN_FORMATS = {
+    **dict.fromkeys(("14", "15", "16", "17"), "d"),
+    **dict.fromkeys(("18", "19", "20", "21", "45", "47"), "h"),
+    "22": "d h",
+    "46": "[h]",
+}
+
+
+class _Workbook:
+    """The parts of an .xlsx, with a limit on what is read of them in all."""
+
+    def __init__(self, data: bytes) -> None:
+        self._zip = zipfile.ZipFile(io.BytesIO(data))
+        self._left = MAX_BYTES
+
+    def part(self, name: str) -> io.BytesIO:
+        entry = self._zip.getinfo(name)
+        self._left -= entry.file_size  # `zipfile` gives no more than this, even when the zip lies
+        if self._left < 0:
+            raise _too_big()
+        data = self._zip.read(entry)
+        if b"<!DOCTYPE" in data:
+            raise ValueError("a workbook has no entities, which can grow without end")
+        return io.BytesIO(data)
+
+    def root(self, name: str) -> ElementTree.Element:
+        return ElementTree.parse(self.part(name)).getroot()
+
+    def elements(self, name: str, wanted: str) -> Iterator[ElementTree.Element]:
+        """The elements of a big part, one by one."""
+        for _, element in ElementTree.iterparse(self.part(name)):
+            if _tag(element) == wanted:
+                yield element
+                element.clear()
+
+    def targets(self, name: str) -> list[tuple[str, str, str]]:
+        """The id, the type and the part of each relationship of a part."""
+        folder, base = posixpath.split(name)
+        found = []
+        for item in self.root(posixpath.join(folder, "_rels", f"{base}.rels")):
+            target = posixpath.normpath(posixpath.join("/", folder, item.get("Target", ""))).lstrip("/")
+            found.append((item.get("Id", ""), item.get("Type", "").rsplit("/", 1)[-1], target))
+        return found
+
+
+def _tag(element: ElementTree.Element) -> str:
+    """The name of an element without its namespace, which is not the same in every kind of .xlsx."""
+    return element.tag.rsplit("}", 1)[-1]
+
+
+def _read_workbook(data: bytes, wanted: str | None) -> Table:
+    try:
+        return _table_of_sheet(_Workbook(data), wanted)
+    except (
+        zipfile.BadZipFile, zlib.error, EOFError, ElementTree.ParseError, LookupError, ValueError, ArithmeticError,
+        RuntimeError,  # a zip with a password or, as NotImplementedError, with a compression that Excel does not use
+    ):
+        raise SourceError(
+            "the file is not an Excel workbook, or it is damaged: open it in Excel and save it as .xlsx"
+        ) from None
+
+
+def _table_of_sheet(book: _Workbook, wanted: str | None) -> Table:
+    main = {type_: target for _, type_, target in book.targets("")}["officeDocument"]
+    targets = book.targets(main)
+    worksheets = {id_: target for id_, type_, target in targets if type_ == "worksheet"}
+
+    epoch = datetime(1899, 12, 30)
+    sheets: dict[str, str] = {}
+    visible: list[str] = []
+    for element in book.root(main).iter():
+        if _tag(element) == "workbookPr" and element.get("date1904") in ("1", "true"):
+            epoch = datetime(1904, 1, 1)
+        if _tag(element) == "sheet":
+            part = worksheets.get(next((value for key, value in element.items() if key.endswith("}id")), ""))
+            if part:  # a chart can have a sheet of its own
+                name = _one_line(element.get("name", ""))
+                sheets[name] = part
+                if element.get("state", "visible") == "visible":
+                    visible.append(name)
+
+    name = [*visible, *sheets][0] if wanted is None else _one_line(wanted)
+    if name not in sheets:
+        raise SourceError(f'the workbook has no sheet "{name}": choose one of {_quoted(sheets)}')
+
+    parts = {type_: target for _, type_, target in targets}
+    shared = []
+    if "sharedStrings" in parts:
+        shared = [_rich_text(item) for item in book.elements(parts["sharedStrings"], "si")]
+    formats = _cell_formats(book.root(parts["styles"])) if "styles" in parts else []
+    rows = _sheet_rows(book.elements(sheets[name], "row"), shared, formats, epoch)
+    return _table(*_split_header(rows), sheet=name, sheets=sheets)
+
+
+def _cell_formats(styles: ElementTree.Element) -> list[str]:
+    """The format of each style that a cell can have, by its number."""
+    codes = dict(_BUILT_IN_FORMATS)
+    formats: list[str] = []
+    for group in styles:
+        if _tag(group) == "numFmts":
+            codes.update((item.get("numFmtId", ""), item.get("formatCode", "")) for item in group)
+        elif _tag(group) == "cellXfs":
+            formats = [item.get("numFmtId", "") for item in group]
+    return [codes.get(number, "") for number in formats]
+
+
+def _sheet_rows(
+    elements: Iterable[ElementTree.Element], shared: list[str], formats: list[str], epoch: datetime
+) -> Iterator[tuple[int, list[str]]]:
+    # A cell or a row may not say where it is: then it is after the one before.
+    number = 0
+    for row in elements:
+        number = int(row.get("r", number + 1))
+        cells: list[str] = []
+        column = -1
+        for cell in row:
+            if _tag(cell) != "c":
+                continue
+            column = _column_index(cell.get("r")) if cell.get("r") else column + 1
+            value = _cell_text(cell, shared, formats, epoch)
+            if value is None:
+                raise SourceError(
+                    f"the cell {_column_letters(column)}{number} has a formula with no stored value: open the file in "
+                    "Excel, save it and try again"
+                )
+            if value:
+                cells += [""] * (column + 1 - len(cells))
+                cells[column] = value
+        yield number, cells
+
+
+def _column_index(reference: str) -> int:
+    match = re.fullmatch(r"([A-Z]{1,3})[0-9]+", reference)
+    if not match:
+        raise ValueError("not the reference of a cell")
+    index = 0
+    for letter in match[1]:
+        index = index * 26 + ord(letter) - ord("A") + 1
+    return index - 1
+
+
+def _column_letters(index: int) -> str:
+    letters = ""
+    index += 1
+    while index:
+        index, rest = divmod(index - 1, 26)
+        letters = chr(ord("A") + rest) + letters
+    return letters
+
+
+def _rich_text(element: ElementTree.Element) -> str:
+    """The text of a shared or an inline string: whole, or in runs of different looks."""
+    pieces = []
+    for child in element:
+        if _tag(child) == "t":
+            pieces.append(child.text or "")
+        elif _tag(child) == "r":
+            pieces += [item.text or "" for item in child if _tag(item) == "t"]
+    return _unescape("".join(pieces))
+
+
+def _unescape(text: str) -> str:
+    """A text without the `_x000D_` that a workbook has for a control character."""
+    return re.sub(r"_x(00[01][0-9A-Fa-f]|005[Ff])_", lambda match: chr(int(match[1], 16)), text)
+
+
+def _cell_text(cell: ElementTree.Element, shared: list[str], formats: list[str], epoch: datetime) -> str | None:
+    """The value of a cell, or None when it is a formula that nobody has calculated."""
+    children = {_tag(child): child for child in cell}
+    type_ = cell.get("t", "n")
+    if type_ == "inlineStr":
+        return _rich_text(children["is"]) if "is" in children else ""
+    stored = (children["v"].text or "") if "v" in children else ""
+    if not stored:
+        # A formula that gives an empty text has the type of a text and a value with nothing in it.
+        return None if "f" in children and not (type_ == "str" and "v" in children) else ""
+    if type_ == "s":
+        return shared[int(stored)]
+    if type_ == "str":
+        return _unescape(stored)
+    if type_ == "b":
+        return "TRUE" if stored == "1" else "FALSE"
+    if type_ == "e":
+        return ""  # nobody wants "#N/A" in a message
+    if type_ == "d":
+        return _date_text(datetime.fromisoformat(stored.rstrip("Z")), with_time=True)
+    style = int(cell.get("s", 0))
+    return _moment_text(float(stored), formats[style] if formats else "", epoch) or _number_text(stored)
+
+
+def _moment_text(serial: float, code: str, epoch: datetime) -> str | None:
+    """A number of days as the date, the time or the hours that its format shows, or None when it shows a number."""
+    elapsed = re.search(r"\[[hms]+\]", code, re.IGNORECASE)
+    # Without its texts, its colours and what follows a backslash, a letter of the format is a part of the date.
+    code = re.sub(r'"[^"]*"|\\.|_.|\*.|\[[^\]]*\]', "", code).split(";")[0].lower()
+    has_time = "h" in code or "s" in code
+    has_date = "d" in code or "y" in code or ("m" in code and not has_time)
+    if serial < 0 or not (elapsed or has_time or has_date):
+        return None
+    seconds = round(serial * 86400)
+    if has_date and not elapsed and serial >= 1:  # less than a day is a time, whatever its format
+        try:
+            return _date_text(epoch + timedelta(seconds=seconds), with_time=has_time)
+        except OverflowError:
+            return None
+    minutes = seconds // 60 if elapsed else seconds % 86400 // 60
+    return f"{minutes // 60:02d}:{minutes % 60:02d}"
+
+
+def _date_text(moment: datetime, with_time: bool) -> str:
+    """The date as it is written in Spain. Midnight is a date without a time."""
+    return f"{moment:%d/%m/%Y %H:%M}" if with_time and (moment.hour or moment.minute) else f"{moment:%d/%m/%Y}"
+
+
+# --- Commands ---
+
+
+def _suggested_name(header: str, column: int) -> str:
+    """A name for a column whose header no message can use."""
+    letters = "".join(char if char.isalpha() or char.isdecimal() else " " for char in header)
+    name = re.sub(r"^[\d_]+", "", "_".join(letters.split()))
+    return name or f"column_{column + 1}"
+
+
+def _shell_quoted(text: str) -> str:
+    # In double quotes a shell runs a $(command), and a header can have one.
+    return shlex.quote(text) if re.search(r'["$`\\!]', text) else f'"{text}"'
+
+
+def _describe(table: Table) -> list[str]:
+    """What `inspect` says of a table, line by line."""
+    lines = []
+    if table.sheet is not None:
+        others = [name for name in table.sheets if name != table.sheet]
+        lines.append(f'Sheet: "{table.sheet}"' + (f" (the others: {_quoted(others)})" if others else ""))
+    lines += [f"Rows: {len(table.rows)}, without the headers", "Columns:"]
+
+    columns = [_filled(table.rows, column) for column in range(len(table.headers))]
+    mobiles = [_count_mobiles(values) for values in columns]
+    phone = mobiles.index(max(mobiles))
+    has_phone = _has_phones(columns[phone])
+    for column, (header, values) in enumerate(zip(table.headers, columns)):
+        line = f"- {_describe_header(header, column)}; {len(values)} of {len(table.rows)} rows have a value"
+        if values:
+            line += f", the longest of {max(map(len, values))} characters"
+        if has_phone and column == phone:
+            line += f"; PHONE: {mobiles[column]} are Spanish mobiles"
+        lines.append(line)
+
+    if not has_phone:
+        lines.append("No column is the phone: in none are more than half of the values Spanish mobiles")
+    for header, times in Counter(header for header in table.headers if header).items():
+        if times > 1:
+            numbers = [str(column) for column, other in enumerate(table.headers, 1) if other == header]
+            lines.append(
+                f'"{header}" is the header of columns {", ".join(numbers[:-1])} and {numbers[-1]}: '
+                "give each one its own in the file to use them"
+            )
+    return lines
+
+
+def _describe_header(header: str, column: int) -> str:
+    if not header:
+        return f"column {column + 1}, with no header: give it one in the file to use it"
+    name = template_name(header)
+    if name:
+        return f'"{header}": {{{{.{name}}}}}'
+    option = _shell_quoted(f"{header}={_suggested_name(header, column)}")
+    return f'"{header}": no message can use this name, so give it another with --column {option}'
+
+
+def _own_line(error: Exception) -> int:
+    """The last line of this file that an error went through."""
+    line, trace = 0, error.__traceback__
+    while trace:
+        if trace.tb_frame.f_code.co_filename == _own_line.__code__.co_filename:
+            line = trace.tb_lineno
+        trace = trace.tb_next
+    return line
+
+
+def main(argv: list[str]) -> int:
+    parser = argparse.ArgumentParser(
+        prog="recipients.py", description="Reads a customers' file without showing its data."
+    )
+    commands = parser.add_subparsers(dest="command", required=True)
+    inspect = commands.add_parser("inspect", help="say the columns of a file, and no value of it")
+    inspect.add_argument("file", metavar="FILE", type=Path, help="a CSV, .xlsx or JSON file")
+    inspect.add_argument("--sheet", metavar="NAME", help="the sheet of the workbook, when it is not the first")
+    args = parser.parse_args(argv)
+    try:
+        lines = [f"File: {_one_line(args.file.name)}", *_describe(read_table(args.file, args.sheet))]
+    except SourceError as error:
+        print(f"error: {error}", file=sys.stderr)
+        return 1
+    except Exception as error:  # its text and its traceback may have a customer's data
+        print(f"error: recipients.py has a bug: {type(error).__name__} at its line {_own_line(error)}", file=sys.stderr)
+        return 1
+    print("\n".join(lines))
+    return 0
+
+
+if __name__ == "__main__":
+    # Claude reads UTF-8, and Windows would write in its own encoding.
+    sys.stdout.reconfigure(encoding="utf-8")
+    sys.stderr.reconfigure(encoding="utf-8")
+    sys.exit(main(sys.argv[1:]))
