@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import argparse
 import codecs
+import contextlib
 import csv
 import io
 import json
@@ -14,6 +15,7 @@ import os
 import posixpath
 import re
 import shlex
+import shutil
 import sys
 import tempfile
 import unicodedata
@@ -1004,6 +1006,7 @@ def _describe_build(table: Table, columns: list[Column], selection: Selection) -
 
 _RECIPIENTS, _REJECTED, _MESSAGE = "recipients.csv", "rejected.csv", "message.txt"
 _SENT = "sent.txt"  # the script that sends writes a line in it for each step
+_LOCK = ".lock"
 # `failed` is a send that the API refused, and nobody had a message. Any other thing may have been a send.
 _NOTHING_SENT = re.compile(r"(?:\S+ sending\r?\n\S+ failed(?:\r?\n|\Z))+")
 
@@ -1056,6 +1059,30 @@ def _refuse_a_sent_campaign(folder: Path) -> None:
             )
 
 
+@contextlib.contextmanager
+def _alone_in(folder: Path) -> Iterator[Path]:
+    """The folder of a campaign that nobody may have had a message of, for this run and no other.
+
+    It gives the lock, which is a folder: what is on its way in or out of the campaign goes through it.
+    """
+    _need_folder(folder)
+    lock = folder / _LOCK
+    try:
+        lock.mkdir(mode=0o700)
+    except FileExistsError:
+        raise SourceError(
+            f'"{_one_line(str(lock))}" is there: another build or split is at work in this campaign, or was cut. If '
+            "none is at work, delete that folder and run build again"
+        ) from None
+    try:
+        _refuse_a_sent_campaign(folder)
+        yield lock
+    finally:
+        # What could not be put back or deleted stays, and the lock with it.
+        with contextlib.suppress(OSError):
+            lock.rmdir()
+
+
 def _write_files(folder: Path, files: dict[str, bytes]) -> None:
     """Write each file beside its place, and put them there, in order, only when all of them are whole."""
     beside: list[tuple[str, Path]] = []
@@ -1073,8 +1100,8 @@ def _write_files(folder: Path, files: dict[str, bytes]) -> None:
             os.unlink(temporary)
 
 
-def _earlier_parts(folder: Path) -> list[Path]:
-    """The folders that an earlier split made. With anything else in one of them, none can be removed."""
+def _parts(folder: Path) -> list[Path]:
+    """The folders that a split made, in order. With anything else in one of them, none can be removed."""
     parts = _named_as_parts(folder)
     for part in parts:
         is_folder = part.is_dir() and not part.is_symlink()
@@ -1084,41 +1111,62 @@ def _earlier_parts(folder: Path) -> list[Path]:
                 f'"{_one_line(str(part))}" is not as a split leaves it, so it is not removed: take it out of the '
                 "campaign's folder"
             )
-    return parts
+    return sorted(parts, key=lambda part: int(part.name[len("part-"):]))
 
 
-def _remove_parts(parts: Iterable[Path]) -> None:
-    for part in parts:
-        for name in (_RECIPIENTS, _MESSAGE, _SENT):
-            (part / name).unlink(missing_ok=True)
-        part.rmdir()
-
-
-def _write_parts(folder: Path, parts: list[bytes], message: bytes) -> None:
-    """A folder for each part, or none: with some of them missing, nobody would know who had no message."""
-    made: list[Path] = []
+def _move_all(places: list[Path], folder: Path) -> None:
+    """Move some folders into another, all of them or none."""
     try:
-        for number, part in enumerate(parts, 1):
-            place = folder / f"part-{number}"
-            place.mkdir(mode=0o700)
-            made.append(place)
-            _write_files(place, {_MESSAGE: message, _RECIPIENTS: part})
+        for place in places:
+            os.rename(place, folder / place.name)
     except BaseException:
-        _remove_parts(made)
+        for moved in places:
+            if not moved.exists():
+                os.rename(folder / moved.name, moved)
         raise
 
 
-def _cut(data: bytes, max_bytes: int) -> tuple[list[bytes], list[int]]:
-    """The files that a `recipients.csv` is cut into, each with its header, and how many rows each one has."""
+def _remove_parts(folder: Path, lock: Path) -> list[str]:
+    """Remove the parts of an earlier split, and return what to say of it. An error leaves all of them, never some."""
+    parts = _parts(folder)
+    try:
+        _move_all(parts, lock)
+    except OSError as error:
+        raise SourceError(
+            f'"{_one_line(str(error.filename))}" cannot be taken away ({error.strerror}), so no part has been taken '
+            "away: check its permissions, and close its files in other programs"
+        ) from None
+    for part in parts:
+        shutil.rmtree(lock / part.name)
+    return [f"Removed: {len(parts)} folder{'s' * (len(parts) > 1)} of an earlier split"] if parts else []
+
+
+def _write_parts(folder: Path, lock: Path, parts: list[bytes], message: bytes) -> None:
+    """A folder for each part, or none: with some of them missing, nobody would know who had no message."""
+    with tempfile.TemporaryDirectory(dir=lock) as beside:
+        places = [Path(beside, f"part-{number}") for number in range(1, len(parts) + 1)]
+        for place, part in zip(places, parts):
+            place.mkdir(mode=0o700)
+            _write_files(place, {_MESSAGE: message, _RECIPIENTS: part})
+        _move_all(places, folder)
+
+
+def _read_list(folder: Path) -> list[list[str]]:
+    """The rows of a `recipients.csv`, the headers first."""
+    data = _read_bytes(folder / _RECIPIENTS)
     try:
         rows = list(csv.reader(io.StringIO(data.decode("utf-8"), newline=""), strict=True))
     except (UnicodeDecodeError, csv.Error):
         rows = []
     if len(rows) < 2 or rows[0][:1] != ["phone"] or any(len(row) != len(rows[0]) for row in rows):
         raise SourceError(f"{_RECIPIENTS} is not as build writes it: run build again")
+    return rows
+
+
+def _cut(rows: list[list[str]], max_bytes: int) -> list[bytes]:
+    """The files that a list is cut into, each with its headers."""
     header, *lines = (_csv_bytes([row]) for row in rows)
     parts: list[bytearray] = []
-    counts: list[int] = []
     for number, line in enumerate(lines, 1):
         if len(header) + len(line) > max_bytes:
             raise SourceError(
@@ -1127,10 +1175,22 @@ def _cut(data: bytes, max_bytes: int) -> tuple[list[bytes], list[int]]:
             )
         if not parts or len(parts[-1]) + len(line) > max_bytes:
             parts.append(bytearray(header))
-            counts.append(0)
         parts[-1] += line
-        counts[-1] += 1
-    return [bytes(part) for part in parts], counts
+    return [bytes(part) for part in parts]
+
+
+def _count_parts(folder: Path, rows: list[list[str]]) -> list[int]:
+    """How many rows the parts have, read from the disk: all together, the ones of the list and in its order."""
+    try:
+        written = [_read_list(part)[1:] for part in _parts(folder)]
+    except SourceError:
+        written = []
+    if [row for part in written for row in part] != rows[1:]:
+        raise SourceError(
+            "the parts do not have the rows of the list, so they are removed. Another program may have changed them: "
+            "run split again"
+        )
+    return [len(part) for part in written]
 
 
 def _make_root(root: Path) -> None:
@@ -1407,51 +1467,60 @@ def _run_inspect(args: argparse.Namespace) -> list[str]:
 
 
 def _run_build(args: argparse.Namespace) -> list[str]:
-    _need_folder(args.out)
-    table = read_table(args.file, args.sheet)
-    for name in (_RECIPIENTS, _REJECTED):
-        if (args.out / name).exists() and args.file.samefile(args.out / name):
-            raise SourceError(f"the file is the {name} that would be written: give it another name")
-    columns = _chosen_columns(table.headers, args.phone, args.column)
-    selection = _select_rows(table, columns, args.skip_hidden)
-    if not selection.accepted:
-        raise SourceError(
-            f'no row is accepted, so nothing is written. With "{table.headers[columns[0].source]}" as the phone, '
-            f"{len(selection.rejected)} rejected and {len(selection.skipped)} skipped. "
-            + "; ".join(_rejected_lines(selection))
-        )
+    with _alone_in(args.out) as lock:
+        _refuse_own_file(args.file, args.out)
+        # With an error in what follows, nobody can send the earlier list for the one that they wanted.
+        for name in (_RECIPIENTS, _REJECTED):
+            (args.out / name).unlink(missing_ok=True)
+        removed = _remove_parts(args.out, lock)
 
-    _refuse_a_sent_campaign(args.out)
-    _write_files(args.out, {
-        # The list goes last: with an error before it, there is still the earlier one, whole.
-        _REJECTED: _csv_bytes([("row", "reason"), *selection.rejected]),
-        _RECIPIENTS: _csv_bytes([[column.name for column in columns], *(values for _, values in selection.accepted)]),
-    })
-    lines = [f"File: {_one_line(args.file.name)}", *_describe_build(table, columns, selection)]
-    if any(map(Path.is_dir, _named_as_parts(args.out))):
-        lines += ["", "The part-* folders are of an earlier list: run split again, which removes them, before a send"]
-    return lines
+        table = read_table(args.file, args.sheet)
+        columns = _chosen_columns(table.headers, args.phone, args.column)
+        selection = _select_rows(table, columns, args.skip_hidden)
+        if not selection.accepted:
+            raise SourceError(
+                f'no row is accepted, so there is no list. With "{table.headers[columns[0].source]}" as the phone, '
+                f"{len(selection.rejected)} rejected and {len(selection.skipped)} skipped. "
+                + "; ".join(_rejected_lines(selection))
+            )
+        names = [column.name for column in columns]
+        _write_files(args.out, {
+            _REJECTED: _csv_bytes([("row", "reason"), *selection.rejected]),
+            _RECIPIENTS: _csv_bytes([names, *(values for _, values in selection.accepted)]),
+        })
+    return [f"File: {_one_line(args.file.name)}", *removed, *_describe_build(table, columns, selection)]
+
+
+def _refuse_own_file(source: Path, folder: Path) -> None:
+    """Refuse a source that is one of the files that `build` removes before it reads."""
+    parts = [part for part in _named_as_parts(folder) if part.is_dir()]
+    for file in [folder / _REJECTED, *(place / _RECIPIENTS for place in (folder, *parts))]:
+        if source.exists() and file.exists() and source.samefile(file):
+            raise SourceError(f"the file is a {file.name} that build replaces: copy it with another name")
 
 
 def _run_split(args: argparse.Namespace) -> list[str]:
-    _need_folder(args.folder)
-    _refuse_a_sent_campaign(args.folder)
-    earlier = _earlier_parts(args.folder)
-    data = _read_bytes(args.folder / _RECIPIENTS)
-    fits = len(data) <= args.max_bytes
-    if not fits:
-        parts, counts = _cut(data, args.max_bytes)
-        message = _read_bytes(args.folder / _MESSAGE)
+    with _alone_in(args.folder) as lock:
+        size = len(_read_bytes(args.folder / _RECIPIENTS))
+        fits = size <= args.max_bytes
+        if not fits:
+            rows = _read_list(args.folder)
+            parts = _cut(rows, args.max_bytes)
+            message = _read_bytes(args.folder / _MESSAGE)
 
-    # Until here nothing has changed, so that an error leaves the parts that there were.
-    _remove_parts(earlier)
-    lines = [f"Removed: {len(earlier)} folder{'s' * (len(earlier) > 1)} of an earlier split"] if earlier else []
-    if fits:
-        return [*lines, f"{_RECIPIENTS} has {len(data)} bytes and fits in {args.max_bytes}: nothing to split"]
-    _write_parts(args.folder, parts, message)
+        # Until here nothing has changed, so that an error leaves the parts that there were.
+        removed = _remove_parts(args.folder, lock)
+        if fits:
+            return [*removed, f"{_RECIPIENTS} has {size} bytes and fits in {args.max_bytes}: nothing to split"]
+        _write_parts(args.folder, lock, parts, message)
+        try:
+            counts = _count_parts(args.folder, rows)
+        except BaseException:
+            _remove_parts(args.folder, lock)
+            raise
     return [
-        *lines,
-        f"{_RECIPIENTS} has {len(data)} bytes, over {args.max_bytes}. Its parts, each with its headers and a copy of "
+        *removed,
+        f"{_RECIPIENTS} has {size} bytes, over {args.max_bytes}. Its parts, each with its headers and a copy of "
         f"{_MESSAGE}:",
         *(
             f"- part-{number}: {count} row{'s' * (count > 1)}, {len(part)} bytes"

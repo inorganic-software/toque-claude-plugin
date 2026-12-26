@@ -1283,7 +1283,8 @@ class InitTest(RecipientsTest):
         (self.dir / "enero/recipients.csv").write_text("x", encoding="utf-8")
         for rules, everything in {
             b"*\n": True, b"*": True, b"*  \r\n": True, b"# data\n\n*\n!.gitignore\n": True,
-            b" *\n": False, b"*\t\n": False, b"*\x0c\n": False, b"*\r\r\n": False, b"#*\n": False, b"\n": False, b"*\n!*/\n!recipients.csv\n": False,
+            b" *\n": False, b"*\t\n": False, b"*\x0c\n": False, b"*\r\r\n": False, b"#*\n": False,
+            b"\n": False, b"*\n!*/\n!recipients.csv\n": False,
         }.items():
             with self.subTest(rules):
                 (self.dir / ".gitignore").write_bytes(rules)
@@ -1302,9 +1303,9 @@ class InitTest(RecipientsTest):
 
 
 def files_in(folder):
-    """The content of every file of a folder, by its path in it."""
+    """The content of every file of a folder, by its path in it, and None for each folder."""
     return {
-        path.relative_to(folder).as_posix(): path.read_bytes() for path in folder.rglob("*") if not path.is_dir()
+        path.relative_to(folder).as_posix(): None if path.is_dir() else path.read_bytes() for path in folder.rglob("*")
     }
 
 
@@ -1333,7 +1334,16 @@ class CampaignTest(RecipientsTest):
         return err
 
     def refuses_to_build(self, name, content, *options):
-        return self.refuses("build", self.write(name, content), "--out", self.out, *options)
+        return self.fails_to_build(self.write(name, content), *options)
+
+    def fails_to_build(self, source, *options):
+        """The error of a `build` that has begun: it leaves nothing that can be sent, and touches nothing else."""
+        before = files_in(self.out).keys() & {"message.txt"}
+        code, out, err = self.run_script("build", source, "--out", self.out, *options)
+        self.assertEqual((code, out), (1, ""))
+        self.assertRegex(err, r"\Aerror: [^\r\n]+\r?\n\Z")
+        self.assertEqual(files_in(self.out).keys(), before)
+        return err
 
     def table(self, name="recipients.csv", folder=None):
         """The rows of a CSV of the campaign, the headers first."""
@@ -1452,6 +1462,20 @@ class BuildTest(CampaignTest):
         self.assertIn("not_a_spanish_mobile: 1, row 2", err)
         self.assertIn("empty: 1, row 3", err)
 
+    def test_no_earlier_list_stays_beside_a_build_that_failed(self):
+        good = self.write("a.csv", "movil\n" + "600000001\n" * 9)
+        (self.out / "message.txt").write_text("Hola", encoding="utf-8")
+        for name, source, options in (
+            ("a column that is not there", good, ["--phone", "tel"]),
+            ("a file that is not there", self.dir / "nada.csv", ["--phone", "movil"]),
+            ("a file that cannot be read", self.write("b.csv", 'movil\n"600000001\n'), ["--phone", "movil"]),
+        ):
+            with self.subTest(name):
+                self.assertEqual(self.run_script("build", good, "--out", self.out, "--phone", "movil")[0], 0)
+                self.assertEqual(self.run_script("split", self.out, "--max-bytes", 40)[0], 0)
+                self.assertIn("part-3", files_in(self.out))
+                self.fails_to_build(source, *options)
+
     def test_a_phone_that_a_spreadsheet_may_have_rounded_is_said(self):
         # A file with `6,12E+08` that was opened and saved as a workbook has a number, and so may a JSON.
         people = '[{"movil": 6.12e8}, {"movil": 34612000000}, {"movil": 612000001}]'
@@ -1528,21 +1552,22 @@ class BuildTest(CampaignTest):
         self.assertEqual(self.table(), [["phone", "nombre"], ["600000003", "Eva"]])
         self.assertEqual(self.table("rejected.csv"), [["row", "reason"]])
         self.assertEqual(sorted(files_in(self.out)), ["recipients.csv", "rejected.csv"])
-        self.assertNotIn("part-", out)
-        (self.out / "part-1.txt").write_text("notes of the person", encoding="utf-8")
-        self.assertNotIn("part-", self.build("b.csv", "tel\n600000003\n", "--phone", "tel"))
+        self.assertNotIn("earlier split", out)
         (self.out / "part-1").mkdir()
-        out = self.build("b.csv", "tel;nombre\n600000003;Eva\n", "--phone", "tel", "--column", "nombre")
-        self.assertRegex(out, "part-.*earlier list.*split")
+        (self.out / "part-1/recipients.csv").write_text("phone\n600000001\n", encoding="utf-8")
+        out = self.build("b.csv", "tel\n600000003\n", "--phone", "tel")
+        self.assertIn("Removed: 1 folder of an earlier split", out)
+        self.assertEqual(sorted(files_in(self.out)), ["recipients.csv", "rejected.csv"])
 
     def test_build_does_not_touch_a_campaign_that_was_sent(self):
         self.build("a.csv", "movil\n600000001\n", "--phone", "movil")
+        source = self.write("b.csv", "movil\n600000002\n")
         for sent in ("sent.txt", "part-2/sent.txt"):
             with self.subTest(sent):
                 mark = self.out / sent
                 mark.parent.mkdir(exist_ok=True)
                 mark.write_text("2027-01-15T09:30:00Z sending\n", encoding="utf-8")
-                self.assertIn("sent.txt", self.refuses_to_build("b.csv", "movil\n600000002\n", "--phone", "movil"))
+                self.assertIn("sent.txt", self.refuses("build", source, "--phone", "movil", "--out", self.out))
                 mark.unlink()
         # The one of a test, in a folder of its own, is not the campaign's.
         (self.out / "test-1").mkdir()
@@ -1581,15 +1606,15 @@ class BuildTest(CampaignTest):
                         mark.unlink(missing_ok=True)
 
     def test_build_does_not_replace_the_file_that_it_reads(self):
-        for name in ("recipients.csv", "rejected.csv"):
+        for name in ("recipients.csv", "rejected.csv", "part-1/recipients.csv"):
             source = self.out / name
+            source.parent.mkdir(exist_ok=True)
             source.write_text("movil\n600000001\n", encoding="utf-8")
             err = self.refuses("build", source, "--phone", "movil", "--out", self.out)
-            self.assertIn(name, err)
+            self.assertIn(name.split("/")[-1], err)
             self.assertIn("another name", err)
 
-    def test_a_failure_half_way_leaves_the_list_that_there_was(self):
-        self.build("a.csv", "movil\n600000001\n", "--phone", "movil")
+    def test_a_failure_half_way_leaves_no_list(self):
         source = self.write("b.csv", "movil\n600000002\nx\n")
         replace = os.replace
 
@@ -1597,38 +1622,22 @@ class BuildTest(CampaignTest):
             os.close(descriptor)
             raise OSError(errno.ENOSPC, "No space left on device")
 
-        def open_in_excel(file, place):
-            if place.name == "recipients.csv":
-                raise PermissionError(errno.EACCES, "Permission denied", file, None, place)
-            replace(file, place)
-
-        for name, failing, reason in (
-            ("fdopen", no_space, "No space left on device"), ("replace", open_in_excel, "recipients.csv")
-        ):
-            with self.subTest(name), mock.patch.object(recipients.os, name, failing):
-                code, out, err = self.run_here("build", source, "--phone", "movil", "--out", self.out)
-            self.assertEqual((code, out), (1, ""))
-            self.assertIn(reason, err)
-            self.assertNotIn("bug", err)
-            self.assertEqual(self.table(), [["phone"], ["600000001"]])
-            self.assertEqual(sorted(files_in(self.out)), ["recipients.csv", "rejected.csv"])
-
-    def test_the_new_list_is_not_there_without_its_rejected_rows(self):
-        self.build("a.csv", "movil\n600000001\n", "--phone", "movil")
-        source = self.write("b.csv", "movil\n600000002\nx\n")
-        before = files_in(self.dir)
-        replace = os.replace
-
-        def open_in_excel(file, place):
+        def in_use(file, place):
             if place.name == "rejected.csv":
                 raise PermissionError(errno.EACCES, "Permission denied", file, None, place)
             replace(file, place)
 
-        with mock.patch.object(recipients.os, "replace", open_in_excel):
-            code, _, err = self.run_here("build", source, "--phone", "movil", "--out", self.out)
-        self.assertEqual(code, 1)
-        self.assertIn("rejected.csv", err)
-        self.assertEqual(files_in(self.dir), before)
+        for name, failing, reason in (
+            ("fdopen", no_space, "No space left on device"), ("replace", in_use, "rejected.csv")
+        ):
+            with self.subTest(name):
+                self.build("a.csv", "movil\n600000001\n", "--phone", "movil")
+                with mock.patch.object(recipients.os, name, failing):
+                    code, out, err = self.run_here("build", source, "--phone", "movil", "--out", self.out)
+                self.assertEqual((code, out), (1, ""))
+                self.assertIn(reason, err)
+                self.assertNotIn("bug", err)
+                self.assertEqual(files_in(self.out), {})
 
     def test_the_data_goes_only_where_git_leaves_it_out(self):
         source = self.write("a.csv", "movil\n600000001\n")
@@ -1727,12 +1736,10 @@ class SplitTest(CampaignTest):
         self.split("--max-bytes", 200)
         many = len(self.parts())
         self.assertGreater(many, 10)
-        self.list_of(10)
-        out = self.split("--max-bytes", 200)
+        out = self.split("--max-bytes", 300)
+        self.assertIn(f"Removed: {many} folders of an earlier split", out)
         self.assertLess(len(self.parts()), many)
         self.assertEqual([row for part in self.parts() for row in self.table(folder=part)[1:]], self.table()[1:])
-        self.assertIn(f"{many} folders of an earlier split", out)
-        self.list_of(3)
         out = self.split()
         self.assertIn("nothing to split", out)
         self.assertIn("of an earlier split", out)
@@ -1815,20 +1822,134 @@ class SplitTest(CampaignTest):
 
     def test_a_failure_half_way_leaves_no_part(self):
         self.list_of(10)
-        replace = os.replace
+        before = files_in(self.out)
+        replace, rename = os.replace, os.rename
 
         def no_space(file, place):
             if place.parent.name == "part-2" and place.name == "message.txt":
                 raise OSError(errno.ENOSPC, "No space left on device", file, None, place)
             replace(file, place)
 
+        def not_there(place, target):
+            if target == self.out / "part-2":
+                raise OSError(errno.EACCES, "Permission denied", place, None, target)
+            rename(place, target)
+
+        for name, failing in (("replace", no_space), ("rename", not_there)):
+            with self.subTest(name):
+                self.split("--max-bytes", 200)
+                with mock.patch.object(recipients.os, name, failing):
+                    code, out, err = self.run_here("split", self.out, "--max-bytes", 200)
+                self.assertEqual((code, out), (1, ""))
+                self.assertIn("part-2", err)
+                self.assertNotIn("bug", err)
+                self.assertEqual(files_in(self.out), before)
+
+    def test_the_earlier_parts_are_all_taken_away_or_none(self):
+        self.list_of(100)
+        self.split("--max-bytes", 200)
         before = files_in(self.out)
-        with mock.patch.object(recipients.os, "replace", no_space):
-            code, out, err = self.run_here("split", self.out, "--max-bytes", 200)
-        self.assertEqual((code, out), (1, ""))
-        self.assertIn("No space left on device", err)
-        self.assertEqual(self.parts(), [])
-        self.assertEqual(files_in(self.out), before)
+        rename = os.rename
+
+        def in_use(place, target):
+            if place == self.out / "part-10":
+                raise PermissionError(errno.EACCES, "Permission denied", place, None, target)
+            rename(place, target)
+
+        with mock.patch.object(recipients.os, "rename", in_use):
+            for command in (
+                ["split", self.out], ["split", self.out, "--max-bytes", 200],
+                ["build", self.dir / "a.json", "--phone", "movil", "--out", self.out],
+            ):
+                with self.subTest(command[0]):
+                    code, out, err = self.run_here(*command)
+                    self.assertEqual((code, out), (1, ""))
+                    self.assertRegex(err, "part-10.* no part has been taken away")
+                    if command[0] == "build":
+                        del before["recipients.csv"], before["rejected.csv"]
+                    self.assertEqual(files_in(self.out), before)
+
+    def test_a_second_run_waits_for_nobody(self):
+        self.list_of(10)
+        self.split("--max-bytes", 200)
+        lock = self.out / ".lock"
+        lock.mkdir()
+        for command in (["split", self.out], ["build", self.dir / "a.json", "--phone", "movil", "--out", self.out]):
+            err = self.refuses(*command)
+            self.assertIn(str(lock), err)
+            self.assertIn("another", err)
+            self.assertIn("delete", err)
+        lock.rmdir()
+        self.split()
+
+    def test_two_runs_at_once(self):
+        self.list_of(40)
+        build = ["build", self.dir / "a.json", "--phone", "movil", "--column", "nombre", "--out", self.out]
+        split = ["split", self.out, "--max-bytes", 200]
+        others = []
+
+        def with_others(step):
+            def wrapped(*args):
+                others.extend(self.run_script(*command) for command in (build, split))
+                return step(*args)
+            return wrapped
+
+        for command, steps in (
+            (split, ["_remove_parts", "_write_parts", "_move_all", "_read_list"]),
+            (build, ["_remove_parts", "read_table", "_write_files"]),
+        ):
+            for name in steps:
+                with self.subTest(f"{command[0]}, at {name}"):
+                    others.clear()
+                    with mock.patch.object(recipients, name, with_others(getattr(recipients, name))):
+                        code, _, err = self.run_here(*command)
+                    self.assertEqual((code, err), (0, ""))
+                    self.assertGreater(len(others), 0)
+                    for other_code, out, other_err in others:
+                        self.assertEqual((other_code, out), (1, ""))
+                        self.assertIn(".lock", other_err)
+                    self.assertNotIn(".lock", files_in(self.out))
+                    rows = [row for part in self.parts() for row in self.table(folder=part)[1:]]
+                    self.assertEqual(rows, self.table()[1:] if command is split else [])
+
+    def test_the_lock_goes_away_after_any_error(self):
+        self.list_of(10)
+        with mock.patch.object(recipients, "_cut", side_effect=ValueError("Zulema")):
+            code, _, err = self.run_here("split", self.out, "--max-bytes", 200)
+        self.assertEqual(code, 1)
+        self.assertIn("bug", err)
+        self.assert_no_secret(err)
+        self.assertNotIn(".lock", files_in(self.out))
+
+    def test_split_counts_the_rows_that_are_there(self):
+        self.list_of(40)
+        before = files_in(self.out)
+        move_all = recipients._move_all
+
+        def lose_a_row(part):
+            header, _, *rows = self.table(folder=part)
+            (part / "recipients.csv").write_bytes(recipients._csv_bytes([header, *rows]))
+
+        def lose_the_list(part):
+            (part / "recipients.csv").unlink()
+
+        def lose_the_part(part):
+            for file in part.iterdir():
+                file.unlink()
+            part.rmdir()
+
+        for lose in (lose_a_row, lose_the_list, lose_the_part):
+            def move_and_lose(places, folder):
+                move_all(places, folder)
+                if folder == self.out:
+                    lose(folder / "part-2")
+
+            with self.subTest(lose.__name__), mock.patch.object(recipients, "_move_all", move_and_lose):
+                code, out, err = self.run_here("split", self.out, "--max-bytes", 200)
+                self.assertEqual((code, out), (1, ""))
+                self.assertIn("run split again", err)
+                self.assert_no_secret(err)
+                self.assertEqual(files_in(self.out), before)
 
 
 class NoValueTest(CampaignTest):
