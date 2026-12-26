@@ -1,0 +1,255 @@
+#!/bin/sh
+# Sends the campaign of a folder to real people, once.
+#
+#   send-campaign.sh DIR [--upload ID] [--again]
+#
+# It sends DIR/message.txt to the people of DIR/recipients.csv or, with --upload, to the ones of a list that toque has
+# uploaded before. --again sends a campaign that may have been sent already: it is only for the person to decide.
+#
+# toque.cc makes a new campaign each time that the same files are sent, so DIR/sent.txt is what stops the second one.
+# It has a line for each step, with the UTC time: `sending`, written before anything is sent, and then `sent` with the
+# ID of the job, `failed` when no campaign was made, or `not-confirmed`. A folder is open when each `sending` has its
+# `failed`, as in recipients.py, and closed when anything else is there: when it cannot be told, it is not sent.
+#
+# It ends with 0 when it was sent, with 1 when nothing was, and with 3 when the campaign may be running.
+
+# Bytes, not letters: the ranges in the patterns below must mean ASCII.
+LC_ALL=C
+export LC_ALL
+# With this one, cd could enter another folder with the same name.
+CDPATH=
+# What is written here is only for its owner.
+umask 077
+
+DASHBOARD=https://toque.cc/dashboard/bulksms
+JOB_ID='sms-bulk-[0-9a-f]\{16\}-[0-9a-f]\{8\}'
+
+dir=
+upload=
+again=
+above=
+tmp=
+made=
+locked=
+locked_above=
+
+say() { printf '%s\n' "$*"; }
+die() {
+  printf 'Error: %s\n' "$*" >&2
+  exit 1
+}
+
+usage() {
+  printf 'Usage: send-campaign.sh DIR [--upload ID] [--again]\n' >&2
+  exit 1
+}
+
+unlock() {
+  [ -z "$locked" ] || rmdir "$dir/.lock"
+  [ -z "$locked_above" ] || rmdir "$above/.lock"
+  locked=
+  locked_above=
+}
+
+# shellcheck disable=SC2329 # the trap below runs it
+cleanup() {
+  # An empty sent.txt would close the folder, and nothing was sent.
+  [ -z "$made" ] || rm -f "$dir/sent.txt"
+  unlock
+  [ -z "$tmp" ] || rm -rf "$tmp"
+}
+trap cleanup EXIT
+trap 'exit 1' HUP INT PIPE TERM
+
+while [ $# -gt 0 ]; do
+  case $1 in
+    --upload)
+      [ $# -ge 2 ] || usage
+      upload=$2
+      case $upload in
+        *[!0-9a-f]*) upload= ;;
+      esac
+      # What was given is not shown: the address of an upload, given by mistake, is a secret.
+      [ "${#upload}" -eq 32 ] || die "--upload needs the ID of the upload, 32 digits from 0 to f, as toque prints it. Nothing was sent."
+      shift
+      ;;
+    --again) again=1 ;;
+    -* | '') usage ;;
+    *)
+      [ -z "$dir" ] || usage
+      dir=$1
+      ;;
+  esac
+  shift
+done
+[ -n "$dir" ] || usage
+while [ "${dir%/}" != "$dir" ] && [ "$dir" != / ]; do dir=${dir%/}; done
+
+is_there() { [ -e "$1" ] || [ -L "$1" ]; }
+
+# marks FILE: what this sent.txt has, if it can be read. A zero byte, which a disk can leave after a power cut, is given
+# as a space, because the shell does not see it.
+marks() { tr '\000' ' ' 2>/dev/null <"$1"; }
+
+# nothing_sent FILE: every send in this sent.txt was refused. The rule is the one of recipients.py.
+nothing_sent() {
+  marks "$1" | (
+    cr=$(printf '\r')
+    last=
+    while
+      # A line may end as in Windows, and the last one may have no end.
+      if IFS= read -r line; then line=${line%"$cr"}; else [ -n "$line" ]; fi
+    do
+      case $last in
+        sending) step=failed ;;
+        *) step=sending ;;
+      esac
+      when=${line%" $step"}
+      [ "$when" != "$line" ] || exit 1
+      case $when in
+        '' | *[!!-~]*) exit 1 ;;
+      esac
+      last=$step
+    done
+    [ "$last" = failed ]
+  )
+}
+
+# refuse_closed FILE WHAT: say what happened, by this sent.txt, to WHAT, and what --again would do.
+refuse_closed() {
+  job=$(marks "$1" | sed -n "s/^[!-~]* sent \($JOB_ID\).*/\1/p" | tail -n 1)
+  last=$(marks "$1" | tail -n 1)
+  {
+    case $job:${last#* } in
+      :* | *:sending* | *:not-confirmed*)
+        say "Error: Nothing was sent now. A send of $2 was cut or not confirmed, so its campaign may be running."
+        [ -z "$job" ] || say "Before that one, it was sent as $job."
+        say "Look for it with toque sms list, or in $DASHBOARD"
+        ;;
+      *)
+        say "Error: Nothing was sent now. $2 was sent already, as $job."
+        say "See how it went with toque sms status --id $job, or in $DASHBOARD"
+        ;;
+    esac
+    say_again
+  } >&2
+  exit 1
+}
+
+say_again() {
+  if [ -n "$upload" ]; then
+    say "With --again it would be sent all the same. An upload makes one campaign, however many times it is sent; but if the first send was of recipients.csv or of another upload, everybody would get the message again, and it would be charged again. That is for the person to decide."
+  else
+    say "With --again it would be sent all the same: everybody in the list would get the message again, and it would be charged again. That is for the person to decide."
+  fi
+}
+
+# lock FOLDER: take its .lock, as build and split do, so that none of them works in it at the same time.
+lock() {
+  mkdir "$1/.lock" 2>/dev/null && return
+  is_there "$1/.lock" ||
+    die "$1 cannot be written, and without a mark in it the campaign could go out twice. Nothing was sent. Check the folder's permissions and the space of the disk."
+  die "$1/.lock is there: a build, a split or another send is at work in this campaign, or was cut. Nothing was sent. If none is at work, delete that folder and run this again."
+}
+
+# need NAME: this file of the folder has something in it.
+need() {
+  [ -f "$dir/$1" ] && [ -r "$dir/$1" ] && [ -s "$dir/$1" ] ||
+    die "$dir has no $1 that can be read, or it is empty. Nothing was sent."
+}
+
+# mark STEP: add a line to sent.txt.
+mark() {
+  now=$(date -u +%Y-%m-%dT%H:%M:%SZ) && { printf '%s %s\n' "$now" "$1" >>"$dir/sent.txt"; } 2>/dev/null
+}
+
+[ -n "${TOQUE_API_KEY:-}" ] || die "TOQUE_API_KEY is not set, and toque needs it. Nothing was sent."
+command -v toque >/dev/null 2>&1 || die "toque is not installed, or it is not in the PATH. Nothing was sent."
+real=$(cd -- "$dir" 2>/dev/null && pwd -P) && [ -r "$dir" ] ||
+  die "$dir is not a folder that can be read. Nothing was sent."
+# The people of a part are also in the list of the folder above it.
+case ${real##*/} in
+  part-*) above=${real%/*} ;;
+esac
+
+# From here to the mark, no other program changes the folder.
+if [ -n "$above" ]; then
+  lock "$above"
+  locked_above=1
+fi
+lock "$dir"
+locked=1
+need message.txt
+[ -n "$upload" ] || need recipients.csv
+first=1
+! is_there "$dir/sent.txt" || first=
+for part in "$dir"/part-*; do
+  [ ! -d "$part" ] ||
+    die "$dir is split in parts, which have all the people of its list. Nothing was sent. Send each part, from $dir/part-1 on, and not the whole."
+done
+if [ -z "$again" ]; then
+  if [ -n "$above" ] && is_there "$above/sent.txt" && ! nothing_sent "$above/sent.txt"; then
+    refuse_closed "$above/sent.txt" "$above, which has the people of this part,"
+  fi
+  if [ -z "$first" ] && ! nothing_sent "$dir/sent.txt"; then
+    refuse_closed "$dir/sent.txt" "$dir"
+  fi
+fi
+tmp=$(mktemp -d "${TMPDIR:-/tmp}/toque-send.XXXXXX" 2>/dev/null) ||
+  die "A temporary folder cannot be made in ${TMPDIR:-/tmp}. Nothing was sent."
+
+if [ -n "$first" ]; then
+  # With set -C only one run can make it.
+  (set -C && : >"$dir/sent.txt") 2>/dev/null ||
+    die "$dir/sent.txt could not be made now: another program may have begun to send this campaign. Nothing was sent."
+  made=1
+elif [ -n "$(marks "$dir/sent.txt" | tail -c 1)" ]; then
+  { echo >>"$dir/sent.txt"; } 2>/dev/null
+fi
+mark sending ||
+  die "$dir/sent.txt cannot be written, and without a mark in it the campaign could go out twice. Nothing was sent. Check its permissions and the space of the disk."
+made=
+unlock
+
+if [ -n "$upload" ]; then
+  set -- --upload "$upload"
+else
+  set -- --csv "$dir/recipients.csv"
+fi
+# What toque says is shown as it comes and kept, to know how it ended. From here on, a signal may end toque and not this
+# script, which has to mark that end.
+trap : HUP INT PIPE TERM
+{
+  toque sms send --template "$dir/message.txt" "$@" 2>&1
+  say $? >"$tmp/code"
+} | tee "$tmp/shown"
+code=$(cat "$tmp/code" 2>/dev/null)
+job=$(sed -n "s/^Job ID: \($JOB_ID\)[[:space:]]*\$/\1/p" "$tmp/shown" | tail -n 1)
+error=$(sed -n '/^Error: /{p;q;}' "$tmp/shown")
+
+# end STEP: mark how it ended.
+end() {
+  mark "$1" || say "$dir/sent.txt cannot be written: it says that the campaign may have been sent, and not how it ended." >&2
+}
+
+say
+if [ "$code" = 0 ] && [ -n "$job" ]; then
+  end "sent $job"
+  say "Sent: $job"
+  say "Follow it in $DASHBOARD"
+  exit 0
+fi
+case $code:$error in
+  "1:Error: failed to create bulk SMS job: "*)
+    end failed
+    say "Nothing was sent now: no campaign was made, and toque says above why and what to do." >&2
+    exit 1
+    ;;
+esac
+end not-confirmed
+{
+  say "Not confirmed: the campaign may be running."
+  say "Look for it now, and again in a minute, with toque sms list, or in $DASHBOARD"
+  say_again
+} >&2
+exit 3

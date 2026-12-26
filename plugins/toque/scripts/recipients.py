@@ -1031,8 +1031,9 @@ def _describe_build(table: Table, columns: list[Column], selection: Selection) -
 _RECIPIENTS, _REJECTED, _MESSAGE = "recipients.csv", "rejected.csv", "message.txt"
 _SENT = "sent.txt"  # the script that sends writes a line in it for each step
 _LOCK = ".lock"
-# `failed` is a send that the API refused, and nobody had a message. Any other thing may have been a send.
-_NOTHING_SENT = re.compile(r"(?:\S+ sending\r?\n\S+ failed(?:\r?\n|\Z))+")
+# `failed` is a send that the API refused, and nobody had a message. Any other thing may have been a send. The rule is
+# the same in send-campaign.sh.
+_NOTHING_SENT = re.compile(r"(?:[!-~]+ sending\r?\n[!-~]+ failed(?:\r?\n|\Z))+")
 
 
 def _csv_bytes(rows: Iterable[Iterable[object]]) -> bytes:

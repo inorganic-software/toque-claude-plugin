@@ -1,0 +1,188 @@
+"""A stand-in for the API of toque.cc, for tests: it sends nothing, and it answers on 127.0.0.1 only.
+
+    python3 tests/fake_api.py --port 8080 --log requests.log [--send ok|cut|refuse]
+
+The log has a line for each request, `<METHOD> <path>`, written before the answer. `--send` is what becomes of a request
+that sends, a campaign or a single message: it is taken, it is taken and the answer never arrives, or it is refused.
+The answers have the fields that https://api.toque.cc/openapi.yaml requires. The campaigns and the messages are the ones
+of this run, and a campaign has ended as soon as it is created.
+"""
+
+from __future__ import annotations
+
+import argparse
+import csv
+import email
+import http.server
+import io
+import json
+import threading
+from datetime import datetime, timezone
+
+BULK = "/v1/toque/sms/bulk"
+SINGLE = "/v1/toque/sms/single"
+CREDITS = 1000
+
+
+class FakeApi(http.server.ThreadingHTTPServer):
+    daemon_threads = True
+
+    def __init__(self, port: int, log, send: str = "ok"):
+        super().__init__(("127.0.0.1", port), _Handler)
+        self.log = log
+        self.send = send
+        self.lock = threading.Lock()
+        self.campaigns: list[dict] = []  # as the API describes each one, the newest first
+        self.messages: list[dict] = []
+
+
+class _Handler(http.server.BaseHTTPRequestHandler):
+    server: FakeApi
+
+    def log_message(self, *args):
+        pass
+
+    def do_GET(self):
+        self._answer("GET")
+
+    def do_POST(self):
+        self._answer("POST")
+
+    def do_PUT(self):
+        self._answer("PUT")
+
+    def do_PATCH(self):
+        self._answer("PATCH")
+
+    def do_DELETE(self):
+        self._answer("DELETE")
+
+    def _answer(self, method: str):
+        request = f"{method} {self.path.partition('?')[0]}"
+        with self.server.lock, open(self.server.log, "a", encoding="utf-8") as log:
+            log.write(f"{request}\n")
+        length = int(self.headers.get("Content-Length") or 0)
+        body = self.rfile.read(length)
+        if len(body) < length:
+            return  # nobody waits for the answer
+        with self.server.lock:
+            try:
+                status, answer = self._result(request, body)
+            except (AttributeError, LookupError, TypeError, ValueError):
+                status, answer = _error(400, "invalid-request", "Invalid Request", "the request cannot be read")
+        if self.server.send == "cut" and request in (f"POST {BULK}", f"POST {SINGLE}"):
+            return  # the connection is closed with nothing in it
+        data = json.dumps(answer).encode()
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(data)))
+        if status == 202:
+            self.send_header("Location", answer["href"])
+        self.end_headers()
+        self.wfile.write(data)
+
+    def _result(self, request: str, body: bytes) -> tuple[int, dict]:
+        campaigns, messages = self.server.campaigns, self.server.messages
+        if request == f"GET {BULK}":
+            return 200, {"items": campaigns, "links": {"self": BULK}}
+        if request == f"GET {SINGLE}/history":
+            return 200, {"items": messages, "links": {"self": f"{SINGLE}/history"}}
+        if request == "GET /v1/checkout/balance":
+            left = self._credits_left()
+            return 200, {
+                "available_credits": left, "used_credits": CREDITS - left, "total_purchased": CREDITS,
+                "is_unlimited": False,
+            }  # fmt: skip
+        for campaign in campaigns:
+            if request == f"GET {BULK}/{campaign['id']}":
+                return 200, campaign
+        if request in (f"POST {BULK}", f"POST {BULK}/check"):
+            fields = self._form(body)
+            if "user_data_upload_id" in fields:
+                return _no_uploads()
+            count = sum(1 for row in csv.reader(io.StringIO(fields["user_data_csv"], newline="")) if row) - 1
+            if request.endswith("/check"):
+                return 200, _check(count, self._credits_left())
+            if self.server.send == "refuse":
+                return _error(400, "invalid-template", "Invalid Template", "the template is refused, as --send says")
+            campaigns.insert(0, _campaign(len(campaigns) + 1, count))
+            return 202, {"href": f"{BULK}/{campaigns[0]['id']}"}
+        if request == f"POST {BULK}/uploads":
+            return _no_uploads()
+        if request == f"POST {SINGLE}":
+            if self.server.send == "refuse":
+                return _error(400, "invalid-request", "Invalid Request", "the message is refused, as --send says")
+            message = _message(len(messages) + 1, json.loads(body)["phoneNumber"])
+            messages.insert(0, message)
+            return 200, {
+                "success": True, "messageId": message["messageId"], "creditsRemaining": self._credits_left(),
+            }  # fmt: skip
+        return _error(404, "not-found", "Not Found", "there is nothing here")
+
+    def _credits_left(self) -> int:
+        used = len(self.server.messages) + sum(campaign["totalMessages"] for campaign in self.server.campaigns)
+        return CREDITS - used
+
+    def _form(self, body: bytes) -> dict[str, str]:
+        form = email.message_from_bytes(f"Content-Type: {self.headers['Content-Type']}\r\n\r\n".encode() + body)
+        return {
+            part.get_param("name", header="Content-Disposition"): part.get_payload(decode=True).decode("utf-8")
+            for part in form.get_payload()
+        }
+
+
+def _now() -> str:
+    return f"{datetime.now(timezone.utc):%Y-%m-%dT%H:%M:%SZ}"
+
+
+def _error(status: int, code: str, title: str, detail: str) -> tuple[int, dict]:
+    return status, {
+        "type": f"https://api.toque.cc/errors/{code}", "title": title, "status": status, "detail": detail,
+    }  # fmt: skip
+
+
+def _no_uploads() -> tuple[int, dict]:
+    return _error(
+        400, "large-campaigns-unavailable", "Large Campaigns Unavailable",
+        "large campaigns are not available: split the CSV into files of at most 200 KB, each with the header row",
+    )  # fmt: skip
+
+
+def _check(count: int, balance: int) -> dict:
+    return {
+        "valid": True, "errors": [], "errorCount": 0, "warnings": [], "warningCount": 0, "totalMessages": count,
+        "creditsRequired": count, "encodings": {"gsm7": count, "ucs2": 0}, "maxParts": 1, "balance": balance,
+        "creditsMissing": max(0, count - balance), "previews": [],
+    }  # fmt: skip
+
+
+def _campaign(number: int, count: int) -> dict:
+    return {
+        "id": f"sms-bulk-{number:016x}-{number:08x}", "status": "completed", "totalMessages": count,
+        "processed": count, "failedCount": 0, "notSentCount": 0, "unconfirmedCount": 0, "createdAt": _now(),
+    }  # fmt: skip
+
+
+def _message(number: int, phone: str) -> dict:
+    return {
+        "id": f"sms-{number}", "phoneNumber": phone, "from": "600000000", "status": "delivered",
+        "messageId": f"msg-{number:012x}", "creditsCharged": 1, "createdAt": _now(),
+    }  # fmt: skip
+
+
+def main():
+    parser = argparse.ArgumentParser(description="A stand-in for the API of toque.cc, for tests, on 127.0.0.1.")
+    parser.add_argument("--port", metavar="N", type=int, required=True, help="the port, or 0 for a free one")
+    parser.add_argument("--log", metavar="FILE", required=True, help="the file for the requests, one in each line")
+    parser.add_argument("--send", choices=("ok", "cut", "refuse"), default="ok", help="what becomes of a send")
+    args = parser.parse_args()
+    with FakeApi(args.port, args.log, args.send) as api:
+        print(f"Listening on http://127.0.0.1:{api.server_port}", flush=True)
+        try:
+            api.serve_forever()
+        except KeyboardInterrupt:
+            pass
+
+
+if __name__ == "__main__":
+    main()
