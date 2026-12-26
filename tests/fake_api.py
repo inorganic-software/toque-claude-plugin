@@ -5,7 +5,8 @@
 The log has a line for each request, `<METHOD> <path>`, written before the answer. `--send` is what becomes of a request
 that sends, a campaign or a single message: it is taken, it is taken and the answer never arrives, or it is refused.
 The answers have the fields that https://api.toque.cc/openapi.yaml requires. The campaigns and the messages are the ones
-of this run, and a campaign has ended as soon as it is created.
+of this run, and a campaign has ended as soon as it is created. Of the errors of a check, it knows `invalid_phone` and
+`message_too_long`.
 """
 
 from __future__ import annotations
@@ -16,12 +17,14 @@ import email
 import http.server
 import io
 import json
+import re
 import threading
 from datetime import datetime, timezone
 
 BULK = "/v1/toque/sms/bulk"
 SINGLE = "/v1/toque/sms/single"
 CREDITS = 1000
+MAX_MESSAGE_CHARS = 1600
 
 
 class FakeApi(http.server.ThreadingHTTPServer):
@@ -100,9 +103,10 @@ class _Handler(http.server.BaseHTTPRequestHandler):
             fields = self._form(body)
             if "user_data_upload_id" in fields:
                 return _no_uploads()
-            count = sum(1 for row in csv.reader(io.StringIO(fields["user_data_csv"], newline="")) if row) - 1
+            rows = _rows(fields["user_data_csv"])
             if request.endswith("/check"):
-                return 200, _check(count, self._credits_left())
+                return 200, _check(*_messages(fields["sms_template_file"], rows), self._credits_left())
+            count = len(rows) - 1
             if self.server.send == "refuse":
                 return _error(400, "invalid-template", "Invalid Template", "the template is refused, as --send says")
             campaigns.insert(0, _campaign(len(campaigns) + 1, count))
@@ -148,11 +152,54 @@ def _no_uploads() -> tuple[int, dict]:
     )  # fmt: skip
 
 
-def _check(count: int, balance: int) -> dict:
+def _rows(text: str) -> list[tuple[int, list[str]]]:
+    """The rows of a CSV that have something, each with the line of the file where it starts."""
+    reader, rows, line = csv.reader(io.StringIO(text, newline="")), [], 1
+    for row in reader:
+        if row:
+            rows.append((line, row))
+        line = reader.line_num + 1
+    return rows
+
+
+def _messages(template: str, rows: list[tuple[int, list[str]]]) -> tuple[list[dict], list[dict]]:
+    """The errors of the rows, and the messages of the others, as the check gives each one."""
+    (_, headers), *people = rows
+    names = [re.sub(r"[_\-\s]", "", header).casefold() for header in headers]
+    errors, messages = [], []
+    for line, row in people:
+        values = dict(zip(names, row))
+        text = re.sub(r"\{\{\s*\.(\w+)\s*\}\}", lambda name: values.get(name[1].casefold(), ""), template)
+        if not re.fullmatch("[67][0-9]{8}", values["phone"]):
+            errors.append({
+                "code": "invalid_phone", "row": line,
+                "message": "the phone number must be a Spanish mobile: 9 digits starting with 6 or 7, without prefix",
+            })  # fmt: skip
+        elif len(text) > MAX_MESSAGE_CHARS:
+            errors.append({
+                "code": "message_too_long", "row": line,
+                "message": f"the message has {len(text)} characters, and an SMS takes {MAX_MESSAGE_CHARS} at most",
+            })  # fmt: skip
+        else:
+            messages.append({"row": line, "text": text, "cost": _cost(len(text))})
+    return errors, messages
+
+
+def _cost(characters: int) -> dict:
+    """The one of a short message, whatever its length."""
     return {
-        "valid": True, "errors": [], "errorCount": 0, "warnings": [], "warningCount": 0, "totalMessages": count,
-        "creditsRequired": count, "encodings": {"gsm7": count, "ucs2": 0}, "maxParts": 1, "balance": balance,
-        "creditsMissing": max(0, count - balance), "previews": [],
+        "ruleSet": "generic-3gpp-23.038", "encoding": "GSM-7", "characters": characters, "billableUnits": characters,
+        "unit": "septet", "singlePartLimit": 160, "multiPartLimit": 153, "parts": 1, "creditsPerPart": 1, "credits": 1,
+        "doubleUnitChars": 0,
+    }  # fmt: skip
+
+
+def _check(errors: list[dict], messages: list[dict], balance: int) -> dict:
+    count = len(messages)
+    return {
+        "valid": not errors, "errors": errors, "errorCount": len(errors), "warnings": [], "warningCount": 0,
+        "totalMessages": count, "creditsRequired": count, "encodings": {"gsm7": count, "ucs2": 0}, "maxParts": 1,
+        "balance": balance, "creditsMissing": max(0, count - balance), "previews": messages[:3],
     }  # fmt: skip
 
 

@@ -941,6 +941,26 @@ class TestFakeApi(unittest.TestCase):
             "GET /v1/toque/sms/bulk/sms-bulk-0123456789abcdef-01234567",
         ])
 
+    def test_a_row_that_cannot_be_sent_is_an_error_of_the_check(self):
+        api = self.serve()
+        rows = ['600000001,"dos\nlíneas"', "600000002,ok", f"600000003,{'x' * 1597}", "60000004,ok"]
+        _, check = self.form(api, "/v1/toque/sms/bulk/check", sms_template_file="Ve: {{.NotaLarga}}",
+                             user_data_csv="\n".join(["phone,nota_larga", *rows]))  # fmt: skip
+        # The row is the line of the file where it starts.
+        self.assertEqual([(error["code"], error["row"]) for error in check["errors"]],
+                         [("message_too_long", 5), ("invalid_phone", 6)])  # fmt: skip
+        self.assertEqual((check["valid"], check["errorCount"], check["totalMessages"]), (False, 2, 2))
+        self.assertNotIn("60000004", json.dumps(check))
+
+    def test_a_check_has_the_first_messages_as_they_would_be_sent(self):
+        api = self.serve()
+        people = "".join(f"60000000{number},Eva {number}\n" for number in range(1, 6))
+        _, check = self.form(api, "/v1/toque/sms/bulk/check", sms_template_file="Hola {{.Nombre}}",
+                             user_data_csv=f"phone,nombre\n{people}")  # fmt: skip
+        self.assertEqual([(preview["row"], preview["text"]) for preview in check["previews"]],
+                         [(2, "Hola Eva 1"), (3, "Hola Eva 2"), (4, "Hola Eva 3")])  # fmt: skip
+        self.assertEqual((check["previews"][0]["cost"]["characters"], check["previews"][0]["cost"]["credits"]), (10, 1))
+
     def test_a_single_message_is_sent_and_listed(self):
         api = self.serve()
         self.assertEqual(self.ask(api, "GET", "/v1/toque/sms/single/history")[1]["items"], [])
