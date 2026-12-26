@@ -1139,7 +1139,7 @@ class InspectTest(RecipientsTest):
         self.assertIn("1 value", notes(["Garc\xadia"]))
         names = [garbled(name) for name in ("García Díaz", "Muñoz", "Díaz", "Jesús", "Martínez")]
         self.assertIn("5 values", notes([*names, "Zulema"]))
-        self.assertIn("rows 2, 3, 4, 5 and 6:", notes([*names, "Zulema"]))
+        self.assertIn("rows 2, 3, 4, 5 and 6: the person has to look at them", notes([*names, "Zulema"]))
 
     def test_a_header_that_changes_in_lower_case_ends(self):
         path = self.write("a.csv", "telefono;DİA;VİA\n600000001;x;y\n")
@@ -1539,7 +1539,7 @@ class BuildTest(CampaignTest):
         # A file with `6,12E+08` that was opened and saved as a workbook has a number, and so may a JSON.
         people = '[{"movil": 6.12e8}, {"movil": 34612000000}, {"movil": 612000001}]'
         out = self.build("a.json", people, "--phone", "movil")
-        self.assertRegex(out, "2 of the accepted phones may have been rounded .* rows 1 and 2")
+        self.assertRegex(out, "2 of the accepted phones may have been rounded .* person has to look at rows 1 and 2")
         self.assertNotIn("rounded", self.build("a.json", '[{"movil": 612000001}]', "--phone", "movil"))
 
     def test_build_says_where_a_column_is_empty(self):
@@ -1632,6 +1632,18 @@ class BuildTest(CampaignTest):
         (self.out / "test-1").mkdir()
         (self.out / "test-1/sent.txt").write_text("x", encoding="utf-8")
         self.build("b.csv", "movil\n600000002\n", "--phone", "movil")
+
+    def test_a_closed_folder_is_no_reason_to_make_another_one(self):
+        # A new folder has no sent.txt: the same people would get the message again, and nothing would stop it.
+        source = self.write("a.csv", "movil\n600000001\n")
+        (self.out / "sent.txt").write_text("2027-01-15T09:30:00Z sending\n", encoding="utf-8")
+        for command in (("build", source, "--phone", "movil", "--out", self.out), ("split", self.out)):
+            with self.subTest(command[0]):
+                err = self.refuses(*command)
+                self.assertIn("may have been sent", err)
+                self.assertIn("Find out first how that send went", err)
+                self.assertIn("A new campaign is for other people", err)
+                self.assertNotIn("init", err)
 
     def test_a_campaign_is_open_when_all_its_sends_were_refused(self):
         source = self.write("a.csv", "movil\n600000001\n")

@@ -993,7 +993,7 @@ def _accepted_phone_notes(selection: Selection) -> list[str]:
     if round_ones:
         notes.append(
             f"{len(round_ones)} of the accepted phones may have been rounded by a spreadsheet, and be of someone else: "
-            f"look at {_rows_text(round_ones)}"
+            f"the person has to look at {_rows_text(round_ones)}"
         )
     return notes
 
@@ -1080,7 +1080,8 @@ def _refuse_a_sent_campaign(folder: Path) -> None:
         if not _NOTHING_SENT.fullmatch(_read_bytes(place / _SENT).decode("utf-8", "replace")):
             raise SourceError(
                 f'"{_one_line(str(place))}" has a {_SENT} with a send that did not fail: it may have been sent, so its '
-                "lists stay as they are. Make another campaign with init"
+                "lists stay as they are. Find out first how that send went. A new campaign is for other people: these "
+                "ones would get the message again"
             )
 
 
@@ -1387,7 +1388,8 @@ def _value_notes(table: Table, phone: int | None) -> list[str]:
         columns = sorted({column for _, column in garbled})
         notes.append(
             f"{len(garbled)} value{'s' * (len(garbled) > 1)}, in {_columns_text(table.headers, columns)}, may have "
-            f"broken accents, in {_rows_text(rows)}: look at them, and if they are, export the file again in UTF-8"
+            f"broken accents, in {_rows_text(rows)}: the person has to look at them, and if they are, export the file "
+            "again in UTF-8"
         )
     partial = sorted(table.partial - {phone})
     if partial:
