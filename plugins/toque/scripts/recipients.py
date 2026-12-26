@@ -85,7 +85,7 @@ def read_table(path: Path, sheet: str | None = None) -> Table:
     if is_json:
         table = _table(*_read_json(text, suffix))
     else:
-        table = _table(*_split_header(_read_delimited(text)), delimited=True)
+        table = _empty_errors(_table(*_split_header(_read_delimited(text)), delimited=True))
     return table._replace(encoding=encoding)
 
 
@@ -381,6 +381,25 @@ def _read_delimited(text: str) -> Iterator[tuple[int, list[str]]]:
             f"row {number + 1} cannot be read: a quote is not closed, or has text after it. Correct the row, or open "
             "the file in Excel and save it as .xlsx"
         ) from None
+
+
+# What Excel writes for an error in a CSV, in English and in Spanish.
+_ERROR_TEXTS = frozenset((
+    "#N/A", "#REF!", "#VALUE!", "#DIV/0!", "#NAME?", "#NUM!", "#NULL!",
+    "#N/D", "#¡REF!", "#¡VALOR!", "#¡DIV/0!", "#¿NOMBRE?", "#¡NUM!", "#¡NULO!",
+))
+
+
+def _empty_errors(table: Table) -> Table:
+    """A table with its errors as the ones of a workbook. Before, they are values, that can make a row too long."""
+    errors = {}
+    for number, cells in table.rows:
+        columns = [column for column, value in enumerate(cells) if value.strip() in _ERROR_TEXTS]
+        for column in columns:
+            cells[column] = ""
+        if columns:
+            errors[number] = columns
+    return table._replace(errors=errors)
 
 
 # --- JSON ---

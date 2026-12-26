@@ -250,6 +250,28 @@ class DelimitedTest(RecipientsTest):
         # Under a separator at the end of the headers, the value has no name.
         self.assertIn("row 2 ", self.refused("a.csv", "telefono;nombre;\n600000001;Ana;x\n"))
 
+    def test_the_errors_that_excel_saves_as_text(self):
+        for error in (
+            "#N/A", "#REF!", "#VALUE!", "#DIV/0!", "#NAME?", "#NUM!", "#NULL!",
+            "#N/D", "#¡REF!", "#¡VALOR!", "#¡DIV/0!", "#¿NOMBRE?", "#¡NUM!", "#¡NULO!",
+        ):
+            with self.subTest(error):
+                text = f"movil;nombre;zona\n600000001;Eva;Sur\n{error};;\n600000002; {error} ;Sur\n"
+                expected = [(2, ["600000001", "Eva", "Sur"]), (3, ["", "", ""]), (4, ["600000002", "", "Sur"])]
+                for name, content in (
+                    ("a.csv", text.encode("cp1252")), ("a.tsv", text.replace(";", "\t").encode("utf-16"))
+                ):
+                    table = self.read(name, content)
+                    self.assertEqual((table.rows, table.errors), (expected, {3: [0], 4: [1]}))
+        for value in ("#N/D pendiente", "N/A", "#n/a", "#1", "# N/A"):
+            table = self.read("a.csv", f"movil;nombre\n600000001;{value}\n")
+            self.assertEqual((table.rows, table.errors), ([(2, ["600000001", value])], {}))
+        table = self.read("a.json", '[{"movil": "600000001", "nombre": "#N/A"}]')
+        self.assertEqual((table.rows, table.errors), ([(1, ["600000001", "#N/A"])], {}))
+        # An address with a comma has moved the error out of the last column, and `2` is no city.
+        text = "movil,direccion,ciudad\n600000001,Gran Vía 1,Madrid\n600000002,Calle Mayor, 2,#N/D\n"
+        self.assertIn("row 3 has more values", self.refused("a.csv", text))
+
     def test_the_line_that_says_the_separator_to_excel(self):
         for line in ("sep=;\r\n", "SEP=;\n", '"sep=;"\n'):
             with self.subTest(line):
@@ -1455,6 +1477,13 @@ class BuildTest(CampaignTest):
         out = self.build("a.xlsx", content, "--phone", "movil")
         self.assertIn("1 accepted + 2 rejected + 0 skipped = 3 ", out)
         self.assertEqual(self.table("rejected.csv"), [["row", "reason"], ["3", "empty"], ["4", "empty"]])
+        text = "movil;nombre\n600000001;#N/D\n#N/D;Zulema\n"
+        _, out, _ = self.run_script("inspect", self.write("a.csv", text))
+        self.assertIn('errors of Excel, such as #N/A: 2, in "movil" and "nombre", rows 2 and 3', out)
+        out = self.build("a.csv", text, "--phone", "movil", "--column", "nombre")
+        self.assertEqual(self.table(), [["phone", "nombre"], ["600000001", ""]])
+        self.assertIn("1 accepted + 1 rejected + 0 skipped = 2 ", out)
+        self.assertIn("empty in 1 of the 1 accepted rows: row 2", out)
 
     def test_a_value_that_no_message_can_have_is_rejected(self):
         people = [
