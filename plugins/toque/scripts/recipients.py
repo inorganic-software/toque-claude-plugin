@@ -1096,8 +1096,8 @@ def _alone_in(folder: Path) -> Iterator[Path]:
         lock.mkdir(mode=0o700)
     except FileExistsError:
         raise SourceError(
-            f'"{_one_line(str(lock))}" is there: another build or split is at work in this campaign, or was cut. If '
-            "none is at work, delete that folder and run build again"
+            f'"{_one_line(str(lock))}" is there: another build, split or send is at work in this campaign, or was cut. '
+            "If none is at work, delete that folder and run build again"
         ) from None
     try:
         _refuse_a_sent_campaign(folder)

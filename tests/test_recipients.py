@@ -1943,7 +1943,7 @@ class SplitTest(CampaignTest):
         for command in (["split", self.out], ["build", self.dir / "a.json", "--phone", "movil", "--out", self.out]):
             err = self.refuses(*command)
             self.assertIn(str(lock), err)
-            self.assertIn("another", err)
+            self.assertIn("another build, split or send", err)
             self.assertIn("delete", err)
         lock.rmdir()
         self.split()

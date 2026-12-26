@@ -26,7 +26,7 @@ FAKE_API = ROOT / "tests/fake_api.py"
 
 # What the script and the fake `toque` may use. Each one is a small wrapper in the PATH of a run, so that the run finds
 # these and nothing else: not the `toque` of this machine.
-TOOLS = ["cat", "cp", "date", "grep", "mkdir", "mktemp", "rm", "rmdir", "sed", "sleep", "tail", "tee", "touch", "tr", "wc"]
+TOOLS = ["cat", "cp", "date", "grep", "ls", "mkdir", "mktemp", "rm", "rmdir", "sed", "sleep", "tail", "tee", "touch", "tr", "wc"]
 
 # Git's sh.exe, which is what CI uses on Windows, puts its own tools first in the PATH, so a test cannot replace one.
 needs_posix = unittest.skipIf(os.name == "nt", "Windows has no such signals, modes or limits")
@@ -574,11 +574,23 @@ class TestLock(SendCase):
                     self.assertIn("split", output)
                     self.assertNotIn("--again", output)
                     self.assertFalse((folder / "sent.txt").exists())
+                    self.assertIn("run this again", output)
                     self.assertTrue(lock.is_dir())
             lock.rmdir()
             self.assert_clean(folder)
             self.assertEqual(self.send(folder).returncode, 0)
             (folder / "sent.txt").unlink()
+
+    def test_a_lock_with_something_in_it_asks_for_another_list(self):
+        # A build or a split was cut, and what it left in there may be people that the list or the parts have not.
+        part = self.folder("campaigns/mayo/part-1")
+        for folder, lock in ((self.campaign, self.campaign / ".lock"), (part, part.parent / ".lock")):
+            (lock / "part-2").mkdir(parents=True)
+            output = self.refuses(folder)
+            self.assertIn("build again", output)
+            self.assertNotIn("run this again", output)
+            self.assertTrue((lock / "part-2").is_dir())
+
 
     def test_the_lock_is_not_kept_for_the_send(self):
         # Killed in the middle of it, the folder says that it may have been sent, and nothing else.

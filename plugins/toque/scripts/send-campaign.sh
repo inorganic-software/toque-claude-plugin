@@ -149,6 +149,9 @@ lock() {
   mkdir "$1/.lock" 2>/dev/null && return
   is_there "$1/.lock" ||
     die "$1 cannot be written, and without a mark in it the campaign could go out twice. Nothing was sent. Check the folder's permissions and the space of the disk."
+  # What a build or a split was moving is in there.
+  [ -z "$(ls -A "$1/.lock" 2>/dev/null)" ] ||
+    die "$1/.lock is there, and not empty: a build or a split is at work in this campaign, or was cut and left people out. Nothing was sent. If none is at work, delete that folder and run recipients.py build again before you send it."
   die "$1/.lock is there: a build, a split or another send is at work in this campaign, or was cut. Nothing was sent. If none is at work, delete that folder and run this again."
 }
 
