@@ -417,6 +417,18 @@ class TestClosedFolders(SendCase):
                 self.assertEqual(self.steps(), steps)
         self.assert_clean()
 
+    def test_a_send_that_nobody_knows_about_is_said_with_the_one_that_went_out(self):
+        steps = ["sending", f"sent {JOB}", "sending", "not-confirmed", "sending", "failed"]
+        for mixed in (steps, [*steps[2:], *steps[:2]], ["sending", *steps[:2]]):
+            with self.subTest(mixed):
+                self.write_steps(*mixed)
+                output = self.refuses()
+                self.assertIn(f"sent already, as {JOB}", output)
+                self.assertIn("may be running", output)
+        self.write_steps(*steps[:2], *steps[4:])
+        self.assertNotIn("may be running", self.refuses())
+
+
     def test_again_sends_on_purpose(self):
         for steps in (["sending", f"sent {JOB}"], ["sending"], ["sending", "not-confirmed"], ["sending", "failed"], []):
             with self.subTest(steps):
@@ -476,6 +488,7 @@ class TestClosedFolders(SendCase):
             "a letter of UTF-8 in the second time": sending + "\n10ñ failed\n".encode(),
             "bytes that are no text": refused.replace(b"T10", b"\xff10"),
             "a character that is not seen": refused.replace(b"T10", b"\x0110"),
+            "the characters that stand for line ends": refused.replace(b"\n", b"\3") + refused.replace(b"\n", b"\4\3"),
         }
         for contents, sent in ((is_open, True), (is_closed, False)):
             for name, content in contents.items():

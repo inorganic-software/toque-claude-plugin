@@ -22,7 +22,7 @@ CDPATH=
 umask 077
 
 DASHBOARD=https://toque.cc/dashboard/bulksms
-JOB_ID='sms-bulk-[0-9a-f]\{16\}-[0-9a-f]\{8\}'
+JOB_ID='sms-bulk-[0-9a-f]{16}-[0-9a-f]{8}'
 
 dir=
 upload=
@@ -91,46 +91,23 @@ is_there() { [ -e "$1" ] || [ -L "$1" ]; }
 # as a space, because the shell does not see it.
 marks() { tr '\000' ' ' 2>/dev/null <"$1"; }
 
-# nothing_sent FILE: every send in this sent.txt was refused. The rule is the one of recipients.py.
-nothing_sent() {
-  marks "$1" | (
-    cr=$(printf '\r')
-    last=
-    while
-      # A line may end as in Windows, and the last one may have no end.
-      if IFS= read -r line; then line=${line%"$cr"}; else [ -n "$line" ]; fi
-    do
-      case $last in
-        sending) step=failed ;;
-        *) step=sending ;;
-      esac
-      when=${line%" $step"}
-      [ "$when" != "$line" ] || exit 1
-      case $when in
-        '' | *[!!-~]*) exit 1 ;;
-      esac
-      last=$step
-    done
-    [ "$last" = failed ]
-  )
+# only FILE ENDS: in this sent.txt each `sending` has one of these ends after it, and there is nothing else. With
+# `failed`, it is the rule of recipients.py for an open folder. For grep the file is one line, where a byte 3 is a line
+# end and a byte 4 is the return that Windows puts before it.
+only() {
+  end="$(printf '\004')?$(printf '\003')"
+  marks "$1" | tr '\003\004\n\r' '  \003\004' | grep -Eq "^([!-~]+ sending${end}[!-~]+ ($2)($end|\$))+\$"
 }
 
 # refuse_closed FILE WHAT: say what happened, by this sent.txt, to WHAT, and what --again would do.
 refuse_closed() {
-  job=$(marks "$1" | sed -n "s/^[!-~]* sent \($JOB_ID\).*/\1/p" | tail -n 1)
-  last=$(marks "$1" | tail -n 1)
+  job=$(marks "$1" | sed -En "s/^[!-~]* sent ($JOB_ID).*/\1/p" | tail -n 1)
   {
-    case $job:${last#* } in
-      :* | *:sending* | *:not-confirmed*)
-        say "Error: Nothing was sent now. A send of $2 was cut or not confirmed, so its campaign may be running."
-        [ -z "$job" ] || say "Before that one, it was sent as $job."
-        say "Look for it with toque sms list, or in $DASHBOARD"
-        ;;
-      *)
-        say "Error: Nothing was sent now. $2 was sent already, as $job."
-        say "See how it went with toque sms status --id $job, or in $DASHBOARD"
-        ;;
-    esac
+    say "Error: Nothing was sent now."
+    [ -z "$job" ] || say "$2 was sent already, as $job. See how it went with toque sms status --id $job"
+    only "$1" "failed|sent $JOB_ID" ||
+      say "A send of $2 was cut or not confirmed, so its campaign may be running. Look for it with toque sms list"
+    say "The campaigns are also in $DASHBOARD"
     say_again
   } >&2
   exit 1
@@ -198,10 +175,10 @@ for part in "$dir"/part-*; do
     die "$dir is split in parts, which have all the people of its list. Nothing was sent. Send each part, from $dir/part-1 on, and not the whole."
 done
 if [ -z "$again" ]; then
-  if [ -n "$above" ] && is_there "$above/sent.txt" && ! nothing_sent "$above/sent.txt"; then
+  if [ -n "$above" ] && is_there "$above/sent.txt" && ! only "$above/sent.txt" failed; then
     refuse_closed "$above/sent.txt" "$above, which has the people of this part,"
   fi
-  if [ -z "$first" ] && ! nothing_sent "$dir/sent.txt"; then
+  if [ -z "$first" ] && ! only "$dir/sent.txt" failed; then
     refuse_closed "$dir/sent.txt" "$dir"
   fi
 fi
@@ -241,7 +218,7 @@ by_upload() {
 }
 
 code=$(cat "$tmp/code" 2>/dev/null)
-job=$(sed -n "s/^Job ID: \($JOB_ID\)[[:space:]]*\$/\1/p" "$tmp/shown" | tail -n 1)
+job=$(sed -En "s/^Job ID: ($JOB_ID)[[:space:]]*\$/\1/p" "$tmp/shown" | tail -n 1)
 error=$(sed -n '/^Error: /{p;q;}' "$tmp/shown")
 ended=not-confirmed
 case $code:$job:$error in
