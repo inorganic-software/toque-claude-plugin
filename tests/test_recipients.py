@@ -525,6 +525,7 @@ class PhonesTest(unittest.TestCase):
             "600-000-001",
             "600000001.0",
             "34600000001.0",
+            "+34.600000001",
             "600\u00a0000\u00a0001",
             "(+34) 600 000 001",
             "\u202a600000001\u202c",
@@ -538,6 +539,8 @@ class PhonesTest(unittest.TestCase):
             "60000000",
             "60000000.0",
             "6000000010",
+            "71234.5678",
+            "600000001.5",
             "6,00E+08",
             "",
             "+33 600000001",
@@ -581,9 +584,15 @@ class InspectTest(RecipientsTest):
 
     def line(self, output, header):
         """The one line of the output about a column."""
-        lines = [line for line in output.splitlines() if line.startswith(f'- "{header}"')]
+        columns = output.split("\nColumns:\n")[1]
+        lines = [line for line in columns.splitlines() if line.startswith(f'- "{header}"')]
         self.assertEqual(len(lines), 1, output)
         return lines[0]
+
+    def notes(self, output):
+        """What the output says before the columns."""
+        self.assertIn("\nColumns:\n", output)
+        return output.split("\nColumns:\n")[0]
 
     def test_inspect_says_the_shape_and_no_value(self):
         files = {
@@ -604,7 +613,7 @@ class InspectTest(RecipientsTest):
                 self.assertIn("4 of 4", phone)
                 self.assertIn("16 characters", phone)
                 self.assertIn("PHONE", phone)
-                self.assertIn("3 are Spanish mobiles", phone)
+                self.assertIn("3 of its 4 values are Spanish mobiles", phone)
                 self.assertEqual(out.count("PHONE"), 1)
 
                 people = self.line(out, "nombre")
@@ -614,7 +623,7 @@ class InspectTest(RecipientsTest):
 
                 self.assertIn('--column "importe (€)=importe"', self.line(out, "importe (€)"))
                 self.assertIn("0 of 4", self.line(out, "vacía"))
-                self.assertIn('"nota" is the header of columns 4 and 5', out)
+                self.assertIn('"nota" is the header of columns 4 and 5', self.notes(out))
                 if name.endswith(".xlsx"):
                     self.assertIn('Sheet: "Hoja1"', out)
                     self.assertIn('"Bajas"', out)
@@ -662,7 +671,56 @@ class InspectTest(RecipientsTest):
         path = self.write("a.csv", "telefono,nombre\n600000001,Ana\n910000001,Eva\n")
         _, out, _ = self.inspect(path)
         self.assertNotIn("PHONE", out)
-        self.assertIn("No column", out)
+        self.assertIn("no column is the phone", self.notes(out))
+        self.assertIn("1 of its 2 values is a Spanish mobile", self.line(out, "telefono"))
+
+    def phones(self, *rows):
+        """The output for these rows of a CSV, and the header that is marked as the phone."""
+        code, out, err = self.inspect(self.write("a.csv", "".join(";".join(row) + "\n" for row in rows)))
+        self.assertEqual((code, err), (0, ""))
+        marked = [line.split('"')[1] for line in out.splitlines() if "PHONE" in line]
+        self.assertLessEqual(len(marked), 1)
+        return out, marked[0] if marked else None
+
+    def test_the_phone_is_the_column_with_most_mobiles_among_its_values(self):
+        landlines = [["91000000" + str(n), ""] for n in range(8)]
+        mobiles = [["600000001", "600000001"], ["600000002", "600000002"], ["600000003", "600000003"], ["600000004", ""]]
+        out, marked = self.phones(["Teléfono", "Móvil"], *landlines, *mobiles)
+        self.assertEqual(marked, "Móvil")
+        # The other one is named as a phone too, so the person has to know what is in it.
+        self.assertIn("4 of its 12 values are Spanish mobiles", self.line(out, "Teléfono"))
+        self.assertIn('"Teléfono"', self.notes(out))
+
+    def test_two_columns_named_as_a_phone_need_an_answer(self):
+        rows = [["600000001", "600000009"], ["", "600000009"], ["600000003", "600000009"]]
+        out, marked = self.phones(["movil_cliente", "movil_comercial"], *rows)
+        self.assertIsNone(marked)
+        self.assertIn('"movil_cliente" and "movil_comercial"', self.notes(out))
+        self.assertIn("which one", self.notes(out))
+        self.assertIn("2 of its 2 values are Spanish mobiles", self.line(out, "movil_cliente"))
+        self.assertIn("3 of its 3 values are Spanish mobiles", self.line(out, "movil_comercial"))
+
+    def test_an_order_number_is_not_the_phone(self):
+        rows = [["700000001", "600000001"], ["700000002", ""], ["700000003", "600000003"]]
+        out, marked = self.phones(["pedido", "telefono"], *rows)
+        self.assertEqual(marked, "telefono")
+        self.assertIn("3 of its 3 values are Spanish mobiles", self.line(out, "pedido"))
+        # With few mobiles under the header of the phone, the order numbers are the only ones that look like it.
+        out, marked = self.phones(["pedido", "telefono"], *rows, ["700000004", "910000001"], ["700000005", "910000002"])
+        self.assertEqual(marked, "pedido")
+        self.assertIn('"telefono"', self.notes(out))
+        self.assertIn("the person has to say", self.notes(out))
+
+    def test_the_header_says_which_of_two_is_the_phone(self):
+        rows = [["600000001", "600000002"]]
+        for header in ("tel", "Tel.", "TELÉFONO", "Móvil 1", "phone_number", "MobilePhone", "Teléfono celular"):
+            with self.subTest(header):
+                self.assertEqual(self.phones(["pedido", header], *rows)[1], header)
+        for header in ("hotel", "contacto"):
+            with self.subTest(header):
+                out, marked = self.phones(["pedido", header], *rows)
+                self.assertIsNone(marked)
+                self.assertIn(f'"pedido" and "{header}"', self.notes(out))
 
     def test_an_error_nobody_expected_says_no_value(self):
         path = self.write("a.csv", "telefono\n600000001\n")

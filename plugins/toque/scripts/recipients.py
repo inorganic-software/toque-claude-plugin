@@ -82,8 +82,10 @@ _PHONE_FILLING = re.compile(r"[\s.()\-\u2010-\u2015\u2212\u200b-\u200f\u202a-\u2
 
 def normalize_phone(raw: str) -> str | None:
     """The nine digits of a Spanish mobile, or None when it is not one."""
-    # First the decimals of a number: without its dot, 60000000.0 would be the phone of someone else.
-    whole = re.sub(r"^\s*(\+?[0-9]+)\.0\s*$", r"\1", raw)
+    # First the decimals of a number: without its dot, 60000000.0 or 71234.5678 would be the phone of someone else.
+    whole = re.sub(r"^\s*(\+?[0-9]+)\.0+\s*$", r"\1", raw)
+    if re.fullmatch(r"\s*[0-9]+\.[0-9]+\s*", whole):
+        return None
     match = re.fullmatch(r"(?:\+34|0034|34)?([67][0-9]{8})", _PHONE_FILLING.sub("", whole))
     return match[1] if match else None
 
@@ -612,35 +614,92 @@ def _shell_quoted(text: str) -> str:
 
 
 def _describe(table: Table) -> list[str]:
-    """What `inspect` says of a table, line by line."""
+    """What `inspect` says of a table, line by line: first what needs an answer or a correction, then the columns."""
+    values = [_filled(table.rows, column) for column in range(len(table.headers))]
+    mobiles = [_count_mobiles(column_values) for column_values in values]
+    candidates = [column for column, count in enumerate(mobiles) if count * 2 > len(values[column])]
+    phone = _phone_column(table.headers, candidates)
+
     lines = []
     if table.sheet is not None:
         others = [name for name in table.sheets if name != table.sheet]
         lines.append(f'Sheet: "{table.sheet}"' + (f" (the others: {_quoted(others)})" if others else ""))
-    lines += [f"Rows: {len(table.rows)}, without the headers", "Columns:"]
+    lines.append(f"Rows: {len(table.rows)}, without the headers")
 
-    columns = [_filled(table.rows, column) for column in range(len(table.headers))]
-    mobiles = [_count_mobiles(values) for values in columns]
-    phone = mobiles.index(max(mobiles))
-    has_phone = _has_phones(columns[phone])
-    for column, (header, values) in enumerate(zip(table.headers, columns)):
-        line = f"- {_describe_header(header, column)}; {len(values)} of {len(table.rows)} rows have a value"
-        if values:
-            line += f", the longest of {max(map(len, values))} characters"
-        if has_phone and column == phone:
-            line += f"; PHONE: {mobiles[column]} are Spanish mobiles"
+    notes = [*_phone_notes(table.headers, mobiles, candidates, phone), *_header_notes(table.headers)]
+    if notes:
+        lines += ["", "To check first:", *(f"- {note}" for note in notes)]
+
+    lines += ["", "Columns:"]
+    for column, header in enumerate(table.headers):
+        filled = len(values[column])
+        line = f"- {_describe_header(header, column)}; {filled} of {len(table.rows)} rows have a value"
+        if filled:
+            line += f", the longest of {max(map(len, values[column]))} characters"
+        if column in candidates or (filled and _names_a_phone(header)):
+            line += "; PHONE: " if column == phone else "; "
+            line += f"{mobiles[column]} of its {filled} values "
+            line += "is a Spanish mobile" if mobiles[column] == 1 else "are Spanish mobiles"
         lines.append(line)
-
-    if not has_phone:
-        lines.append("No column is the phone: in none are more than half of the values Spanish mobiles")
-    for header, times in Counter(header for header in table.headers if header).items():
-        if times > 1:
-            numbers = [str(column) for column, other in enumerate(table.headers, 1) if other == header]
-            lines.append(
-                f'"{header}" is the header of columns {", ".join(numbers[:-1])} and {numbers[-1]}: '
-                "give each one its own in the file to use them"
-            )
     return lines
+
+
+def _names_a_phone(header: str) -> bool:
+    letters = unicodedata.normalize("NFD", header.lower())
+    plain = "".join(char for char in letters if not unicodedata.combining(char))
+    return bool(re.search(r"telefono|movil|phone|mobile|celular|(?<![a-z])tel(?![a-z])", plain))
+
+
+def _phone_column(headers: list[str], candidates: list[int]) -> int | None:
+    """The column with the phones, or None when only a person can say which one it is."""
+    if len(candidates) > 1:
+        candidates = [column for column in candidates if _names_a_phone(headers[column])]
+    return candidates[0] if len(candidates) == 1 else None
+
+
+def _phone_notes(headers: list[str], mobiles: list[int], candidates: list[int], phone: int | None) -> list[str]:
+    if not candidates:
+        return ["no column is the phone: in none are more than half of the values Spanish mobiles"]
+    if phone is None:
+        return [
+            f"{_columns_text(headers, candidates)} look like phones: the person has to say which one is the customers'"
+        ]
+    others = [column for column, header in enumerate(headers) if column != phone and _names_a_phone(header)]
+    if others and not _names_a_phone(headers[phone]):
+        return [
+            f"{_columns_text(headers, [phone])} looks like the phone by its values, and "
+            f"{_columns_text(headers, others)} by its name: the person has to say which one is the customers'"
+        ]
+    others = [column for column in others if mobiles[column]]
+    if others:
+        return [
+            f"there are Spanish mobiles in {_columns_text(headers, others)} too, and "
+            f"{_columns_text(headers, [phone])} is the one taken as the phone"
+        ]
+    return []
+
+
+def _columns_text(headers: list[str], columns: Iterable[int]) -> str:
+    """The names of some columns, with the number of the ones that a name does not tell apart."""
+    return _listed(
+        f'"{headers[column]}"' + (f" (column {column + 1})" if headers.count(headers[column]) > 1 else "")
+        if headers[column] else f"column {column + 1}"
+        for column in columns
+    )
+
+
+def _listed(items: Iterable[object]) -> str:
+    texts = [str(item) for item in items]
+    return " and ".join([", ".join(texts[:-1]), texts[-1]] if len(texts) > 1 else texts)
+
+
+def _header_notes(headers: list[str]) -> list[str]:
+    notes = []
+    for header, times in Counter(header for header in headers if header).items():
+        if times > 1:
+            columns = _listed(column for column, other in enumerate(headers, 1) if other == header)
+            notes.append(f'"{header}" is the header of columns {columns}: give each one its own in the file to use them')
+    return notes
 
 
 def _describe_header(header: str, column: int) -> str:
