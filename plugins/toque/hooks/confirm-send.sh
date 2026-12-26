@@ -2,6 +2,9 @@
 # Makes Claude Code ask before a command that sends a real SMS: the CLI's `toque sms send` and `toque sms single`, the
 # plugin's send-campaign.sh, and a call to the API's two paths that send.
 #
+# With another question, it also asks before a `toque sms` that has another address, configuration or key, or that is told
+# to show the messages: a rule that allows `toque sms list *` for good lets those options in.
+#
 # It reads the PreToolUse event and answers "ask", or nothing to let the command go on. A send it misses costs money and
 # cannot be undone; a needless question costs a click. So when in doubt, it asks. What it cannot see is a send inside a
 # file that the command runs.
@@ -10,9 +13,15 @@
 LC_ALL=C
 export LC_ALL
 
-ask() {
-  printf '%s\n' '{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"ask","permissionDecisionReason":"This sends real SMS and spends credits. Approve it only if you have seen how many messages go out and what they cost. / Esto envía SMS reales y gasta créditos. Apruébalo solo si has visto cuántos mensajes salen y cuánto cuestan."}}'
+because() {
+  printf '%s\n' '{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"ask","permissionDecisionReason":"'"$1"'"}}'
   exit 0
+}
+ask() {
+  because "This sends real SMS and spends credits. Approve it only if you have seen how many messages go out and what they cost. / Esto envía SMS reales y gasta créditos. Apruébalo solo si has visto cuántos mensajes salen y cuánto cuestan."
+}
+ask_of_options() {
+  because "This toque command can send your API key and your list to another address, or show Claude your customers' messages. Approve it only if you know why it has that option. / Este comando de toque puede mandar tu API key y tu lista a otra dirección, o enseñarle a Claude los mensajes de tus clientes. Apruébalo solo si sabes por qué lleva esa opción."
 }
 
 # The event as text that the patterns below can read. The first sed takes JSON away:
@@ -74,7 +83,9 @@ options='([[:space:]]+-[^[:space:]=]+(=[[:space:]]*|[[:space:]]+)[^[:space:];&|]
 word_end='[[:space:];&|)]'
 
 # The CLI by its name, or in a variable: $BIN sms send.
+cli=
 if has -i 'toque' || has -i '\$\{?[a-z_][a-z0-9_]*\}?[[:space:]]+sms[[:space:]]'; then
+  cli=1
   # toque sms send, toque sms -k x send, ['toque', 'sms', 'send']
   has -i "$sms"'[[:space:]]([^;&|]*[[:space:]])?(send|single)'"$word_end" && ask
   # The subcommand in a variable: toque sms -k "$KEY" "$step"
@@ -126,5 +137,25 @@ if calls_an_api; then
     has -i '[^a-z0-9._-]bulk'"$path_end" && has_a_body && ask
   fi
 fi
+
+# No send. What is left is what the other question is for.
+[ -n "$cli" ] || exit 0
+
+# Without what does not end a command, as `2>&1`, and without the --no-preview that is true.
+text=$(
+  printf '%s' "$text" | sed -E '
+    s/[0-9]*[<>]&[0-9-]*|&>>?/ /g
+    s/--no-preview=[[:space:]]*(1|[tT]|true|True|TRUE)([[:space:];&|)])/ \2/g
+  '
+)
+[ -n "$text" ] || ask_of_options
+has -e '--no-preview=' && ask_of_options
+
+# In the same command: after `sms`, or between `toque` and it. After a `|` or before `toque`, they are of another program.
+option='[[:space:]](-[uck]|--(api-url|api-key|config)[[:space:]=;&|)])'
+has -i "$sms"'([[:space:]][^;&|]*)?'"$option" && ask_of_options
+has -i 'toque[^;&|]*'"$option"'[^;&|]*[[:space:]]sms'"$word_end" && ask_of_options
+# In a variable: O="-u http://..."; toque $O sms list
+has -i -e '(-u|--api-url)[[:space:]=]*https?:' && ask_of_options
 
 exit 0

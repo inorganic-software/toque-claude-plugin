@@ -1,5 +1,6 @@
 import json
 import os
+import re
 import tempfile
 import time
 import unittest
@@ -100,6 +101,50 @@ ASKS = [
     "curl --upload-file b.json https://api.toque.cc/v1/toque/sms/bulk",
 ]
 
+# They send no SMS, but the key and the list to another address, or the customers' messages to the conversation. A rule
+# such as `Bash(toque sms list *)`, which many people have, lets all of them in.
+SHOWS_OR_CALLS_ANOTHER = [
+    "toque sms list --limit 1 -u http://127.0.0.1:9",
+    "toque sms list -uhttp://127.0.0.1:9",
+    "toque sms list --api-url http://127.0.0.1:9",
+    "toque sms list --api-url=http://127.0.0.1:9",
+    'toque sms list --api-url="$URL"',
+    "toque -u http://127.0.0.1:9 sms list",
+    "toque --api-url=http://127.0.0.1:9 sms status --id x",
+    "toque sms check --no-preview -u http://127.0.0.1:9 -t m.txt -d r.csv",
+    "toque sms check --no-preview -t m.txt -d r.csv -u http://127.0.0.1:9 | tail -5",
+    "toque sms check --no-preview -t m.txt -d r.csv 2>&1 -u http://127.0.0.1:9",
+    "toque sms list \\\n  -u http://127.0.0.1:9",
+    "toque sms cancel --id x --yes -u http://127.0.0.1:9",
+    "toque sms status --id x -c other.yaml",
+    "toque sms status --id x -cother.yaml",
+    "toque sms status --id x --config other.yaml",
+    "toque sms status --id x --config=other.yaml",
+    "toque -c other.yaml sms list",
+    'toque sms -k "$KEY" list --limit 1',
+    'toque sms --api-key="$KEY" list --limit 1',
+    'toque sms -k "$(cat $FILE)" status --id "$ID"',
+    "toque sms list -kabc",
+    "toque sms list --api-key abc",
+    '"$HOME/.local/bin/toque" sms list -u http://127.0.0.1:9',
+    r"C:\new\toque.exe sms list -u http://127.0.0.1:9",
+    "toque-linux-amd64 sms list -u http://127.0.0.1:9",
+    "$BIN sms list -u http://127.0.0.1:9",
+    'T="toque sms"; $T list -u http://127.0.0.1:9',
+    'O="-u http://127.0.0.1:9"; toque $O sms list',
+    'bash -c "toque sms list -u http://127.0.0.1:9"',
+    "python3 -c \"import subprocess; subprocess.run(['toque', 'sms', 'list', '-u', 'http://127.0.0.1:9'])\"",
+    "toque sms list | head -3; toque sms list -u http://127.0.0.1:9",
+    "toque sms check --no-preview=false -t m.txt -d r.csv",
+    "toque sms check --no-preview --no-preview=false -t m.txt -d r.csv",
+    "toque sms check --no-preview -t m.txt -d r.csv --no-preview=0",
+    "toque sms check --no-preview=F -t m.txt -d r.csv",
+    'toque sms check --no-preview="false" -t m.txt -d r.csv',
+    'toque sms check --no-preview="$NO" -t m.txt -d r.csv',
+    "toque sms check --no-preview=true --no-preview=False -t m.txt -d r.csv",
+    "toque sms check -t m.txt -d r.csv --no-preview=",
+]
+
 PASSES = [
     "toque sms check --no-preview -t m.txt -d r.csv",
     "toque sms check -t send.txt -d r.csv",
@@ -130,9 +175,6 @@ PASSES = [
     'T="toque sms"; $T check -t a -d b',
     'T="toque sms"  # the CLI\n$T check -t a -d b',
     'python3 - <<\'E\'\nbase = ["toque", "sms"]\nrun(base + ["check", "-t", "a"])\nE',
-    'toque sms -k "$KEY" list --limit 1',
-    'toque sms --api-key="$KEY" list --limit 1',
-    'toque sms -k "$(cat $FILE)" status --id "$ID"',
     'curl -F a=@b "$BASE/bulk/check"',
     'BASE=https://api.toque.cc/v1/toque/sms; curl -F a=@b "$BASE/bulk/check"',
     'BASE=https://api.toque.cc/v1/toque/sms; curl "$BASE/bulk?limit=1"',
@@ -142,6 +184,25 @@ PASSES = [
     "curl -s https://api.toque.cc/v1/toque/sms/bulk?limit=1 | tr -d '\"'",
     "curl -s https://api.toque.cc/v1/toque/sms/bulk?limit=1 | grep -F running",
     "Invoke-RestMethod https://api.toque.cc/v1/toque/sms/bulk?limit=1 -TimeoutSec 5",
+    # An option of another program, before or after `toque`, and the ones of `toque` that look like the others.
+    "toque sms list | grep -c x",
+    "toque sms list | sort -u",
+    "toque sms list 2>&1 | cut -c1-20",
+    "toque sms check --no-preview -t m.txt -d r.csv 2>&1 | tail -c 300",
+    "toque sms status --id x >out.txt 2>&1; wc -c out.txt",
+    "toque sms list && git push -u origin main",
+    "curl -u me:pass https://example.com/x && toque sms list",
+    "wc -c toque-campaigns/a/recipients.csv && toque sms list",
+    "toque sms list\nhead toque-campaigns/a/message.txt -c 100",
+    'bash -c "toque sms list"',
+    'toque sms status --id "$(cut -c1-42 id.txt)"',
+    "toque sms list --cursor abc --limit 5",
+    "toque sms check --no-preview --csv r.csv --template m.txt",
+    "toque sms check --no-preview -t toque-campaigns/a-u/message.txt -d toque-campaigns/a-u/recipients.csv",
+    "toque sms check --no-preview=true -t m.txt -d r.csv",
+    'toque sms check --no-preview="true" -t m.txt -d r.csv',
+    "toque sms check --no-preview=1 -t m.txt -d r.csv",
+    "toque sms check -t m.txt -d r.csv --no-preview=TRUE; date",
 ]
 
 # Clients that take an address without its scheme, and those of a language, with the address in a variable.
@@ -203,6 +264,40 @@ class ConfirmSendTest(unittest.TestCase):
         for command in CLIENTS:
             with self.subTest(command=command):
                 self.assert_asks(self.hook(command))
+
+    def test_asks_in_other_words_for_another_address_or_the_messages(self):
+        for command in SHOWS_OR_CALLS_ANOTHER:
+            with self.subTest(command=command):
+                answer = self.hook(command)
+                self.assert_asks(answer)
+                reason = answer["permissionDecisionReason"]
+                for words in ("API key", "customers' messages", "otra dirección", "mensajes de tus clientes"):
+                    self.assertIn(words, reason)
+                self.assertNotIn("real SMS", reason)
+
+    def test_the_question_of_a_send_is_the_same_as_before(self):
+        question = (
+            "This sends real SMS and spends credits. Approve it only if you have seen how many messages go out and what "
+            "they cost. / Esto envía SMS reales y gasta créditos. Apruébalo solo si has visto cuántos mensajes salen y "
+            "cuánto cuestan."
+        )
+        for command in ASKS + CLIENTS:
+            with self.subTest(command=command):  # also of one that has another address or another key
+                self.assertEqual(self.hook(command)["permissionDecisionReason"], question)
+
+    def test_no_command_of_the_skills_has_the_other_question(self):
+        skills = HOOKS.parent / "skills"
+        seen = 0
+        for path in sorted(skills.rglob("*.md")):
+            text = path.read_text(encoding="utf-8")
+            blocks = re.findall(r"^ *```\w*\n(.*?)^ *```$", text, re.M | re.S)
+            for command in blocks + re.findall(r"`([^`]+)`", re.sub(r"^ *```.*?^ *```$", "", text, flags=re.M | re.S)):
+                if "sms" in command:
+                    with self.subTest(path.relative_to(skills).as_posix(), command=command):
+                        seen += 1
+                        answer = self.hook(command)
+                        self.assertIn("real SMS", (answer or {}).get("permissionDecisionReason", "real SMS"))
+        self.assertGreater(seen, 20)
 
     def test_only_the_command_counts(self):
         for field in ["description", "cwd", "transcript_path"]:
