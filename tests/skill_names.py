@@ -4,11 +4,13 @@ import re
 from pathlib import Path
 from typing import Iterable, List
 
+NEW_PARAGRAPH = re.compile(r"^\s*(\||#|[-*+]\s|\d+[.)]\s)")
 FENCE = re.compile(r"^\s*(```|~~~)")
 SPAN = re.compile(r"`([^`]+)`")
 FLAG = re.compile(r"(?<![\w-])--[A-Za-z][\w-]*")
 PROSE_COMMAND = re.compile(r"(?<![\w./-])toque\s+sms\s+([A-Za-z][\w-]*)")
-PLACEHOLDER = re.compile(r"[A-Za-z][\w-]*")
+WORD = re.compile(r"[A-Za-z][\w-]*")
+BEFORE_A_COMMAND = {"-", "$", "!", "run:", "if", "elif", "while", "until", "then", "do", "else"}
 ALWAYS_OK = "--help"
 
 
@@ -75,29 +77,36 @@ def _is_toque(word: str) -> bool:
     return value in ("$TOQUE", "${TOQUE}") or re.search(r"(^|[/\\])toque(\.exe)?$", value) is not None
 
 
-def _read_code(code: str, contract: dict, every_flag: set) -> list:
+def _read_code(code: str, contract: dict, every_flag: set, inline: bool = False) -> list:
     problems = []
     outer, inner = _without_subshells(code)
     for text in inner:
-        problems += _read_code(text, contract, every_flag)
+        problems += _read_code(text, contract, every_flag, inline)
     commands = _commands(outer)
-    if outer.lstrip().lstrip("[({<").startswith("-"):  # a flag alone: of which command, it does not say
+    if inline and outer.lstrip().lstrip("[({<").startswith("-"):  # a flag alone: of which command, it does not say
         return problems + [f"flag `{_flag(w)}`" for c in commands for w in c if _flag(w) not in (None, ALWAYS_OK)
                            and _flag(w) not in every_flag]  # fmt: skip
     for words in commands:
-        while words and (words[0] in ("$", "!") or re.match(r"^\w+=", words[0])):
+        while words and (words[0] in BEFORE_A_COMMAND or re.match(r"^\w+=", words[0])):
             words = words[1:]
         if not words or not _is_toque(words[0]):
-            continue  # another program: its flags are not ours
-        args = [w.strip("\"'") if not _flag(w) else w for w in words[1:]]
-        if args and args[0] == "sms" and len(args) > 1 and PLACEHOLDER.fullmatch(args[1]):
-            command, args = "sms " + args[1], args[2:]
-        elif args and args[0] == "version":
-            command, args = "version", args[1:]
-        elif args and args[0] not in ("sms", ALWAYS_OK) and not _flag(args[0]):
-            problems.append(f"command `toque {args[0]}`")
-            continue
-        else:
+            continue  # another program: its flags are not ours; or a variable
+        args = words[1:]
+        name = lambda i: args[i].strip("\"'") if len(args) > i else "..."  # "...": not a name, as `sms` alone
+        command = None
+        if args and name(0) != ALWAYS_OK:
+            if _flag(args[0]):
+                problems.append(f"command `toque {_flag(args[0])}`")
+            elif name(0) == "sms":
+                if _flag(name(1)) and name(1) != ALWAYS_OK:
+                    problems.append(f"command `toque sms {_flag(name(1))}`")
+                elif WORD.fullmatch(name(1)):
+                    command, args = "sms " + name(1), args[2:]
+            elif name(0) == "version":
+                command, args = "version", args[1:]
+            elif WORD.fullmatch(name(0)):
+                problems.append(f"command `toque {name(0)}`")
+        if command is None:
             continue
         if command not in contract["commands"]:
             problems.append(f"command `toque {command}`")
@@ -141,22 +150,33 @@ def _path_is_right(path: str, templates: list) -> bool:
 def unknown_names(text: str, contract: dict, script_flags: Iterable[str] = ()) -> list:
     """What the text names that the contract does not have, each once."""
     every_flag = {f for flags in contract["commands"].values() for f in flags} | set(script_flags)
-    code, prose, fenced, pending = [], [], False, ""
+    code, prose, fenced, pending, paragraph = [], [], False, "", []
+
+    def end_paragraph():
+        # The lines of a paragraph are one text, so that an inline code can go on in the next line.
+        joined = " ".join(paragraph)
+        code.extend((unit, True) for unit in SPAN.findall(joined))
+        prose.append(SPAN.sub(" ", joined))
+        paragraph.clear()
+
     for line in text.splitlines():
         if FENCE.match(line):
+            end_paragraph()
             fenced = not fenced
         elif fenced:
             pending += line.rstrip()[:-1] + " " if line.rstrip().endswith("\\") else line
             if not line.rstrip().endswith("\\"):
-                code.append(pending)
+                code.append((pending, False))
                 pending = ""
         else:
-            code += SPAN.findall(line)
-            prose.append(SPAN.sub(" ", line))
+            if not line.strip() or NEW_PARAGRAPH.match(line):
+                end_paragraph()
+            paragraph.append(line.strip())
+    end_paragraph()
     prose_text = "\n".join(prose)
     problems = []
-    for unit in code:
-        problems += _read_code(unit, contract, every_flag)
+    for unit, inline in code:
+        problems += _read_code(unit, contract, every_flag, inline)
     for match in PROSE_COMMAND.finditer(prose_text):
         if "sms " + match.group(1) not in contract["commands"]:
             problems.append(f"command `toque sms {match.group(1)}`")
