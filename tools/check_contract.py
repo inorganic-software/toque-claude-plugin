@@ -17,8 +17,14 @@ from typing import List, NamedTuple, Optional
 
 DEFAULT_CONTRACT = Path(__file__).resolve().parent.parent / "tests" / "contract.json"
 SPEC_URL = "https://api.toque.cc/openapi.yaml"
-# The operations whose texts say what happens when a send is repeated.
-RESEND_OPERATIONS = ("SendSingleSMS", "CreateBulkSMS")
+# Where the texts on repeating a send are: these operations, the description of the API, and the schemas that the
+# two operations that send reach by $ref. Each operation is given with the method and path that the contract lists.
+RESEND_OPERATIONS = {
+    "SendSingleSMS": "POST /v1/toque/sms/single",
+    "CreateBulkSMS": "POST /v1/toque/sms/bulk",
+    "GetBulkSMSMessages": "GET /v1/toque/sms/bulk/{bulkId}/messages",
+}
+SENDING_OPERATIONS = ("SendSingleSMS", "CreateBulkSMS")
 METHODS = ("get", "post", "put", "patch", "delete", "head", "options", "trace")
 ATTEMPTS = 3
 RETRY_DELAY = 2  # seconds, times the number of the attempt
@@ -34,70 +40,126 @@ class MissingOperation(Exception):
     pass
 
 
+class MissingRules(Exception):
+    """A place with rules on repeating a send that is not in the spec."""
+
+
 class Operation(NamedTuple):
     method: str
     path: str
     id: Optional[str]
-    block: str  # from its method line to the next one
+    block: List[str]  # its lines, from the method line to the next one
+
+
+KEY_RE = re.compile(r"""^["']?([^\s"':]+)["']?:(?:\s|$)""")
+BLOCK_SCALAR_RE = re.compile(r""":\s*[|>][+-]?\d*\s*(#.*)?$""")
+REF_RE = re.compile(r"""\$ref:\s*["']?#/components/schemas/([\w.-]+)""")
+
+
+def _indent(line: str) -> int:
+    return len(line) - len(line.lstrip(" "))
+
+
+def _children(lines: List[str]) -> dict:
+    """The keys of the first level of some lines, each with its lines. This is all of YAML that is read."""
+    children = {}
+    level = None
+    current = None
+    scalar_indent = None  # inside a block scalar, a line that looks like a key is text
+    for line in lines:
+        stripped = line.strip()
+        if not stripped or (stripped.startswith("#") and scalar_indent is None):
+            if current is not None:
+                current.append(line)
+            continue
+        indent = _indent(line)
+        if scalar_indent is not None and indent > scalar_indent:
+            current.append(line)
+            continue
+        scalar_indent = None
+        if level is None:
+            level = indent
+        match = KEY_RE.match(stripped) if indent == level else None
+        if match:
+            current = children.setdefault(match.group(1), [])
+            current.append(line)
+        elif current is not None:
+            current.append(line)
+        if BLOCK_SCALAR_RE.search(stripped):
+            scalar_indent = indent
+    return children
+
+
+def _section(spec: str, key: str) -> List[str]:
+    """The lines under a key of the first level of the document."""
+    lines = spec.splitlines()
+    for number, line in enumerate(lines):
+        if re.match(rf"^{re.escape(key)}:\s*(#.*)?$", line):
+            body = []
+            for line in lines[number + 1:]:
+                if line.strip() and not line.startswith((" ", "#")):
+                    break
+                body.append(line)
+            return body
+    return []
+
+
+def _text(lines: List[str]) -> str:
+    """The text of some lines with runs of white space made one, and the lines that are only a comment left out."""
+    kept = []
+    scalar_indent = None
+    for line in lines:
+        stripped = line.strip()
+        if not stripped:
+            continue
+        indent = _indent(line)
+        if scalar_indent is not None and indent <= scalar_indent:
+            scalar_indent = None
+        if scalar_indent is None:
+            if stripped.startswith("#"):
+                continue
+            if BLOCK_SCALAR_RE.search(stripped):
+                scalar_indent = indent
+        kept.append(stripped)
+    return " ".join(" ".join(kept).split())
 
 
 def operations(spec: str) -> List[Operation]:
     """The operations of `paths:`, read by lines and indentation: there is no YAML parser in the standard library."""
     found = []
-    in_paths = False
-    path_indent = method_indent = None
-    path = None
-    current = None  # [method, path, lines]
-
-    def close():
-        nonlocal current
-        if current:
-            block = "\n".join(current[2])
-            ident = re.search(r"^\s*operationId:\s*(\S+)", block, re.M)
-            found.append(Operation(current[0], current[1], ident.group(1) if ident else None, block))
-        current = None
-
-    for line in spec.splitlines():
-        stripped = line.strip()
-        if not stripped or stripped.startswith("#"):
-            if current:
-                current[2].append(line)
+    for path, path_lines in _children(_section(spec, "paths")).items():
+        if not path.startswith("/"):
             continue
-        indent = len(line) - len(line.lstrip(" "))
-        if not in_paths:
-            in_paths = line.rstrip() == "paths:"
-            continue
-        if indent == 0:
-            break
-        if path_indent is None:
-            path_indent = indent
-        if indent == path_indent:
-            close()
-            match = re.match(r"""^["']?(/[^\s"']*)["']?:\s*$""", stripped)
-            path, method_indent = (match.group(1) if match else None), None
-            continue
-        if path is None:
-            continue
-        match = re.match(r"^(\w+):\s*$", stripped)
-        if match and match.group(1) in METHODS and method_indent in (None, indent):
-            close()
-            method_indent = indent
-            current = [match.group(1).upper(), path, [line]]
-        elif current and indent > method_indent:
-            current[2].append(line)
-        else:
-            close()
-    close()
+        for method, lines in _children(path_lines[1:]).items():
+            if method.lower() in METHODS:
+                ident = re.search(r"""^\s*operationId:\s*["']?([^\s"']+)""", "\n".join(lines), re.M)
+                found.append(Operation(method.upper(), path, ident.group(1) if ident else None, lines))
     return found
 
 
 def rules_hash(spec: str) -> str:
-    """The hash of the texts that say what a repeated send does: the whole of the two operations, white space aside."""
+    """The hash of the texts on repeating a send: the description of the API, the three operations, and the schemas
+    that the two operations that send reach by $ref (directly or through another schema), each once, by name."""
     by_id = {op.id: op for op in operations(spec) if op.id}
     for wanted in RESEND_OPERATIONS:
         if wanted not in by_id:
             raise MissingOperation(wanted)
-    text = "\n".join(" ".join(by_id[wanted].block.split()) for wanted in RESEND_OPERATIONS)
+    info = _children(_section(spec, "info")).get("description")
+    if not info:
+        raise MissingRules("the description of the API")
+    schemas = _children(_children(_section(spec, "components")).get("schemas", [])[1:])
+    reached = {}
+    pending = [name for op in SENDING_OPERATIONS for name in REF_RE.findall("\n".join(by_id[op].block))]
+    while pending:
+        name = pending.pop()
+        if name in reached:
+            continue
+        if name not in schemas:
+            raise MissingRules(f"the schema {name}")
+        reached[name] = schemas[name]
+        pending += REF_RE.findall("\n".join(schemas[name]))
+    parts = [info] + [by_id[op].block for op in RESEND_OPERATIONS] + [reached[name] for name in sorted(reached)]
+    text = "\n".join(_text(part) for part in parts)
     return hashlib.sha256(text.encode("utf-8")).hexdigest()
 
 
@@ -127,6 +189,8 @@ def _download(url: str) -> bytes:
                 return answer.read()
         except (OSError, http.client.HTTPException, urllib.error.URLError) as error:
             last = error
+            if isinstance(error, urllib.error.HTTPError):
+                error.close()
             if attempt < ATTEMPTS:
                 time.sleep(RETRY_DELAY * attempt)
     raise CannotCheck(f"cannot download {url} after {ATTEMPTS} tries: {last}")
@@ -148,15 +212,16 @@ def read_help(toque: str, command: str) -> Optional[str]:
         detail = (result.stderr.strip() or result.stdout.strip()).splitlines()[:1]
         raise CannotCheck(f"`toque {command} --help` ended with {result.returncode}: {' '.join(detail)}")
     # An unknown word after a command gets the help of that command, so the help must be of this one.
-    owner = re.search(r"^\s+-h, --help\S*\s+help for (\S+)\s*$", result.stdout, re.M)
+    listed = _flag_lines(result.stdout)
+    owner = next((m for m in (re.match(r"^\s+-h, --help\S*\s+help for (\S+)\s*$", l) for l in listed) if m), None)
     if not owner:
         raise CannotCheck(f"the help of `toque {command}` cannot be read")
     return result.stdout if owner.group(1) == words[-1] else None
 
 
-def flags_of(help_text: str) -> set:
-    """The flags that the help lists under `Flags:` and `Global Flags:`, not the ones its text talks about."""
-    flags = set()
+def _flag_lines(help_text: str) -> List[str]:
+    """The lines of the lists `Flags:` and `Global Flags:`, not the text of the help."""
+    lines = []
     listing = False
     for line in help_text.splitlines():
         if re.match(r"^(Global )?Flags:\s*$", line):
@@ -164,10 +229,13 @@ def flags_of(help_text: str) -> set:
         elif not line.strip():
             listing = False
         elif listing:
-            match = re.match(r"^\s+(?:-\w,\s+)?(--[\w-]+)", line)
-            if match:
-                flags.add(match.group(1))
-    return flags
+            lines.append(line)
+    return lines
+
+
+def flags_of(help_text: str) -> set:
+    found = (re.match(r"^\s+(?:-\w,\s+)?(--[\w-]+)", line) for line in _flag_lines(help_text))
+    return {m.group(1) for m in found if m}
 
 
 def _has_word(text: str, word: str) -> bool:
@@ -192,18 +260,34 @@ def check(spec: str, toque: str, contract: dict) -> List[str]:
     try:
         actual = rules_hash(spec)
     except MissingOperation as error:
-        # Already said, when the operation went with its method and path.
-        if not any(p.startswith("missing operation:") for p in problems):
-            problems.append(f"missing operation: {error.args[0]}")
+        # Said already when the contract lists its method and path.
+        if f"missing operation: {RESEND_OPERATIONS[error.args[0]]}" not in problems:
+            problems.append(f"missing operation: {error.args[0]} (the rules on repeating a send could not be compared)")
+    except MissingRules as error:
+        problems.append(f"missing: {error.args[0]}, so the rules on repeating a send could not be compared")
     else:
         if actual != contract["resend_rules_sha256"]:
             problems.append(
-                f"changed: the texts of {' and '.join(RESEND_OPERATIONS)} on repeating a send are not the ones "
-                f"the skills were written for (hash {actual}, expected {contract['resend_rules_sha256']}). "
-                f"Read the two operations again, correct the skills if the rules on repeating a send changed, "
+                f"changed: the texts on repeating a send are not the ones the skills were written for (hash "
+                f"{actual}, expected {contract['resend_rules_sha256']}); they are in the description of the API, in "
+                f"{', '.join(RESEND_OPERATIONS)} and in the schemas that the first two reach by $ref. "
+                f"Read them again, correct the skills if the rules on repeating a send changed, "
                 f"and then write {actual} as resend_rules_sha256 in tests/contract.json"
             )
     return problems
+
+
+def load_contract(path: str) -> dict:
+    try:
+        contract = json.loads(Path(path).read_text(encoding="utf-8"))
+    except (OSError, ValueError) as error:
+        raise CannotCheck(f"cannot read the contract {path}: {error}")
+    if not isinstance(contract, dict):
+        raise CannotCheck(f"the contract {path} is not an object")
+    for part, kind in (("operations", list), ("error_types", list), ("commands", dict), ("resend_rules_sha256", str)):
+        if not isinstance(contract.get(part), kind):
+            raise CannotCheck(f"the contract {path} has no {part}, or not as a {kind.__name__}")
+    return contract
 
 
 def main(argv=None) -> int:
@@ -213,13 +297,12 @@ def main(argv=None) -> int:
     parser.add_argument("--contract", default=str(DEFAULT_CONTRACT), help="what the skills name")
     args = parser.parse_args(argv)
     try:
-        try:
-            contract = json.loads(Path(args.contract).read_text(encoding="utf-8"))
-        except (OSError, ValueError) as error:
-            raise CannotCheck(f"cannot read the contract {args.contract}: {error}")
-        problems = check(read_spec(args.spec), args.toque, contract)
+        problems = check(read_spec(args.spec), args.toque, load_contract(args.contract))
     except CannotCheck as error:
         print(f"cannot check: {error}", file=sys.stderr)
+        return 2
+    except Exception as error:  # the daily run must say it could not check, never that something is missing
+        print(f"cannot check: unexpected {type(error).__name__}: {error}", file=sys.stderr)
         return 2
     for problem in problems:
         print(problem)

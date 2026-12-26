@@ -10,9 +10,11 @@ import sys
 import tempfile
 import threading
 import unittest
+import urllib.error
 from pathlib import Path
 from unittest import mock
 
+from tests.skill_names import names_in, skill_files, unknown_in_folder, unknown_names
 from tools import check_contract
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -23,6 +25,8 @@ SPEC = """\
 openapi: "3.1.0"
 info:
   title: sample API
+  description: |
+    Do not create a campaign again before you look for it in the list.
 paths:
   /v1/toque/sms/single:
     post:
@@ -32,6 +36,11 @@ paths:
         and answers with `idempotency-key-reused` when the body differs.
       operationId: SendSingleSMS
       responses:
+        '200':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SingleResponse'
         '429':
           description: error code `too-many-sends`
   /v1/toque/sms/bulk:
@@ -48,10 +57,23 @@ paths:
     get:
       summary: One campaign
       operationId: GetBulkSMSStatus
+  /v1/toque/sms/bulk/{bulkId}/messages:
+    get:
+      summary: The messages of a campaign
+      description: |
+        Wait until the job has ended, or they may be sent twice.
+      operationId: GetBulkSMSMessages
 components:
   schemas:
-    Thing:
+    SingleResponse:
       type: object
+      properties:
+        error:
+          $ref: '#/components/schemas/Reason'
+    Reason:
+      description: Do not send it again blindly.
+    Unreached:
+      description: Nothing on repeating.
 """
 
 OPERATIONS = [
@@ -59,6 +81,7 @@ OPERATIONS = [
     "POST /v1/toque/sms/bulk",
     "GET /v1/toque/sms/bulk",
     "GET /v1/toque/sms/bulk/{bulkId}",
+    "GET /v1/toque/sms/bulk/{bulkId}/messages",
 ]
 ERROR_TYPES = ["idempotency-key-reused", "too-many-sends", "campaign-unconfirmed"]
 COMMANDS = {
@@ -76,6 +99,9 @@ DATA = json.loads(%r)
 args = sys.argv[1:]
 if DATA["mode"] == "garbled":
     print("hello")
+    sys.exit(0)
+if DATA["mode"] == "no-lists":
+    print("Usage: toque\\n  -h, --help   help for " + sys.argv[-2] + "\\n(and no list of flags)")
     sys.exit(0)
 if DATA["mode"] == "crash":
     sys.stderr.write("boom\\n")
@@ -177,25 +203,17 @@ class TestCheck(CheckCase):
         self.assertIn("POST /v1/toque/sms/single", lines[0])
 
     def test_a_longer_name_is_not_the_one(self):
-        spec = SPEC.replace("`campaign-unconfirmed`", "`campaign-unconfirmed-yet`")
-        code, lines, _ = self.run_check(spec, contract_for(spec))
-        self.assertEqual(code, 1)
-        self.assertEqual(len(lines), 1, lines)
-        self.assertIn("campaign-unconfirmed", lines[0])
+        for longer in ("`campaign-unconfirmed-yet`", "`not-campaign-unconfirmed`"):
+            spec = SPEC.replace("`campaign-unconfirmed`", longer)
+            code, lines, _ = self.run_check(spec, contract_for(spec))
+            self.assertEqual(code, 1, longer)
+            self.assertEqual(len(lines), 1, lines)
+            self.assertIn("campaign-unconfirmed", lines[0])
         commands = {**COMMANDS, "sms single": ["--token", "--message"]}
         code, lines, _ = self.run_check(toque=self.fake_toque(commands))
         self.assertEqual(code, 1)
         self.assertEqual(len(lines), 1, lines)
         self.assertIn("sms single --to", lines[0])
-
-    def test_a_flag_that_is_only_talked_about_is_not_there(self):
-        # The help of `sms send` may say "or --upload" without having that flag.
-        commands = {**COMMANDS, "sms send": ["--template", "--csv"]}
-        contract = contract_for(commands={**COMMANDS, "sms send": ["--template", "--csv", "--from"]})
-        code, lines, _ = self.run_check(contract=contract, toque=self.fake_toque(commands))
-        self.assertEqual(code, 1)
-        self.assertEqual(len(lines), 1, lines)
-        self.assertIn("sms send --from", lines[0])
 
     def test_a_flag_in_the_text_of_the_help_is_not_a_flag(self):
         contract = contract_for(commands={**COMMANDS, "sms status": ["--id", "--in-prose"]})
@@ -227,8 +245,31 @@ class TestCheck(CheckCase):
                 self.assertIn(check_contract.rules_hash(changed), lines[0])
                 self.assertIn(contract["resend_rules_sha256"], lines[0])
                 self.assertIn("resend_rules_sha256", lines[0])
-                self.assertIn("SendSingleSMS", lines[0])
-                self.assertIn("CreateBulkSMS", lines[0])
+                for place in ("the description of the API", "SendSingleSMS", "CreateBulkSMS", "GetBulkSMSMessages"):
+                    self.assertIn(place, lines[0])
+
+    def test_the_hash_covers_every_place_with_rules(self):
+        for what, old, new in [
+            ("the description of the API", "Do not create a campaign again", "Create a campaign again"),
+            ("a schema that is reached by a $ref, through another", "Do not send it again blindly", "Send it again"),
+            ("the messages of a campaign", "Wait until the job has ended", "Do not wait"),
+            ("a text in the responses", "error code `too-many-sends`", "error code `too-many-sends` or none"),
+            ("the last line of a block", "error code `too-many-sends`\n", "error code `slow-down`\n"),
+            ("the key of a response", "        '429':\n", "        '409':\n"),
+        ]:
+            with self.subTest(what):
+                changed = SPEC.replace(old, new)
+                self.assertNotEqual(changed, SPEC)
+                self.assertNotEqual(check_contract.rules_hash(changed), check_contract.rules_hash(SPEC))
+
+    def test_what_is_not_about_repeating_does_not_change_the_hash(self):
+        for old, new in [
+            ("Nothing on repeating.", "Another text."),
+            ("List the campaigns", "List all of the campaigns of the account"),
+            ("One campaign", "A campaign"),
+        ]:
+            with self.subTest(old):
+                self.assertEqual(check_contract.rules_hash(SPEC.replace(old, new)), check_contract.rules_hash(SPEC))
 
     def test_a_change_of_line_breaks_does_not(self):
         rewrapped = SPEC.replace(
@@ -239,14 +280,29 @@ class TestCheck(CheckCase):
         self.assertEqual(check_contract.rules_hash(rewrapped), check_contract.rules_hash(SPEC))
         self.assertEqual(self.run_check(rewrapped)[0], 0)
 
-    def test_a_change_in_another_operation_does_not(self):
-        other = SPEC.replace("List the campaigns", "List all of the campaigns of the account")
-        self.assertEqual(check_contract.rules_hash(other), check_contract.rules_hash(SPEC))
-
-    def test_the_hash_is_over_the_two_operations_in_a_fixed_order(self):
-        swapped = SPEC.replace("/v1/toque/sms/single:", "/v1/toque/sms/zzz:")
-        # Same two blocks, so the same hash, wherever they are in the file.
+    def test_the_order_of_the_file_does_not_change_the_hash(self):
+        single = SPEC[SPEC.index("  /v1/toque/sms/single:"):SPEC.index("  /v1/toque/sms/bulk:")]
+        swapped = SPEC.replace(single, "").replace("components:\n", single + "components:\n")
+        self.assertNotEqual(swapped, SPEC)
         self.assertEqual(check_contract.rules_hash(swapped), check_contract.rules_hash(SPEC))
+
+    def test_a_comment_line_does_not_count_but_a_hash_sign_in_a_text_does(self):
+        commented = SPEC.replace("      operationId: SendSingleSMS\n", "      # a note\n      operationId: SendSingleSMS\n")
+        self.assertNotEqual(commented, SPEC)
+        self.assertEqual(check_contract.rules_hash(commented), check_contract.rules_hash(SPEC))
+        in_text = SPEC.replace("        Sends one message.", "        # Rules\n        Sends one message.")
+        self.assertNotEqual(check_contract.rules_hash(in_text), check_contract.rules_hash(SPEC))
+
+    def test_comments_after_keys_and_quoted_keys_are_read(self):
+        spec = (
+            SPEC.replace("paths:\n", "paths: # the paths\n")
+            .replace("    post:\n      summary: Send a single", '    "post": # send\n      summary: Send a single')
+            .replace("  /v1/toque/sms/bulk:\n", '  "/v1/toque/sms/bulk": # campaigns\n')
+            .replace("operationId: CreateBulkSMS", 'operationId: "CreateBulkSMS"')
+            .replace("components:\n", "components: # the parts\n")
+            .replace("info:\n", "info: # about\n")
+        )
+        self.assertEqual(self.run_check(spec, contract_for(spec))[:2], (0, []))
 
     def test_without_the_operation_there_is_no_hash(self):
         spec = SPEC.replace("SendSingleSMS", "SendOne")
@@ -256,6 +312,30 @@ class TestCheck(CheckCase):
         self.assertEqual(code, 1)
         self.assertEqual(len(lines), 1, lines)
         self.assertIn("SendSingleSMS", lines[0])
+
+    def assert_one_line(self, spec, contract, *words):
+        code, lines, err = self.run_check(spec, contract)
+        self.assertEqual((code, len(lines)), (1, 1), (lines, err))
+        for word in words:
+            self.assertIn(word, lines[0])
+
+    def test_rules_that_cannot_be_found_are_not_a_silent_pass(self):
+        no_info = SPEC.replace("  description: |\n    Do not create a campaign again before you look for it in the list.\n", "")
+        with self.assertRaises(check_contract.MissingRules):
+            check_contract.rules_hash(no_info)
+        self.assert_one_line(no_info, contract_for(), "could not be compared", "description of the API")
+        no_schema = SPEC.replace("#/components/schemas/Reason", "#/components/schemas/Gone")
+        self.assert_one_line(no_schema, contract_for(), "could not be compared", "Gone")
+
+    def test_a_missing_operation_that_the_hash_covers_is_said_once(self):
+        gone = SPEC[SPEC.index("  /v1/toque/sms/bulk/{bulkId}/messages:"):SPEC.index("components:")]
+        spec = SPEC.replace(gone, "")
+        self.assert_one_line(spec, contract_for(), "GET /v1/toque/sms/bulk/{bulkId}/messages")
+
+    def test_a_missing_operation_that_the_contract_does_not_list_is_still_said(self):
+        spec = SPEC.replace("GetBulkSMSMessages", "GetThem")
+        contract = contract_for(operations=OPERATIONS[:-1])
+        self.assert_one_line(spec, contract, "GetBulkSMSMessages")
 
     def test_a_missing_operation_is_one_line_when_its_id_goes_too(self):
         spec = SPEC.replace(
@@ -293,6 +373,49 @@ class TestCannotCheck(CheckCase):
 
     def test_a_help_that_cannot_be_read(self):
         self.assert_cannot(self.run_check(toque=self.fake_toque(mode="garbled")), "help")
+
+    def test_a_help_whose_lists_cannot_be_read(self):
+        # It says "help for check" in its text, but lists no flags, not even --help.
+        self.assert_cannot(self.run_check(toque=self.fake_toque(mode="no-lists")), "help")
+
+    def test_a_contract_with_a_part_missing(self):
+        contract = contract_for()
+        del contract["error_types"]
+        self.assert_cannot(self.run_check(contract=contract), "contract", "error_types")
+
+    def test_a_contract_that_is_not_json(self):
+        spec_file = self.tmp / "openapi.yaml"
+        spec_file.write_text(SPEC, encoding="utf-8")
+        contract_file = self.tmp / "contract.json"
+        contract_file.write_text("[1, 2]", encoding="utf-8")
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err), contextlib.redirect_stdout(io.StringIO()):
+            code = check_contract.main(["--spec", str(spec_file), "--toque", str(self.fake_toque()),
+                                        "--contract", str(contract_file)])  # fmt: skip
+        self.assertEqual(code, 2)
+
+    def test_an_unexpected_error_is_not_an_exit_1(self):
+        with mock.patch.object(check_contract, "check", side_effect=RuntimeError("odd")):
+            self.assert_cannot(self.run_check(), "odd")
+
+    def test_a_toque_that_takes_too_long(self):
+        with mock.patch.object(check_contract.subprocess, "run", side_effect=subprocess.TimeoutExpired("toque", 1)):
+            self.assert_cannot(self.run_check(), "toque")
+
+    def test_toque_is_given_a_time_limit_and_only_asked_for_help(self):
+        real_run = subprocess.run
+        calls = []
+
+        def spy(command, **kwargs):
+            calls.append((command, kwargs))
+            return real_run(command, **kwargs)
+
+        with mock.patch.object(check_contract.subprocess, "run", spy):
+            self.assertEqual(self.run_check()[0], 0)
+        self.assertTrue(calls)
+        for command, kwargs in calls:
+            self.assertEqual(command[-1], "--help")
+            self.assertEqual(kwargs["timeout"], check_contract.TOQUE_TIMEOUT)
 
     def test_a_spec_file_that_is_not_there(self):
         contract_file = self.tmp / "contract.json"
@@ -370,6 +493,27 @@ class TestDownload(unittest.TestCase):
             check_contract.read_spec(server.url)
         self.assertEqual(server.calls, 3)
 
+    def test_it_has_a_time_limit(self):
+        with mock.patch.object(check_contract.urllib.request, "urlopen", side_effect=TimeoutError("slow")) as urlopen:
+            with self.assertRaises(check_contract.CannotCheck):
+                check_contract.read_spec("http://127.0.0.1:9/openapi.yaml")
+        self.assertEqual(urlopen.call_count, 3)
+        for call in urlopen.call_args_list:
+            self.assertEqual(call.kwargs["timeout"], check_contract.DOWNLOAD_TIMEOUT)
+
+    def test_a_refused_try_is_closed(self):
+        closed = []
+
+        def refuse(request, timeout):
+            error = urllib.error.HTTPError(request.full_url, 503, "no", {}, io.BytesIO(b"no"))
+            error.close = lambda: closed.append(1)
+            raise error
+
+        with mock.patch.object(check_contract.urllib.request, "urlopen", refuse):
+            with self.assertRaises(check_contract.CannotCheck):
+                check_contract.read_spec("http://127.0.0.1:9/openapi.yaml")
+        self.assertEqual(len(closed), 3)
+
     def test_no_network_cannot_be_checked(self):
         server = Server([200])
         url = server.url
@@ -377,47 +521,6 @@ class TestDownload(unittest.TestCase):
         server.server_close()
         with self.assertRaises(check_contract.CannotCheck):
             check_contract.read_spec(url)
-
-
-def names_in(text: str) -> list:
-    """What a skill names of the contract: `toque sms <command>`, the `--flags` on that line, `/v1/...` paths."""
-    names = []
-    logical = re.sub(r"\\[ \t]*\r?\n[ \t]*", " ", text)
-    for line in logical.splitlines():
-        for match in re.finditer(r"(?<![\w-])toque\s+sms\s+([A-Za-z][\w-]*)", line):
-            command = "sms " + match.group(1)
-            names.append(("command", command))
-            rest = line[match.end():]
-            rest = re.split(r"`|\||&&|;|(?<![\w-])toque\s", rest)[0]
-            for flag in re.findall(r"(?<![\w-])--[A-Za-z][\w-]*", rest):
-                names.append(("flag", command, flag))
-        for match in re.finditer(r"/v1/[^\s`\"'),;<>]*", line):
-            names.append(("path", re.sub(r"[?#].*$|[.:]+$", "", match.group(0))))
-    return names
-
-
-def unknown_names(text: str, contract: dict) -> list:
-    """What `names_in` finds in the text that the contract does not have."""
-    templates = [op.split(" ", 1)[1].split("/") for op in contract["operations"]]
-    unknown = []
-    for name in names_in(text):
-        kind = name[0]
-        if kind == "command":
-            if name[1] not in contract["commands"]:
-                unknown.append(f"command `toque {name[1]}`")
-        elif kind == "flag":
-            if name[1] in contract["commands"] and name[2] not in contract["commands"][name[1]]:
-                unknown.append(f"flag `{name[2]}` of `toque {name[1]}`")
-        elif not any(path_fits(name[1].split("/"), template) for template in templates):
-            unknown.append(f"path `{name[1]}`")
-    return unknown
-
-
-def path_fits(path: list, template: list) -> bool:
-    """Where the contract has `{id}`, a text has what stands for one: `{id}`, `$ID`, `<id>` or an id."""
-    return len(path) == len(template) and all(
-        p == t or (t.startswith("{") and p != "") for p, t in zip(path, template)
-    )
 
 
 class TestSkillsNameOnlyTheContract(unittest.TestCase):
@@ -431,10 +534,14 @@ toque sms send --template msg.txt \\
 curl "$API/v1/toque/sms/bulk/{id}/messages?limit=5"
 curl https://api.toque.cc/v1/toque/sms/bulk/sms-bulk-0123456789abcdef-01234567/cancel
 curl -X POST /v1/toque/sms/bulk/$BULK_ID/cancel
+curl /v1/toque/sms/bulk/${BULK_ID}/cancel /v1/toque/sms/bulk/<id>/cancel /v1/toque/sms/bulk/:id/cancel
 toque sms status --id "$BULK_ID" | jq --raw-output .status
+"$HOME/.local/bin/toque" version
 ```
 
 Then toque sms status --id x. See /v1/toque/sms/single.
+Run `send-campaign.sh --dry-run` and `recipients.py --no-header`, and `git push --force`.
+`toque sms send` takes `--template` and `--csv`, and `send-campaign.sh` takes `--dry-run`.
 """
     CONTRACT = {
         "operations": [
@@ -447,20 +554,26 @@ Then toque sms status --id x. See /v1/toque/sms/single.
             "sms check": ["--template", "--csv"],
             "sms send": ["--template", "--csv", "--from"],
             "sms status": ["--id"],
+            "version": [],
         },
     }
 
+    def unknown(self, text):
+        return unknown_names(text, self.CONTRACT)
+
     def test_what_is_in_the_contract_is_not_reported(self):
-        self.assertEqual(unknown_names(self.SAMPLE, self.CONTRACT), [])
+        self.assertEqual(self.unknown(self.SAMPLE), [])
 
     def test_what_is_found(self):
         names = names_in(self.SAMPLE)
         self.assertIn(("flag", "sms check", "--csv"), names)  # with `=`
         self.assertIn(("flag", "sms send", "--from"), names)  # after a line that goes on
+        self.assertIn(("command", "version"), names)  # after a quote and a path
         self.assertIn(("path", "/v1/toque/sms/bulk/{id}/messages"), names)
         self.assertIn(("path", "/v1/toque/sms/bulk/$BULK_ID/cancel"), names)
-        self.assertIn(("path", "/v1/toque/sms/bulk/sms-bulk-0123456789abcdef-01234567/cancel"), names)
+        self.assertIn(("path", "/v1/toque/sms/bulk/<id>/cancel"), names)
         self.assertNotIn(("flag", "sms status", "--raw-output"), names)  # a flag of another command
+        self.assertNotIn(("flag", "sms send", "--dry-run"), names)  # a flag of a script of the plugin
 
     def test_an_unknown_command_flag_and_path_are_reported(self):
         text = (
@@ -469,7 +582,7 @@ Then toque sms status --id x. See /v1/toque/sms/single.
             "see /v1/toque/sms/nothing and /v1/toque/sms/bulk/x/nothing\n"
         )
         self.assertEqual(
-            unknown_names(text, self.CONTRACT),
+            self.unknown(text),
             [
                 "command `toque sms nothing`",
                 "flag `--bogus` of `toque sms send`",
@@ -479,17 +592,66 @@ Then toque sms status --id x. See /v1/toque/sms/single.
         )
 
     def test_a_flag_that_is_longer_is_not_the_one(self):
-        self.assertEqual(
-            unknown_names("toque sms status --identity 1", self.CONTRACT),
-            ["flag `--identity` of `toque sms status`"],
-        )
+        self.assertEqual(self.unknown("toque sms status --identity 1"), ["flag `--identity` of `toque sms status`"])
+
+    def test_flags_in_the_prose_belong_to_the_command_that_came_before(self):
+        flag = "flag `--no-such-flag` of `toque sms check`"
+        for text in [
+            "`toque sms check` takes `--no-such-flag`.",
+            "| `toque sms check` | takes `--no-such-flag` |",
+            "Use `toque sms check --template a`, and add --no-such-flag.",
+            "Use `toque sms check`\nand give it\n`--no-such-flag`.",
+            "Use toque sms check\nwith --no-such-flag.",
+            "```\ntoque sms check --template a \\\n  --no-such-flag\n```",
+        ]:
+            with self.subTest(text):
+                self.assertEqual(self.unknown(text), [flag])
+
+    def test_a_flag_of_another_program_is_not_looked_at(self):
+        text = "`send-campaign.sh` takes `--dry-run`, and then `toque sms status` takes `--id`. Run `git --version`."
+        self.assertEqual(self.unknown(text), [])
+        self.assertEqual(self.unknown("`toque sms status`, then `recipients.py` takes `--id` and `--zzz`."), [])
+
+    def test_a_command_that_does_not_start_the_line_is_found(self):
+        for text in ['"$HOME/.local/bin/toque" sms nothing', "$TOQUE sms nothing", '"${TOQUE}" sms nothing',
+                     "x=$(toque sms nothing)", "FOO=1 toque sms nothing"]:  # fmt: skip
+            with self.subTest(text):
+                self.assertEqual(self.unknown(text), ["command `toque sms nothing`"])
+
+    def test_toque_version_is_looked_at(self):
+        self.assertEqual(self.unknown("toque version"), [])
+        self.assertEqual(self.unknown("toque version --short"), ["flag `--short` of `toque version`"])
+
+    def test_a_word_where_the_contract_has_a_parameter(self):
+        for fits in ["{id}", "{bulkId}", "$ID", "${ID}", ":id", "<id>", "sms-bulk-0123456789abcdef-01234567", "42"]:
+            self.assertEqual(self.unknown(f"/v1/toque/sms/bulk/{fits}/cancel"), [], fits)
+        for no in ["messages", "x", "nothing"]:
+            self.assertEqual(self.unknown(f"/v1/toque/sms/bulk/{no}/cancel"), [f"path `/v1/toque/sms/bulk/{no}/cancel`"])
+
+    def test_a_folder_is_read_and_each_name_has_its_file(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp)
+            (folder / "a").mkdir()
+            (folder / "a/SKILL.md").write_text("toque sms nothing\n", encoding="utf-8")
+            (folder / "a/more.md").write_text("`toque sms send --bogus` and /v1/toque/sms/nothing\n", encoding="utf-8")
+            (folder / "b.md").write_text("toque sms check --template a\n", encoding="utf-8")
+            self.assertEqual(len(skill_files(folder)), 3)
+            self.assertEqual(
+                unknown_in_folder(folder, self.CONTRACT),
+                [
+                    "a/SKILL.md: command `toque sms nothing`",
+                    "a/more.md: flag `--bogus` of `toque sms send`",
+                    "a/more.md: path `/v1/toque/sms/nothing`",
+                ],
+            )
+
+    def test_a_folder_that_is_not_there_has_no_skills(self):
+        self.assertEqual(skill_files(Path(tempfile.gettempdir()) / "toque-no-such-folder"), [])
 
     def test_skills_name_only_the_contract(self):
         contract = json.loads(CONTRACT.read_text(encoding="utf-8"))
-        problems = []
-        for path in sorted(SKILLS.rglob("*.md")):
-            text = path.read_text(encoding="utf-8")
-            problems += [f"{path.relative_to(ROOT).as_posix()}: {name}" for name in unknown_names(text, contract)]
+        self.assertTrue(skill_files(SKILLS), "no skill was read")
+        problems = unknown_in_folder(SKILLS, contract)
         self.assertEqual(problems, [], "\n".join(problems))
 
 
