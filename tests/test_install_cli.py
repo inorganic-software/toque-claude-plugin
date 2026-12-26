@@ -21,7 +21,11 @@ SCRIPT = Path(__file__).resolve().parent.parent / "plugins/toque/scripts/install
 # and nothing else: not the `toque` of this machine, and only the checksum tool that a test wants.
 TOOLS = ["curl", "sed", "mktemp", "mv", "cp", "rm", "rmdir", "mkdir", "chmod", "cat", "head", "tr", "cut", "cmp",
          "dirname", "grep", "sleep"]  # fmt: skip
-CHECKSUM_TOOLS = ["sha256sum", "shasum"]
+CHECKSUM_TOOLS = ["sha256sum", "shasum"]  # a system has one of them, or both
+
+# Git's sh.exe, which is what CI uses on Windows, puts its own tools first in the PATH: the fake `uname`, the spy `curl`
+# and the missing tools of these tests are not what the script finds there. A test that needs them is skipped.
+needs_posix = unittest.skipIf(os.name == "nt", "Git's sh.exe puts its own tools first in the PATH")
 
 
 def sha256(data: bytes) -> str:
@@ -97,14 +101,18 @@ class InstallCase(unittest.TestCase):
         self.bin.mkdir()
         self.platform("Linux", "x86_64")
         for tool in TOOLS:
-            self.wrap(tool)
-        self.wrap("sha256sum")
+            self.assertTrue(self.wrap(tool), f"{tool} is not here, and the script needs it")
+        self.assertTrue(any([self.wrap(tool) for tool in CHECKSUM_TOOLS]), "neither sha256sum nor shasum is here")
 
-    def wrap(self, tool: str):
+    def wrap(self, tool: str) -> bool:
         real = shutil.which(tool)
-        if real is None:
-            self.skipTest(f"{tool} is not here")
-        self.write_tool(tool, f'exec "{Path(real).as_posix()}" "$@"')
+        if real is not None:
+            self.write_tool(tool, f'exec "{Path(real).as_posix()}" "$@"')
+        return real is not None
+
+    def remove_checksum_tools(self):
+        for tool in CHECKSUM_TOOLS:
+            (self.bin / tool).unlink(missing_ok=True)
 
     def write_tool(self, name: str, body: str):
         path = self.bin / name
@@ -130,6 +138,7 @@ class InstallCase(unittest.TestCase):
 
 
 class TestInstalls(InstallCase):
+    @needs_posix
     def test_installs_the_binary_of_the_platform(self):
         cases = [
             ("Linux", "x86_64", "linux-amd64", "toque"),
@@ -155,6 +164,7 @@ class TestInstalls(InstallCase):
                 self.assertIn(f"# {key}".encode(), (target / installed).read_bytes())
                 self.assertEqual(self.leftovers(), [])
 
+    @needs_posix
     def test_the_default_folder_is_in_the_home(self):
         self.bucket.publish()
         result = self.install()
@@ -162,11 +172,13 @@ class TestInstalls(InstallCase):
         self.assertTrue((self.home / ".local/bin/toque").is_file())
         self.assertIn(f"Add {self.home.as_posix()}/.local/bin to your PATH", result.stdout)
 
+    @needs_posix
     def test_a_binary_whose_name_has_no_version_is_downloaded_by_the_name_in_the_metadata(self):
         self.bucket.publish(names={"linux-amd64": "toque-linux-amd64"})
         result = self.install("--dir", (self.tmp / "d").as_posix())
         self.assertEqual(result.returncode, 0, result.stderr)
 
+    @needs_posix
     def test_the_version_comes_from_the_metadata_whatever_the_order(self):
         self.bucket.publish(
             metadata='{"environment": "x",\n"binaries": {\n"linux-amd64": "toque-0.6.1-linux-amd64"\n},\n"version": "0.6.1"}'
@@ -174,19 +186,23 @@ class TestInstalls(InstallCase):
         result = self.install("--dir", (self.tmp / "d").as_posix())
         self.assertEqual(result.returncode, 0, result.stderr)
 
+    @needs_posix
     def test_an_old_version_in_the_metadata_is_installed_from_its_own_folder(self):
         self.bucket.publish(version="0.5.9")
         self.bucket.publish(version="0.6.1", latest=False)
         result = self.install("--dir", (self.tmp / "d").as_posix())
         self.assertIn("Installed toque 0.5.9", result.stdout)
 
+    @needs_posix
     def test_works_with_shasum(self):
-        (self.bin / "sha256sum").unlink()
-        self.wrap("shasum")
+        self.remove_checksum_tools()
+        if not self.wrap("shasum"):
+            self.skipTest("shasum is not here")
         self.bucket.publish()
         result = self.install("--dir", (self.tmp / "d").as_posix())
         self.assertEqual(result.returncode, 0, result.stderr)
 
+    @needs_posix
     def test_a_relative_folder_is_named_in_full(self):
         self.bucket.publish()
         result = self.install("--dir", "mine")
@@ -194,13 +210,69 @@ class TestInstalls(InstallCase):
         self.assertIn(f"Add {self.tmp.as_posix()}/mine to your PATH", result.stdout)
 
 
+    def test_installs_toque_exe_on_windows(self):
+        # CI's Windows: the real uname and tools of Git, and the binary of the test as a toque.exe.
+        if os.name != "nt":
+            self.skipTest("only on Windows")
+        self.bucket.publish()
+        target = self.tmp / "d"
+        result = self.install("--dir", target.as_posix())
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(sorted(p.name for p in target.iterdir()), ["toque.exe"])
+
+    def test_the_binary_is_found_only_in_the_binaries_of_the_metadata(self):
+        self.bucket.publish()
+        self.bucket.write(
+            "latest/metadata.json",
+            '{\n  "other": {\n    "linux-amd64": "toque-evil",\n    "windows-amd64": "toque-evil"\n  },\n'
+            '  "binaries": {\n    "linux-amd64": "toque-0.6.1-linux-amd64",\n'
+            '    "windows-amd64": "toque-0.6.1-windows-amd64.exe"\n  },\n'
+            '  "later": {\n    "linux-amd64": "toque-evil"\n  },\n  "version": "0.6.1"\n}\n',
+        )
+        result = self.install("--dir", (self.tmp / "d").as_posix())
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_checksums_written_on_windows_or_with_no_line_end_are_read(self):
+        content = fake_binary()
+        for sums in [
+            f"{sha256(content)}  toque-0.6.1-linux-amd64\r\n{sha256(content)}  toque-0.6.1-windows-amd64.exe\r\n",
+            f"{sha256(content)} *toque-0.6.1-linux-amd64\n{sha256(content)} *toque-0.6.1-windows-amd64.exe\n",
+            f"{'0' * 64}  other\n{sha256(content)}  toque-0.6.1-windows-amd64.exe\n{sha256(content)}  toque-0.6.1-linux-amd64",
+            f"{sha256(content).upper()}  toque-0.6.1-linux-amd64\n{sha256(content).upper()}  toque-0.6.1-windows-amd64.exe",
+        ]:
+            with self.subTest(sums=sums):
+                self.bucket.publish(content=content)
+                (self.bucket.root / "cli/versions/0.6.1/SHA256SUMS").write_bytes(sums.encode())
+                result = self.install("--dir", (self.tmp / "d").as_posix())
+                self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_a_folder_with_spaces_is_installed_in(self):
+        self.bucket.publish()
+        target = self.tmp / "my tools" / "a b"
+        result = self.install("--dir", target.as_posix())
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(sorted(p.name for p in target.iterdir()), ["toque.exe" if os.name == "nt" else "toque"])
+
+    @needs_posix
+    def test_a_backslash_in_the_temporary_folder_does_not_spoil_the_checksum(self):
+        # sha256sum writes a backslash before the hash when the file name has one.
+        scratch = self.tmp / "back\\slash"
+        scratch.mkdir()
+        self.bucket.publish()
+        result = self.install("--dir", (self.tmp / "d").as_posix(), TMPDIR=scratch.as_posix())
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(list(scratch.iterdir()), [])
+
+
 class TestPath(InstallCase):
+    @needs_posix
     def test_says_when_the_folder_is_not_in_the_path(self):
         self.bucket.publish()
         target = self.tmp / "d"
         result = self.install("--dir", target.as_posix())
         self.assertIn(f"Add {target.as_posix()} to your PATH", result.stdout)
 
+    @needs_posix
     def test_says_nothing_when_the_folder_is_in_the_path(self):
         self.bucket.publish()
         target = self.tmp / "d"
@@ -210,6 +282,7 @@ class TestPath(InstallCase):
         self.assertNotIn("PATH", result.stdout)
         self.assertNotIn("PATH", result.stderr)
 
+    @needs_posix
     def test_says_when_another_toque_comes_first(self):
         self.bucket.publish()
         old = self.tmp / "old"
@@ -224,12 +297,49 @@ class TestPath(InstallCase):
         self.assertIn(f"Another toque, {old.as_posix()}/toque, comes first in your PATH", result.stdout)
         self.assertNotIn("Add ", result.stdout)
 
+    @needs_posix
     def test_says_nothing_of_another_toque_that_is_the_same_file(self):
         self.bucket.publish()
         target = self.tmp / "d"
         target.mkdir()
         result = self.install("--dir", target.as_posix(), PATH=f"{target.as_posix()}:{self.bin.as_posix()}")
         self.assertNotIn("comes first", result.stdout)
+
+
+    @needs_posix
+    def test_a_system_without_cmp_does_not_say_that_the_new_toque_comes_second(self):
+        self.bucket.publish()
+        (self.bin / "cmp").unlink()
+        target = self.tmp / "d"
+        target.mkdir()
+        result = self.install("--dir", target.as_posix(), PATH=f"{target.as_posix()}:{self.bin.as_posix()}")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertNotIn("comes first", result.stdout)
+
+    @needs_posix
+    def test_a_system_without_cmp_says_nothing_of_a_toque_that_it_cannot_compare(self):
+        self.bucket.publish()
+        (self.bin / "cmp").unlink()
+        old = self.tmp / "old"
+        old.mkdir()
+        (old / "toque").write_bytes(fake_binary("0.1.0"))
+        (old / "toque").chmod(0o755)
+        target = self.tmp / "d"
+        result = self.install("--dir", target.as_posix(), PATH=f"{old.as_posix()}:{self.bin.as_posix()}")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertNotIn("comes first", result.stdout)
+
+    @needs_posix
+    def test_the_folder_is_compared_with_the_path_by_its_full_name(self):
+        self.bucket.publish()
+        for args, entry in [(["--dir", "."], f"{self.tmp.as_posix()}/"), (["--dir", "d/"], f"{self.tmp.as_posix()}//d/")]:
+            with self.subTest(args=args):
+                (self.tmp / "d").mkdir(exist_ok=True)
+                result = self.install(*args, PATH=f"{entry}:{self.bin.as_posix()}")
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertNotIn("PATH", result.stdout)
+                self.assertNotIn("comes first", result.stdout)
+                self.assertIn(f"Installed toque 0.6.1 in {self.tmp.as_posix()}", result.stdout)
 
 
 class TestRefuses(InstallCase):
@@ -251,6 +361,7 @@ class TestRefuses(InstallCase):
         self.bucket.publish(sum_of="0" * 64)
         self.refuse(expect="checksum")
 
+    @needs_posix
     def test_the_checksum_is_the_one_of_the_name_and_not_of_another_line(self):
         self.bucket.publish()
         sums = self.bucket.root / "cli/versions/0.6.1/SHA256SUMS"
@@ -262,30 +373,36 @@ class TestRefuses(InstallCase):
         result = self.refuse(expect="published without checksums")
         self.assertIn("later version will have them", result.stderr)
 
+    @needs_posix
     def test_a_version_that_does_not_list_the_binary_installs_nothing(self):
         self.bucket.publish()
         (self.bucket.root / "cli/versions/0.6.1/SHA256SUMS").write_text(f"{'a' * 64}  other\n")
         self.refuse(expect="does not list toque-0.6.1-linux-amd64")
 
+    @needs_posix
     def test_an_unknown_platform_says_so(self):
         self.bucket.publish()
         self.platform("FreeBSD", "amd64")
         self.refuse(expect="FreeBSD amd64")
 
+    @needs_posix
     def test_an_unknown_architecture_says_so(self):
         self.bucket.publish()
         self.platform("Linux", "i686")
         self.refuse(expect="Linux i686")
 
+    @needs_posix
     def test_a_platform_the_version_has_no_binary_for_says_so(self):
         self.bucket.publish(names={"darwin-arm64": "toque-0.6.1-darwin-arm64"})
         self.refuse(expect="no binary for linux-amd64")
 
+    @needs_posix
     def test_a_failed_install_keeps_the_old_one(self):
         # The old one must stay when the download is complete and good, but the new one does not run here.
         self.bucket.publish(content=fake_binary(exit_code=1))
         self.refuse(expect="does not run")
 
+    @needs_posix
     def test_a_binary_that_cannot_be_downloaded_installs_nothing(self):
         self.bucket.publish()
         (self.bucket.root / "cli/versions/0.6.1/toque-0.6.1-linux-amd64").unlink()
@@ -303,6 +420,7 @@ class TestRefuses(InstallCase):
                                     f'"linux-amd64": "toque-linux-amd64"\n}}\n}}\n')  # fmt: skip
                 self.refuse(expect="version")
 
+    @needs_posix
     def test_what_the_metadata_puts_in_a_file_name_is_refused(self):
         for name in ["../toque", "a/b", "a b", "a;b", "a$b", ".hidden", "-rf", "a`b`"]:
             with self.subTest(name=name):
@@ -320,12 +438,14 @@ class TestRefuses(InstallCase):
     def test_an_address_that_is_not_http_is_refused(self):
         self.refuse(expect="https://", TOQUE_CLI_ASSETS_URL="file:///etc")
 
+    @needs_posix
     def test_a_missing_tool_is_said_before_anything(self):
         (self.bin / "curl").unlink()
         self.refuse(expect="curl")
 
+    @needs_posix
     def test_no_checksum_tool_is_said_before_anything(self):
-        (self.bin / "sha256sum").unlink()
+        self.remove_checksum_tools()
         self.refuse(expect="sha256sum or shasum")
 
     def test_a_folder_that_was_not_there_is_not_left_when_it_fails(self):
@@ -335,11 +455,64 @@ class TestRefuses(InstallCase):
         self.assertEqual(result.returncode, 1)
         self.assertFalse((self.tmp / "new").exists())
 
+    @needs_posix
     def test_a_folder_that_was_not_there_is_not_left_when_the_binary_does_not_run(self):
         self.bucket.publish(content=fake_binary(exit_code=1))
         target = self.tmp / "new" / "deeper"
         result = self.install("--dir", target.as_posix())
         self.assertEqual(result.returncode, 1)
+        self.assertFalse((self.tmp / "new").exists())
+        result = self.install("--dir", f"{self.tmp.as_posix()}/other/./deeper/")
+        self.assertEqual(result.returncode, 1)
+        self.assertFalse((self.tmp / "other").exists())
+
+    def test_a_folder_where_toque_goes_is_refused(self):
+        self.bucket.publish()
+        target = self.tmp / "d"
+        (target / "elsewhere").mkdir(parents=True)
+        for name in ["toque.exe"] if os.name == "nt" else ["toque"]:
+            with self.subTest(a="folder", name=name):
+                (target / name).mkdir()
+                result = self.install("--dir", target.as_posix())
+                self.assertEqual(result.returncode, 1, result.stdout)
+                self.assertEqual(result.stdout, "")
+                self.assertIn("is a folder", result.stderr)
+                self.assertEqual(list((target / name).iterdir()), [])
+                (target / name).rmdir()
+        if os.name == "nt":
+            return  # a link needs rights there
+        (target / "toque").symlink_to(target / "elsewhere", target_is_directory=True)
+        with self.subTest(a="link to a folder"):
+            result = self.install("--dir", target.as_posix())
+            self.assertEqual(result.returncode, 1, result.stdout)
+            self.assertIn("is a folder", result.stderr)
+            self.assertEqual(list((target / "elsewhere").iterdir()), [])
+            self.assertEqual(self.leftovers(), [])
+
+    @needs_posix
+    def test_a_folder_that_cannot_be_made_says_so_and_does_not_wait_for_ever(self):
+        # What dirname does for a drive that is not there: it gives back what it was given.
+        self.bucket.publish()
+        self.write_tool("dirname", 'printf "%s\\n" "$1"')
+        try:
+            result = subprocess.run(
+                [SH, SCRIPT.as_posix(), "--dir", "/nowhere/tools"],
+                env=self.env(), cwd=self.tmp, capture_output=True, timeout=20,
+            )  # fmt: skip
+        except subprocess.TimeoutExpired:
+            self.fail("the script waits for ever")
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("cannot be made", result.stderr.decode())
+        self.assertEqual(self.leftovers(), [])
+
+    @needs_posix
+    def test_what_a_failed_mkdir_made_is_removed(self):
+        self.bucket.publish()
+        real = shutil.which("mkdir")
+        self.write_tool("mkdir", f'if [ "$1" = -p ]; then "{Path(real).as_posix()}" "$(dirname "$2")"; exit 1; fi\nexec "{Path(real).as_posix()}" "$@"')
+        result = self.install("--dir", (self.tmp / "new" / "deeper").as_posix())
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("Could not make the folder", result.stderr)
         self.assertFalse((self.tmp / "new").exists())
 
     def test_wrong_options_say_how_to_call_it(self):
@@ -350,6 +523,7 @@ class TestRefuses(InstallCase):
                 self.assertIn("Usage: install-cli.sh [--dir DIR]", result.stderr)
                 self.assertEqual(result.stdout, "")
 
+    @needs_posix
     def test_without_a_home_and_without_a_folder_it_says_so(self):
         env = self.env()
         del env["HOME"]
@@ -364,6 +538,7 @@ class TestDownloads(InstallCase):
         self.write_tool("curl", f'echo "$*" >> "{log.as_posix()}"\nexit 7')
         return log
 
+    @needs_posix
     def test_a_redirect_cannot_go_down_to_http(self):
         log = self.spy_curl()
         self.install("--dir", (self.tmp / "d").as_posix(), TOQUE_CLI_ASSETS_URL="https://example.invalid/cli/")
@@ -372,19 +547,19 @@ class TestDownloads(InstallCase):
         self.assertIn("--proto-redir =https", line)
         self.assertIn("https://example.invalid/cli/latest/metadata.json", line)  # and the slash at the end is gone
 
+    @needs_posix
     def test_a_test_address_in_http_is_not_forced_to_https(self):
         log = self.spy_curl()
         self.install("--dir", (self.tmp / "d").as_posix())
         self.assertNotIn("--proto", log.read_text())
 
 
-@unittest.skipIf(os.name == "nt", "signals as in POSIX")
+@needs_posix
 class TestInterrupt(InstallCase):
-    def test_ctrl_c_removes_the_temporary_folder(self):
-        # The metadata never comes: curl waits on a program that sleeps.
-        self.write_tool("curl", 'sleep 30\nexit 7')
+    def interrupt_when(self, ready, *args):
+        """Start the script, send it a Ctrl-C when `ready()` is true, and return it when it has ended."""
         process = subprocess.Popen(
-            [SH, SCRIPT.as_posix(), "--dir", (self.tmp / "d").as_posix()],
+            [SH, SCRIPT.as_posix(), *args],
             env=self.env(),
             cwd=self.tmp,
             stdout=subprocess.PIPE,
@@ -392,14 +567,37 @@ class TestInterrupt(InstallCase):
             start_new_session=True,
         )
         deadline = time.monotonic() + 10
-        while not self.leftovers() and time.monotonic() < deadline:
+        while not ready() and time.monotonic() < deadline:
             time.sleep(0.05)
-        self.assertNotEqual(self.leftovers(), [], "the script made no temporary folder")
+        self.assertTrue(ready(), "the script did not get where the test wanted it")
         os.killpg(process.pid, signal.SIGINT)
         process.communicate(timeout=20)
         self.assertNotEqual(process.returncode, 0)
+
+    def test_ctrl_c_removes_the_temporary_folder(self):
+        # The metadata never comes: curl waits on a program that sleeps.
+        self.write_tool("curl", "sleep 30\nexit 7")
+        self.interrupt_when(lambda: self.leftovers(), "--dir", (self.tmp / "d").as_posix())
         self.assertEqual(self.leftovers(), [])
         self.assertFalse((self.tmp / "d").exists())
+
+    def test_ctrl_c_removes_the_file_that_is_staged_next_to_the_old_one(self):
+        # The new binary is in the folder, checked, and its `version` never ends.
+        self.bucket.publish(content=b"#!/bin/sh\nsleep 30\n")
+        target = self.tmp / "d"
+        target.mkdir()
+        (target / "toque").write_bytes(b"old")
+        self.interrupt_when(lambda: len(list(target.iterdir())) == 2, "--dir", target.as_posix())
+        self.assertEqual(sorted(p.name for p in target.iterdir()), ["toque"])
+        self.assertEqual((target / "toque").read_bytes(), b"old")
+        self.assertEqual(self.leftovers(), [])
+
+    def test_ctrl_c_removes_the_folder_that_was_made_for_the_staged_file(self):
+        self.bucket.publish(content=b"#!/bin/sh\nsleep 30\n")
+        target = self.tmp / "new" / "d"
+        self.interrupt_when(lambda: target.is_dir() and any(target.iterdir()), "--dir", target.as_posix())
+        self.assertFalse((self.tmp / "new").exists())
+        self.assertEqual(self.leftovers(), [])
 
 
 if __name__ == "__main__":

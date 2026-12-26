@@ -15,9 +15,11 @@ export LC_ALL
 
 DEFAULT_URL=https://storage.googleapis.com/prod-el-toque-public-assets/cli
 
+NL="
+"
 tmp=
 staged=
-made_dir=
+made_dirs=
 dir=
 ok=
 
@@ -38,13 +40,9 @@ cleanup() {
   [ -n "$tmp" ] && rm -rf "$tmp"
   [ -n "$ok" ] && return
   [ -n "$staged" ] && rm -f "$staged"
-  # The folders that this run made, from the deepest up. rmdir only removes an empty one.
-  if [ -n "$made_dir" ]; then
-    d=$dir
-    while rmdir "$d" 2>/dev/null && [ "$d" != "$made_dir" ]; do
-      d=$(dirname "$d")
-    done
-  fi
+  # The folders that this run made, the deepest first, also when mkdir made only some of them. rmdir only removes an
+  # empty one.
+  printf '%s' "$made_dirs" | while IFS= read -r d; do rmdir "$d" 2>/dev/null; done
 }
 trap cleanup EXIT
 trap 'exit 129' HUP
@@ -84,9 +82,9 @@ esac
 
 command -v curl >/dev/null 2>&1 || die "curl is needed to download toque, and it is not installed. Install it and run this again."
 if command -v sha256sum >/dev/null 2>&1; then
-  sha256() { sha256sum "$1" | cut -d ' ' -f 1; }
+  sha256() { sha256sum <"$1" | cut -d ' ' -f 1; }
 elif command -v shasum >/dev/null 2>&1; then
-  sha256() { shasum -a 256 "$1" | cut -d ' ' -f 1; }
+  sha256() { shasum -a 256 <"$1" | cut -d ' ' -f 1; }
 else
   die "sha256sum or shasum is needed to check the download, and neither is installed."
 fi
@@ -110,6 +108,8 @@ fi
 platform=$os-$arch
 installed=toque
 [ "$os" = windows ] && installed=toque.exe
+# mv would put the binary inside a folder, or inside the one that a link leads to, and call that an install.
+[ ! -d "$dir/$installed" ] || die "$dir/$installed is a folder, so toque cannot go there. Remove it or choose another folder with --dir."
 
 tmp=$(mktemp -d "${TMPDIR:-/tmp}/toque-install.XXXXXX") || die "Could not make a temporary folder in ${TMPDIR:-/tmp}."
 
@@ -134,12 +134,12 @@ is_safe() {
 fetch "$base/latest/metadata.json" "$tmp/metadata.json" ||
   die "Could not download $base/latest/metadata.json ($reason). Check your connection and run this again."
 
-# The values of the metadata, one key to a line, in any order.
-json_value() { sed -n 's/^[[:space:]]*"'"$1"'"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$tmp/metadata.json" | head -n 1; }
+# The values of the metadata, one key to a line, in any order. The binaries are read only between "binaries" and its }.
+json_value() { sed -n 's/^[[:space:]]*"'"$1"'"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' | head -n 1; }
 
-version=$(json_value version)
+version=$(json_value version <"$tmp/metadata.json")
 is_safe "$version" || die "The version in the metadata is empty or has characters that it should not: '$version'. Nothing was installed."
-name=$(json_value "$platform")
+name=$(sed -n '/"binaries"[[:space:]]*:/,/}/p' "$tmp/metadata.json" | json_value "$platform")
 [ -n "$name" ] || die "Version $version has no binary for $platform. Nothing was installed."
 is_safe "$name" || die "The binary name in the metadata is not a plain file name: '$name'. Nothing was installed."
 
@@ -152,7 +152,7 @@ if ! fetch "$files/SHA256SUMS" "$tmp/SHA256SUMS"; then
 fi
 
 expected=
-while read -r sum file; do
+while read -r sum file || [ -n "$sum" ]; do
   file=${file#\*}
   file=${file%"$(printf '\r')"}
   if [ "$file" = "$name" ]; then
@@ -176,10 +176,17 @@ fi
 # one step, so that an old toque is never replaced by half a file or by one that does not run.
 top=$dir
 while [ ! -d "$top" ]; do
-  made_dir=$top
-  top=$(dirname "$top")
+  parent=$(dirname "$top")
+  if [ "$parent" = "$top" ]; then
+    made_dirs=
+    die "The folder $dir cannot be made, because $top is not there. Choose another with --dir."
+  fi
+  made_dirs=$made_dirs$top$NL
+  top=$parent
 done
 mkdir -p "$dir" || die "Could not make the folder $dir. Choose another with --dir."
+# Its full name, so that it is compared well with the PATH and named well to the user.
+dir=$(cd "$dir" && pwd) || die "Could not enter the folder $dir. Choose another with --dir."
 staged=$dir/.toque-new.$$
 [ "$os" = windows ] && staged=$staged.exe
 if ! { cp "$tmp/$name" "$staged" && chmod 755 "$staged"; }; then
@@ -194,12 +201,25 @@ ok=1
 say "Installed toque $version in $dir/$installed"
 say "$first_line"
 
+# Is the folder one of those in the PATH? Each one is compared by its full name.
+in_path() (
+  IFS=:
+  set -f
+  for entry in $PATH; do
+    [ -n "$entry" ] || continue
+    [ "$(cd -- "$entry" 2>/dev/null && pwd)" = "$dir" ] && return 0
+  done
+  return 1
+)
+in_path || say "Add $dir to your PATH to run it as toque."
+
+# A toque that comes first in the PATH and is not this one. Only a cmp that says "differ" (1) counts: no cmp, or one that
+# fails, says nothing.
 found=$(command -v toque 2>/dev/null)
-case ":$PATH:" in
-  *":$dir:"*) ;;
-  *) say "Add $dir to your PATH to run it as toque." ;;
-esac
-if [ -n "$found" ] && ! cmp -s "$found" "$dir/$installed" 2>/dev/null; then
-  say "Another toque, $found, comes first in your PATH, so that is the one that runs. Remove it, or put $dir before it."
+if [ -n "$found" ] && [ "$found" != "$dir/$installed" ]; then
+  cmp -s "$found" "$dir/$installed" 2>/dev/null
+  if [ $? -eq 1 ]; then
+    say "Another toque, $found, comes first in your PATH, so that is the one that runs. Remove it, or put $dir before it."
+  fi
 fi
 exit 0
