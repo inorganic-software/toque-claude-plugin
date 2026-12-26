@@ -26,7 +26,7 @@ FAKE_API = ROOT / "tests/fake_api.py"
 
 # What the script and the fake `toque` may use. Each one is a small wrapper in the PATH of a run, so that the run finds
 # these and nothing else: not the `toque` of this machine.
-TOOLS = ["cat", "cp", "date", "mkdir", "mktemp", "rm", "rmdir", "sed", "sleep", "tail", "tee", "touch", "tr"]
+TOOLS = ["cat", "cp", "date", "grep", "mkdir", "mktemp", "rm", "rmdir", "sed", "sleep", "tail", "tee", "touch", "tr"]
 
 # Git's sh.exe, which is what CI uses on Windows, puts its own tools first in the PATH, so a test cannot replace one.
 needs_posix = unittest.skipIf(os.name == "nt", "Windows has no such signals, modes or limits")
@@ -85,9 +85,10 @@ class SendCase(unittest.TestCase):
         path.write_bytes(f"#!/bin/sh\n{body}\n".encode())
         path.chmod(0o755)
 
-    def toque(self, body: str):
+    def toque(self, body: str, version: str = "toque version 0.6.1"):
         """A `toque` that writes down its arguments and the `sent.txt` of the moment, and then does `body`."""
         self.write_tool("toque", "\n".join([
+            f"if [ \"$1\" = version ]; then echo '{version}'; echo 'Build date: 2026-12-26'; exit; fi",
             f'printf "%s|" "$@" >>"{self.log.as_posix()}"',
             f'echo >>"{self.log.as_posix()}"',
             f'cp "${{4%/*}}/sent.txt" "{self.at_the_call.as_posix()}"',
@@ -633,6 +634,30 @@ class TestChecksBefore(SendCase):
     def test_without_toque_it_says_so_before_it_marks(self):
         (self.bin / "toque").unlink()
         self.refuses_without_a_mark(says="toque")
+
+    def test_an_old_toque_does_not_send(self):
+        # 0.5.1 says this too when the connection is cut after the request, and the campaign may be running.
+        cut = 'Error: failed to create bulk SMS job: request failed: Post "https://x.invalid/v1/toque/sms/bulk": EOF'
+        for version in ("0.5.1", "v0.5.1", "0.6.0", "0.6", "0.1.10", "0.0.61"):
+            with self.subTest(version):
+                self.toque(fails_with(cut), version=f"toque version {version}")
+                self.refuses_without_a_mark(says=f"This toque is {version}")
+                self.refuses_without_a_mark(self.campaign, "--again", says="/toque:setup")
+
+    def test_a_toque_that_does_not_say_a_version_does_not_send(self):
+        for says in ("", "toque version", "0.6.1", "toque version latest", "toque version developer",
+                     "toque version 0.6.1-rc1", "toque version 0.6.1 or so", "toque version 1.2", "toque version 0.6.x",
+                     "toque version 1.2.3.4", "A new toque version 0.7.0"):  # fmt: skip
+            with self.subTest(says):
+                self.toque(SENDS, version=says)
+                self.refuses_without_a_mark(says="has to be 0.6.1 or later")
+
+    def test_a_toque_of_a_later_version_or_built_here_sends(self):
+        for version in ("0.6.1", "v0.6.1", "0.6.10", "0.7.0", "0.10.0", "1.0.0", "10.0.12", "dev", "dev-1a6473a"):
+            with self.subTest(version):
+                self.toque(SENDS, version=f"toque version {version}")
+                self.assertEqual(self.send().returncode, 0)
+                (self.campaign / "sent.txt").unlink()
 
     def test_a_folder_that_is_not_there_is_refused(self):
         self.assertIn("nowhere", self.refuses("nowhere"))

@@ -165,6 +165,11 @@ mark() {
 
 [ -n "${TOQUE_API_KEY:-}" ] || die "TOQUE_API_KEY is not set, and toque needs it. Nothing was sent."
 command -v toque >/dev/null 2>&1 || die "toque is not installed, or it is not in the PATH. Nothing was sent."
+# An older toque says that no campaign was made also when it cannot know it. A `dev` is one that somebody built.
+version=$(toque version 2>/dev/null | sed -n '1s/^toque version //p')
+printf '%s\n' "$version" |
+  grep -Eqx 'v?0\.6\.[1-9][0-9]*|v?0\.([7-9]|[1-9][0-9]+)\.[0-9]+|v?[1-9][0-9]*\.[0-9]+\.[0-9]+|dev(-.+)?' ||
+  die "This toque is ${version:-of an unknown version}, and to send it has to be 0.6.1 or later. Nothing was sent. Run /toque:setup to update it."
 real=$(cd -- "$dir" 2>/dev/null && pwd -P) && [ -r "$dir" ] ||
   die "$dir is not a folder that can be read. Nothing was sent."
 # The people of a part are also in the list of the folder above it.
