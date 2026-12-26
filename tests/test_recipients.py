@@ -990,10 +990,35 @@ class InspectTest(RecipientsTest):
                 self.assert_no_secret(out)
                 self.assertNotIn("oz", out)
 
+    def test_every_vowel_can_be_a_broken_accent(self):
+        def garbled(name):
+            """UTF-8 read as Windows-1252, where a few bytes have no character and stay as they are."""
+            return "".join(bytes([byte]).decode("cp1252", "ignore") or chr(byte) for byte in name.encode("utf-8"))
+
+        def notes(names):
+            rows = [["telefono", "nombre"], *[["600000001", name] for name in names]]
+            code, out, _ = self.inspect(self.write("a.xlsx", workbook({"Hoja1": text_rows(*rows)})))
+            self.assertEqual(code, 0)
+            for name in names:
+                self.assertNotIn(name, out)
+            return self.notes(out)
+
+        for name in (
+            "García", "Raúl", "Adrián", "Inés", "León", "Peña", "Agüero", "Nàstic", "JOSÉ", "JESÚS", "GARCÍA", "Álvaro",
+            "Úrsula",
+        ):
+            with self.subTest(name):
+                self.assertIn('1 value, in "nombre", may have broken accents, in row 2', notes([garbled(name)]))
+        # A hyphen that nobody sees is not one of the good ones, because it is half of a broken letter.
+        self.assertIn("1 value", notes(["Garc\xadia"]))
+        names = [garbled(name) for name in ("García Díaz", "Muñoz", "Díaz", "Jesús", "Martínez")]
+        self.assertIn("5 values", notes([*names, "Zulema"]))
+        self.assertIn("rows 2, 3, 4, 5 and 6:", notes([*names, "Zulema"]))
+
     def test_these_accents_are_not_broken(self):
         values = [
             "Muñoz", "Col·legi", "O’Donnell", "D´Angelo", "Jean\u2010Luc", "Jean\u2011Luc", "Mun\u0303oz", "Mª José",
-            "1º izq.", "12 € al mes", "«Casa»", "Ana\xa0María", "Gran\u202fVía", "Müller", "Łódź", "adiós… 😀",
+            "1º izq.", "12 € al mes", "«Casa»", "Ana\xa0María", "Gran\u202fVía", "Müller", "JOÃO", "Łódź", "adiós… 😀",
         ]
         rows = [["telefono", "nombre"], *[["600000001", value] for value in values]]
         _, out, _ = self.inspect(self.write("a.xlsx", workbook({"Hoja1": text_rows(*rows)})))

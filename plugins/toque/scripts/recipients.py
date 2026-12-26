@@ -908,13 +908,16 @@ def _columns_text(headers: list[str], columns: Iterable[int]) -> str:
 
 # What is between two letters when an accent has been read in the wrong encoding, as in `MuÃ±oz` or `Mu¤oz`.
 _BETWEEN_LETTERS = re.compile(r"(?<=[^\W\d_])[^\x00-\x7f]+(?=[^\W\d_])")
-_GOOD_BETWEEN_LETTERS = "·´’\u2010\u2011\xad\xa0\u202f"  # Col·legi, O’Donnell, the hyphens and no-break spaces
+_GOOD_BETWEEN_LETTERS = "·´’\u2010\u2011\xa0\u202f"  # Col·legi, O’Donnell, the hyphens and no-break spaces
+# The two bytes of an accent in UTF-8, read one by one in Windows-1252. The second one can be a letter, as in `RaÃºl`,
+# or have nothing to see, as with the `í` of `García`.
+_TWO_BYTES = re.compile(r"[ÃÂ][\x80-\xbf€‚ƒ„…†‡ˆ‰Š‹ŒŽ‘’“”•–—˜™š›œžŸ]")
 
 
 def _may_be_garbled(value: str) -> bool:
     if value.isascii():
         return False
-    return "\ufffd" in value or any(
+    return "\ufffd" in value or _TWO_BYTES.search(value) is not None or any(
         not (char.isalpha() or unicodedata.combining(char) or char in _GOOD_BETWEEN_LETTERS)
         for between in _BETWEEN_LETTERS.findall(value)
         for char in between
