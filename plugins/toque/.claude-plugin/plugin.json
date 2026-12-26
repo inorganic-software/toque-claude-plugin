@@ -1,0 +1,10 @@
+{
+  "name": "toque",
+  "version": "0.1.0",
+  "description": "Integrate toque.cc, the SMS platform for Spain, and launch SMS campaigns from Claude Code.",
+  "author": { "name": "Inorganic", "url": "https://toque.cc" },
+  "homepage": "https://toque.cc",
+  "repository": "https://github.com/inorganic-software/toque-claude-plugin",
+  "license": "MIT",
+  "keywords": ["sms", "toque", "campaigns", "spain"]
+}

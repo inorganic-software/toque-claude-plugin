@@ -1,0 +1,8 @@
+{
+  "name": "inorganic",
+  "owner": { "name": "Inorganic", "url": "https://github.com/inorganic-software" },
+  "description": "Claude Code plugins by Inorganic, the makers of toque.cc.",
+  "plugins": [
+    { "name": "toque", "source": "./plugins/toque", "description": "Integrate toque.cc, the SMS platform for Spain, and launch SMS campaigns from Claude Code." }
+  ]
+}
