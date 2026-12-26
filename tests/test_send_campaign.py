@@ -31,6 +31,9 @@ TOOLS = ["cat", "cp", "date", "grep", "mkdir", "mktemp", "rm", "rmdir", "sed", "
 # Git's sh.exe, which is what CI uses on Windows, puts its own tools first in the PATH, so a test cannot replace one.
 needs_posix = unittest.skipIf(os.name == "nt", "Windows has no such signals, modes or limits")
 
+# Seconds for what always comes, also on a machine that is very busy.
+LONG = 120
+
 JOB = "sms-bulk-4fe6a6274e99cf30-2e11b540"
 UPLOAD = "3f9a1c0e5b7d42688a1f0c9e7b5d3a21"
 DASHBOARD = "https://toque.cc/dashboard/bulksms"
@@ -293,12 +296,15 @@ class TestSends(SendCase):
                 (self.campaign / "sent.txt").unlink()
 
     @needs_posix
-    def test_the_end_is_marked_when_nobody_reads_it(self):
+    def test_a_reader_that_goes_away_does_not_lose_the_job(self):
         # As in `send-campaign.sh DIR | head -1`.
-        self.write_tool("tee", f'exec "{shutil.which("tee")}" "$@" >/dev/null')
+        go_on = self.tmp / "go-on"
+        self.toque(f"echo Working\n{until(go_on)}\n{SENDS}")
         process = self.start(self.campaign)
+        self.assertEqual(process.stdout.readline(), b"Working\n")
         process.stdout.close()
-        self.assertEqual(process.wait(timeout=20), 0)
+        go_on.touch()
+        self.assertEqual(process.wait(timeout=LONG), 0)
         self.assertEqual(self.steps(), ["sending", f"sent {JOB}"])
         self.assert_clean()
 

@@ -33,7 +33,7 @@ made=
 locked=
 locked_above=
 
-say() { printf '%s\n' "$*"; }
+say() { printf '%s\n' "$*" 2>/dev/null; } # nobody may be there to read it
 die() {
   printf 'Error: %s\n' "$*" >&2
   exit 1
@@ -222,8 +222,9 @@ else
   set -- --csv "$dir/recipients.csv"
 fi
 # What toque says is shown as it comes and kept, to know how it ended. From here on, a signal may end toque and not this
-# script, which has to mark that end.
-trap : HUP INT PIPE TERM
+# script, which has to mark that end. When nobody reads the output any more, not even toque ends.
+trap : HUP INT TERM
+trap '' PIPE
 {
   toque sms send --template "$dir/message.txt" "$@" 2>&1
   say $? >"$tmp/code"
