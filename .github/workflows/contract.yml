@@ -75,7 +75,8 @@ jobs:
         run: |
           set -eu
           # What went wrong decides the title: there is at most one open issue of each kind.
-          if [ "$RESULT" = cancelled ]; then
+          # A status that the check gave is what it found, even if the job was cancelled after it.
+          if [ "$RESULT" = cancelled ] && [ "$STATUS" != 1 ] && [ "$STATUS" != 2 ]; then
             kind=cancelled
           else
             kind=$STATUS
