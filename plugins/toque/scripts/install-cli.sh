@@ -108,8 +108,14 @@ fi
 platform=$os-$arch
 installed=toque
 [ "$os" = windows ] && installed=toque.exe
+# A .. after a folder that is not there would be checked here as one folder and made below as another.
+if [ ! -d "$dir" ]; then
+  case /$dir/ in
+    */../*) die "The folder $dir is not there and has .. in its name. Give its full name with --dir." ;;
+  esac
+fi
 # mv would put the binary inside a folder, or inside the one that a link leads to, and call that an install.
-[ ! -d "$dir/$installed" ] || die "$dir/$installed is a folder, so toque cannot go there. Remove it or choose another folder with --dir."
+[ ! -d "$dir/$installed" ] || die "$dir/$installed is a folder, so toque cannot go there. Choose another folder with --dir."
 
 tmp=$(mktemp -d "${TMPDIR:-/tmp}/toque-install.XXXXXX") || die "Could not make a temporary folder in ${TMPDIR:-/tmp}."
 
@@ -186,7 +192,8 @@ while [ ! -d "$top" ]; do
 done
 mkdir -p "$dir" || die "Could not make the folder $dir. Choose another with --dir."
 # Its full name, so that it is compared well with the PATH and named well to the user.
-dir=$(cd "$dir" && pwd) || die "Could not enter the folder $dir. Choose another with --dir."
+full=$(cd "$dir" && pwd) || die "Could not enter the folder $dir. Choose another with --dir."
+dir=$full
 staged=$dir/.toque-new.$$
 [ "$os" = windows ] && staged=$staged.exe
 if ! { cp "$tmp/$name" "$staged" && chmod 755 "$staged"; }; then

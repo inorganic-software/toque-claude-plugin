@@ -100,6 +100,8 @@ class InstallCase(unittest.TestCase):
         self.bin = self.tmp / "bin"
         self.bin.mkdir()
         self.platform("Linux", "x86_64")
+        if os.name == "nt":
+            return  # Git's own tools are first in the PATH there, and Python's PATH may not have them
         for tool in TOOLS:
             self.assertTrue(self.wrap(tool), f"{tool} is not here, and the script needs it")
         self.assertTrue(any([self.wrap(tool) for tool in CHECKSUM_TOOLS]), "neither sha256sum nor shasum is here")
@@ -116,7 +118,7 @@ class InstallCase(unittest.TestCase):
 
     def write_tool(self, name: str, body: str):
         path = self.bin / name
-        path.write_text(f"#!/bin/sh\n{body}\n", newline="\n")
+        path.write_bytes(f"#!/bin/sh\n{body}\n".encode())
         path.chmod(0o755)
 
     def platform(self, system: str, machine: str):
@@ -477,6 +479,8 @@ class TestRefuses(InstallCase):
                 self.assertEqual(result.returncode, 1, result.stdout)
                 self.assertEqual(result.stdout, "")
                 self.assertIn("is a folder", result.stderr)
+                self.assertIn("Choose another folder with --dir", result.stderr)
+                self.assertNotIn("Remove", result.stderr)  # the folder may be the user's own work
                 self.assertEqual(list((target / name).iterdir()), [])
                 (target / name).rmdir()
         if os.name == "nt":
@@ -514,6 +518,39 @@ class TestRefuses(InstallCase):
         self.assertEqual(result.returncode, 1)
         self.assertIn("Could not make the folder", result.stderr)
         self.assertFalse((self.tmp / "new").exists())
+
+    def test_a_folder_with_dotdot_after_one_that_is_not_there_is_refused(self):
+        # It would be checked as one folder and made as another.
+        self.bucket.publish()
+        (self.tmp / "projects" / "toque").mkdir(parents=True)
+        (self.tmp / "empty").mkdir()
+        for dir_name in ["missing/../projects", "missing/../empty"]:
+            with self.subTest(dir=dir_name):
+                result = self.install("--dir", f"{self.tmp.as_posix()}/{dir_name}")
+                self.assertEqual(result.returncode, 1, result.stdout)
+                self.assertEqual(result.stdout, "")
+                self.assertIn("..", result.stderr)
+                self.assertEqual(self.leftovers(), [])
+        self.assertEqual(list((self.tmp / "projects" / "toque").iterdir()), [])
+        self.assertTrue((self.tmp / "empty").is_dir())
+
+    def test_a_dotdot_in_a_folder_that_is_there_is_resolved(self):
+        self.bucket.publish(content=fake_binary(exit_code=1))
+        (self.tmp / "empty").mkdir()
+        (self.tmp / "other").mkdir()
+        result = self.install("--dir", f"{self.tmp.as_posix()}/other/../empty")
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("does not run", result.stderr)
+        self.assertTrue((self.tmp / "empty").is_dir())
+
+    @needs_posix
+    def test_a_folder_that_cannot_be_entered_is_named(self):
+        self.bucket.publish()
+        self.write_tool("mkdir", "exit 0")  # says it made it
+        target = self.tmp / "ghost"
+        result = self.install("--dir", target.as_posix())
+        self.assertEqual(result.returncode, 1)
+        self.assertIn(f"Could not enter the folder {target.as_posix()}.", result.stderr)
 
     def test_wrong_options_say_how_to_call_it(self):
         for args in (["--nope"], ["--dir"], ["--dir", ""], ["extra"]):
