@@ -1456,6 +1456,21 @@ class BuildTest(CampaignTest):
         self.assertIn("1 accepted + 2 rejected + 0 skipped = 3 ", out)
         self.assertEqual(self.table("rejected.csv"), [["row", "reason"], ["3", "empty"], ["4", "empty"]])
 
+    def test_a_value_that_no_message_can_have_is_rejected(self):
+        people = [
+            {"movil": "600000001", "nota": "ñ" * 1600, "otra": ""},
+            {"movil": "600000002", "nota": "x" * 1601, "otra": ""},
+            {"movil": "600000003", "nota": "", "otra": "x" * 200_000},
+            {"movil": "x" * 1601, "nota": "x" * 1601, "otra": ""},
+        ]
+        out = self.build("a.json", json.dumps(people), "--phone", "movil", "--column", "nota")
+        self.assertEqual([row[0] for row in self.table()], ["phone", "600000001", "600000003"])
+        self.assertEqual(
+            self.table("rejected.csv"), [["row", "reason"], ["2", "value_too_long"], ["4", "not_a_spanish_mobile"]]
+        )
+        self.assertIn("value_too_long: 1, row 2", out)
+        self.assertIn("2 accepted + 2 rejected + 0 skipped = 4 ", out)
+
     def test_all_rejected_is_an_error(self):
         self.build("a.csv", "movil\n600000001\n", "--phone", "movil")
         err = self.refuses_to_build("b.csv", "movil;nombre\n910000001;Eva\n;Ana\n", "--phone", "movil")
@@ -1795,6 +1810,7 @@ class SplitTest(CampaignTest):
     def test_split_refuses_what_it_cannot_cut(self):
         self.list_of(10)
         self.split("--max-bytes", 200)
+        self.assertIn("204800", self.refuses_to_split("--max-bytes", 204_801))
         err = self.refuses_to_split("--max-bytes", 30)
         self.assertIn("row 1 of recipients.csv", err)
         self.assert_no_secret(err)

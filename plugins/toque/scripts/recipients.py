@@ -36,6 +36,8 @@ MAX_BYTES = 200_000_000
 MAX_CELLS = 20_000_000
 # What the API takes of a `recipients.csv` that goes in a request.
 MAX_REQUEST_BYTES = 204_800
+# The most characters that a message can have.
+MAX_MESSAGE_CHARS = 1_600
 
 
 class SourceError(Exception):
@@ -918,16 +920,19 @@ class Selection(NamedTuple):
 def _select_rows(table: Table, columns: list[Column], skip_hidden: bool) -> Selection:
     selection = Selection([], [], [])
     for number, cells in table.rows:
-        phone, *values = (cells[column.source] for column in columns)
-        mobile = normalize_phone(phone)
         if skip_hidden and number in table.hidden:
             selection.skipped.append(number)
-        elif mobile:
-            # The API reads a line break of Windows as `\n`, and not every version of `csv` puts quotes around a `\r`.
-            values = [value.replace("\r\n", "\n").replace("\r", "\n") for value in values]
-            selection.accepted.append((number, [mobile, *values]))
+            continue
+        phone, *values = (cells[column.source] for column in columns)
+        # The API reads a line break of Windows as `\n`, and not every version of `csv` puts quotes around a `\r`.
+        values = [value.replace("\r\n", "\n").replace("\r", "\n") for value in values]
+        mobile = normalize_phone(phone)
+        if not mobile:
+            selection.rejected.append((number, _phone_rejection(phone)))
+        elif any(len(value) > MAX_MESSAGE_CHARS for value in values):
+            selection.rejected.append((number, "value_too_long"))
         else:
-            selection.rejected.append((number, _rejection(phone)))
+            selection.accepted.append((number, [mobile, *values]))
     odd = [number for number, values in selection.accepted if any(map(_NOT_TEXT.search, values))]
     if odd:
         raise SourceError(
@@ -936,7 +941,7 @@ def _select_rows(table: Table, columns: list[Column], skip_hidden: bool) -> Sele
     return selection
 
 
-def _rejection(phone: str) -> str:
+def _phone_rejection(phone: str) -> str:
     if not phone.strip():
         return "empty"
     return "rounded_by_a_spreadsheet" if _ROUNDED.fullmatch(phone) else "not_a_spanish_mobile"
@@ -1500,6 +1505,8 @@ def _refuse_own_file(source: Path, folder: Path) -> None:
 
 
 def _run_split(args: argparse.Namespace) -> list[str]:
+    if args.max_bytes > MAX_REQUEST_BYTES:
+        raise SourceError(f"--max-bytes can be {MAX_REQUEST_BYTES} at most: the API takes no more in a request")
     with _alone_in(args.folder) as lock:
         size = len(_read_bytes(args.folder / _RECIPIENTS))
         fits = size <= args.max_bytes
