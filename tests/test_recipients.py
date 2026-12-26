@@ -369,6 +369,30 @@ REFUSED = {
     "no header row, with no phone": ("a.csv", "Zulema,\nEva,600000001\n", "names of its columns"),
     "no header row, with an e-mail": ("a.csv", "Zulema;zulema@example.com\nEva;-\n", "names of its columns"),
     "no header row, with an identity number": ("a.csv", "Zulema;12345678Z\nEva;87654321X\n", "names of its columns"),
+    "no header row, with a birth date": (
+        "a.csv", "Zulema;Quintanilla;15/01/1980;no tiene\nEva;Gil;01/02/1981;600000001\n", "names of its columns"
+    ),
+    "no header row, with landlines": ("a.csv", "Zulema;91000000\nEva;910000002\n", "names of its columns"),
+    "no header row, with an amount": ("a.csv", "Zulema;8264,19\nEva;3,00\n", "names of its columns"),
+    "a title above the headers": (
+        "a.csv", "Zulema Quintanilla\ntelefono;nombre;zona\n600000001;Zulema;Norte\n", "looks like a title"
+    ),
+    "a title above the headers, in a workbook": (
+        "a.xlsx",
+        workbook({"Hoja1": text_rows(["Zulema"], ["", "telefono", "nombre", "zona"], ["", "600000001", "Eva", "Sur"])}),
+        "looks like a title",
+    ),
+    "one object with a key for each customer, in a list": (
+        "a.json", '[{"Zulema": "600000001", "Quintanilla": 600000002, "Eva": "600000003"}]', "one object"
+    ),
+    "one object with a key for each customer, in a line": (
+        "a.jsonl", '{"Zulema": "600000001", "Quintanilla": "+34 600 00 00 02"}', "one object"
+    ),
+    "an object with the same key twice": (
+        "a.json",
+        '[{"telefono": "600000002"}, {"telefono": "600000001", "Zulema": "xq7391", "Zulema": "xq7391"}]',
+        "object 2",
+    ),
     "a phone as a key": ("a.json", '[{"600000001": "Zulema"}, {"600000001": "Eva"}]', "names of its columns"),
     "no key": ("a.json", '[{"": "600000001"}, {"": "600000002"}]', "names of its columns"),
 }
@@ -440,6 +464,35 @@ class JsonTest(RecipientsTest):
 
     def test_a_csv_with_brackets_in_its_header_is_no_json(self):
         self.assertEqual(self.read("a.csv", "[telefono],[nombre]\n600000001,Ana\n").headers, ["[telefono]", "[nombre]"])
+
+
+class HeadersTest(RecipientsTest):
+    def test_a_header_that_is_a_value_is_refused(self):
+        for value in (
+            "15/01/1980", "15-1-80", "1980-01-15", "1980-01-15T09:30:00", "15/01/1980 9:30", "15.01.1980", "15-ene-1980",
+            "15 de enero de 1980", "8264,19", "8.264,19", "8264.19", "8264 €", "12 euros", "€ 12", "25 %", "123456",
+            "91000000", "91 000 00", "910000001", "12345678Z", "X1234567L", "zulema@example.com", "6,00E+08",
+        ):
+            with self.subTest(value):
+                message = self.refused("a.csv", f'nombre;"{value}"\nEva;x\n')
+                self.assertIn("column 2", message)
+                self.assertNotIn(value, message)
+
+    def test_a_header_with_numbers_is_not_a_value(self):
+        for header in (
+            "2024", "28013", "1", "curso 2024-2025", "2024-2025", "2024/25", "01/2027", "enero 2027", "ventas 15/01/2027",
+            "saldo a 15 de enero", "importe (€)", "%", "zona 12", "movil 2",
+        ):
+            with self.subTest(header):
+                self.assertEqual(self.read("a.csv", f'nombre;"{header}"\nEva;x\n').headers, ["nombre", header])
+
+    def test_half_of_the_headers_is_no_title(self):
+        rows = text_rows(["telefono", "nombre"], ["600000001", "Eva", "x", "y"])
+        self.assertEqual(self.read("a.xlsx", workbook({"Hoja1": rows})).headers, ["telefono", "nombre", "", ""])
+
+    def test_one_object_with_one_mobile_is_a_customer(self):
+        self.assertEqual(self.read("a.json", '[{"telefono": 600000001, "fijo": 910000001}]').rows,
+                         [(1, ["600000001", "910000001"])])
 
 
 class NamesTest(unittest.TestCase):

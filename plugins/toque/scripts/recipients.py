@@ -97,13 +97,25 @@ def _one_line(text: str) -> str:
     return " ".join(unicodedata.normalize("NFC", shown).split())
 
 
-# What is in a customer's row and in no header.
+# What is in a customer's row and in no header. A year or the number of a zone is a good header.
 _CUSTOMER_VALUE = re.compile(
     r"""
       (?:[0-9]\D*){9}                   # a phone or an account
     | \S@\S                             # an e-mail
-    | ^[XYZ]?[0-9]{7,8}-?[A-Z]$         # a DNI or a NIE
-    | ^[0-9]+(?:[.,][0-9]+)?E\+[0-9]+$  # a number that a spreadsheet has rounded
+    | ^(?:
+        [XYZ]?[0-9]{7,8}-?[A-Z]         # a DNI or a NIE
+      | [0-9](?:\s?[0-9]){5,}           # a bare number
+      | [-+]?[0-9]+(?:[.,][0-9]+)+      # an amount
+      | [-+]?[0-9][0-9.,\s]*(?:€|\$|£|%|eur|euros?|usd)
+      | (?:€|\$|£|eur|usd)\s*[-+]?[0-9][0-9.,\s]*
+      | [0-9]+(?:[.,][0-9]+)?E\+[0-9]+  # a number that a spreadsheet has rounded
+      | (?:                             # a date, and maybe a time
+          [0-9]{1,2}([/.-])[0-9]{1,2}\1(?:[0-9]{4}|[0-9]{2})
+        | [0-9]{4}([/.-])[0-9]{1,2}\2[0-9]{1,2}
+        | [0-9]{1,2}[\s/.-]+(?:de\s+)?(?:ene|feb|mar|abr|may|jun|jul|ago|sep|oct|nov|dic)[a-z]*[\s/.-]+
+          (?:del?\s+)?(?:[0-9]{4}|[0-9]{2})
+        )(?:[T\s]+[0-9]{1,2}:[0-9]{2}.*)?
+      )$
     """,
     re.VERBOSE | re.IGNORECASE,
 )
@@ -163,8 +175,15 @@ def _table(
         raise SourceError(f"{where} is too big: {len(rows)} rows by {width} columns. Leave only the columns you need")
     headers = headers[:width] + [""] * (width - len(headers))
     rows = [(number, cells[:width] + [""] * (width - len(cells))) for number, cells in rows]
+    named = sum(bool(header) for header in headers)
+    used = sum(bool(header) or any(cells[column].strip() for _, cells in rows) for column, header in enumerate(headers))
+    if used > 1 and named * 2 < used:
+        raise SourceError(
+            f"the first row looks like a title: it has a value in {named} of the {used} columns. Leave the names of the "
+            "columns in the first row, and nothing above them"
+        )
     for column, header in enumerate(headers):
-        # A first row with a phone that is missing or wrong is a customer too, and so is a title above the headers.
+        # A first row with a phone that is missing or wrong is a customer too.
         if not any(char.isalpha() for char in header) and _has_phones(_filled(rows, column)):
             raise _no_names(column)
     return Table(headers, rows, sheet, sheets)
@@ -281,8 +300,19 @@ def _number_text(stored: str) -> str:
     return re.sub(r"\.0+$", "", stored)
 
 
+class _RepeatedKey(dict):
+    """An object with the same key twice: one of the two values is lost."""
+
+
+def _json_object(pairs: list[tuple[str, object]]) -> dict:
+    item = dict(pairs)
+    return item if len(item) == len(pairs) else _RepeatedKey(item)
+
+
 def _load_json(text: str) -> object:
-    return json.loads(text, parse_int=_number_text, parse_float=_number_text, parse_constant=str)
+    return json.loads(
+        text, parse_int=_number_text, parse_float=_number_text, parse_constant=str, object_pairs_hook=_json_object
+    )
 
 
 def _load_json_lines(text: str) -> list[object]:
@@ -321,6 +351,15 @@ def _read_json(text: str, suffix: str) -> tuple[list[str], list[tuple[int, list[
     if not text.strip():
         return [], []
     objects = _load_objects(text, suffix)
+    for number, item in enumerate(objects, 1):
+        if isinstance(item, _RepeatedKey):
+            raise SourceError(f"object {number} of the JSON has the same key twice: leave one of them")
+    # The keys of these are printed as the names of the columns, and here they may be the names of the customers.
+    if len(objects) == 1 and _count_mobiles([value for value in objects[0].values() if isinstance(value, str)]) > 1:
+        raise SourceError(
+            "the JSON has one object, with mobiles in more than one key: it needs an object for each customer, with the "
+            "names of the columns as keys"
+        )
     uses = Counter(key for item in objects for key in item)
     if len(objects) > 1 and uses and max(uses.values()) == 1:
         raise SourceError("no key is in two objects of the JSON: give all of them the same keys, one for each column")
