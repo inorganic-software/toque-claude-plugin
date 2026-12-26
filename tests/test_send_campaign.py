@@ -26,7 +26,7 @@ FAKE_API = ROOT / "tests/fake_api.py"
 
 # What the script and the fake `toque` may use. Each one is a small wrapper in the PATH of a run, so that the run finds
 # these and nothing else: not the `toque` of this machine.
-TOOLS = ["cat", "cp", "date", "grep", "mkdir", "mktemp", "rm", "rmdir", "sed", "sleep", "tail", "tee", "touch", "tr"]
+TOOLS = ["cat", "cp", "date", "grep", "mkdir", "mktemp", "rm", "rmdir", "sed", "sleep", "tail", "tee", "touch", "tr", "wc"]
 
 # Git's sh.exe, which is what CI uses on Windows, puts its own tools first in the PATH, so a test cannot replace one.
 needs_posix = unittest.skipIf(os.name == "nt", "Windows has no such signals, modes or limits")
@@ -47,6 +47,7 @@ echo 'Job ID: {JOB}'
 echo 'Status URL: /v1/toque/sms/bulk/{JOB}'"""
 REFUSED = "Error: failed to create bulk SMS job: API error (HTTP 400): Invalid Template"
 UNCONFIRMED = "Error: bulk SMS job not confirmed: EOF"
+WRONG_KEY = "Error: authentication failed - check your API key"
 
 
 def fails_with(*lines: str, code: int = 1) -> str:
@@ -248,20 +249,59 @@ class TestSends(SendCase):
             ("it ends well and names no job", "echo 'Bulk SMS job created successfully!'", ["successfully!"]),
             ("it ends well and the job is not one", "echo 'Job ID: 1234'", ["Job ID: 1234"]),
             ("it names a job and fails", f"{SENDS}\nexit 1", [f"Job ID: {JOB}"]),
+            ("a wrong key with another code", fails_with(WRONG_KEY, code=2), [WRONG_KEY]),
+            ("another error of the key", fails_with(f"{WRONG_KEY}?"), [f"{WRONG_KEY}?"]),
+            ("a missing program after a send", f"{SENDS}\nexit 127", [f"Job ID: {JOB}"]),
+            ("a missing program after an error", fails_with(UNCONFIRMED, code=127), [UNCONFIRMED]),
         ):
             with self.subTest(name):
+                (self.campaign / "sent.txt").unlink(missing_ok=True)
                 self.toque(body)
                 result = self.send()
                 self.assertEqual(result.returncode, 3, result.stdout + result.stderr)
                 self.assertEqual(self.steps(), ["sending", "not-confirmed"])
                 for text in shown:
                     self.assertIn(text, result.stdout)
+                own_error = any(text.startswith("Error: ") for text in shown)
+                self.assertEqual(result.stderr.startswith("The error above is from toque itself."), own_error)
                 self.assertIn("may be running", result.stderr)
                 self.assertIn("toque sms list", result.stderr)
                 self.assertIn("minute", result.stderr)
                 self.assertRegex(result.stderr, "--again .*everybody.* again")
                 self.assert_clean()
-                (self.campaign / "sent.txt").unlink()
+
+    def test_a_wrong_key_leaves_the_folder_open(self):
+        self.toque(f"echo 'Template: /uploads/message.txt'\necho 'CSV: /Uploads/recipients.csv'\n{fails_with(WRONG_KEY)}")
+        for sends in (1, 2):
+            result = self.send()
+            self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+            self.assertIn("Nothing was sent now", result.stderr)
+            self.assertEqual(self.steps(), ["sending", "failed"] * sends)
+
+    def test_a_wrong_key_after_an_upload_is_not_confirmed(self):
+        # toque repeats a request of an upload, and the campaign may be of the one before.
+        for args, uploading in (
+            (["--upload", UPLOAD], []),
+            ([], ["Uploading recipients.csv (300 KB)"]),
+            ([], ["The file is uploaded, and stays until 2026-12-27 10:00."]),
+        ):
+            with self.subTest(args, uploading=uploading):
+                (self.campaign / "sent.txt").unlink(missing_ok=True)
+                self.toque(fails_with(*uploading, WRONG_KEY))
+                result = self.send(self.campaign, *args)
+                self.assertEqual(result.returncode, 3, result.stdout + result.stderr)
+                self.assertEqual(self.steps(), ["sending", "not-confirmed"])
+
+    @needs_posix
+    def test_a_toque_that_cannot_be_run_leaves_the_folder_open(self):
+        for does, code in (("rm", 127), (f"{shutil.which('chmod')} a-x", 126)):
+            with self.subTest(code):
+                (self.campaign / "sent.txt").unlink(missing_ok=True)
+                self.write_tool("toque", f'echo "toque version 0.6.1"\n{does} "$0"')
+                result = self.send()
+                self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+                self.assertIn("toque", result.stdout)
+                self.assertEqual(self.steps(), ["sending", "failed"])
 
     def test_the_text_of_toque_is_shown_while_it_works(self):
         # Of a large file it says how to go on with its upload, and the run may be cut after that.
@@ -623,6 +663,18 @@ class TestChecksBefore(SendCase):
                     (self.campaign / name).write_bytes(content)
         (self.campaign / "message.txt").unlink()
         self.refuses_without_a_mark(self.campaign, "--upload", UPLOAD, says="message.txt")
+
+    def test_a_file_that_toque_would_not_take_is_refused(self):
+        for name, most in (("message.txt", 5_120), ("recipients.csv", 16_777_216)):
+            with self.subTest(name):
+                content = (self.campaign / name).read_bytes()
+                with open(self.campaign / name, "r+b") as file:
+                    file.truncate(most + 1)
+                    self.refuses_without_a_mark(says=f"{name} has {most + 1} bytes, and toque takes {most}")
+                    file.truncate(most)
+                self.assertEqual(self.send().returncode, 0)
+                (self.campaign / "sent.txt").unlink()
+                (self.campaign / name).write_bytes(content)
 
     def test_without_a_place_for_its_own_files_it_does_not_send(self):
         self.refuses_without_a_mark(says="nowhere", TMPDIR=(self.tmp / "nowhere").as_posix())

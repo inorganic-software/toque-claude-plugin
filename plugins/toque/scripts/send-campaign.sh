@@ -152,10 +152,12 @@ lock() {
   die "$1/.lock is there: a build, a split or another send is at work in this campaign, or was cut. Nothing was sent. If none is at work, delete that folder and run this again."
 }
 
-# need NAME: this file of the folder has something in it.
+# need NAME BYTES: this file of the folder has something in it, and no more than what toque takes.
 need() {
   [ -f "$dir/$1" ] && [ -r "$dir/$1" ] && [ -s "$dir/$1" ] ||
     die "$dir has no $1 that can be read, or it is empty. Nothing was sent."
+  size=$(($(wc -c <"$dir/$1")))
+  [ "$size" -le "$2" ] || die "$dir/$1 has $size bytes, and toque takes $2 at most. Nothing was sent."
 }
 
 # mark STEP: add a line to sent.txt.
@@ -184,8 +186,8 @@ if [ -n "$above" ]; then
 fi
 lock "$dir"
 locked=1
-need message.txt
-[ -n "$upload" ] || need recipients.csv
+need message.txt 5120
+[ -n "$upload" ] || need recipients.csv 16777216
 first=1
 ! is_there "$dir/sent.txt" || first=
 for part in "$dir"/part-*; do
@@ -226,35 +228,44 @@ fi
 trap : HUP INT TERM
 trap '' PIPE
 {
-  toque sms send --template "$dir/message.txt" "$@" 2>&1
+  toque sms send --template "$dir/message.txt" "$@"
   say $? >"$tmp/code"
-} | tee "$tmp/shown"
+} 2>&1 | tee "$tmp/shown"
+
+# by_upload: the list went in an upload, by --upload or by toque itself, which says so.
+by_upload() {
+  [ -n "$upload" ] || sed -e '/^Template: /d' -e '/^CSV: /d' "$tmp/shown" | grep -q '[Uu]pload'
+}
+
 code=$(cat "$tmp/code" 2>/dev/null)
 job=$(sed -n "s/^Job ID: \($JOB_ID\)[[:space:]]*\$/\1/p" "$tmp/shown" | tail -n 1)
 error=$(sed -n '/^Error: /{p;q;}' "$tmp/shown")
-
-# end STEP: mark how it ended.
-end() {
-  mark "$1" || say "$dir/sent.txt cannot be written: it says that the campaign may have been sent, and not how it ended." >&2
-}
+ended=not-confirmed
+case $code:$job:$error in
+  0:?*:*) ended="sent $job" ;;
+  "1::Error: failed to create bulk SMS job: "*) ended=failed ;;
+  # toque repeats the request of an upload, and the one before may have made the campaign.
+  "1::Error: authentication failed - check your API key") by_upload || ended=failed ;;
+  # The shell could not run it.
+  126:: | 127::) ended=failed ;;
+esac
+mark "$ended" ||
+  say "$dir/sent.txt cannot be written: it says that the campaign may have been sent, and not how it ended." >&2
 
 say
-if [ "$code" = 0 ] && [ -n "$job" ]; then
-  end "sent $job"
-  say "Sent: $job"
-  say "Follow it in $DASHBOARD"
-  exit 0
-fi
-case $code:$error in
-  "1:Error: failed to create bulk SMS job: "*)
-    end failed
-    say "Nothing was sent now: no campaign was made, and toque says above why and what to do." >&2
+case $ended in
+  sent*)
+    say "Sent: $job"
+    say "Follow it in $DASHBOARD"
+    exit 0
+    ;;
+  failed)
+    say "Nothing was sent now: no campaign was made, and the error above says why." >&2
     exit 1
     ;;
 esac
-end not-confirmed
 {
-  say "Not confirmed: the campaign may be running."
+  say "${error:+The error above is from toque itself. }From here it cannot be told whether the campaign was made, so it may be running."
   say "Look for it now, and again in a minute, with toque sms list, or in $DASHBOARD"
   say_again
 } >&2
