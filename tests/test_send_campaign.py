@@ -12,12 +12,11 @@ import subprocess
 import sys
 import tempfile
 import threading
-import time
 import unittest
 from pathlib import Path
 
 from tests.fake_api import FakeApi
-from tests.shell import SH, run_sh
+from tests.shell import LONG, SH, run_sh, start_sh, wait_until
 
 ROOT = Path(__file__).resolve().parent.parent
 SCRIPT = ROOT / "plugins/toque/scripts/send-campaign.sh"
@@ -26,13 +25,11 @@ FAKE_API = ROOT / "tests/fake_api.py"
 
 # What the script and the fake `toque` may use. Each one is a small wrapper in the PATH of a run, so that the run finds
 # these and nothing else: not the `toque` of this machine.
-TOOLS = ["cat", "cp", "date", "grep", "ls", "mkdir", "mktemp", "rm", "rmdir", "sed", "sleep", "tail", "tee", "touch", "tr", "wc"]
+TOOLS = ["cat", "cp", "date", "grep", "ls", "mkdir", "mktemp", "mv", "rm", "rmdir", "sed", "sleep", "tail", "tee",
+         "touch", "tr", "wc"]  # fmt: skip
 
 # Git's sh.exe, which is what CI uses on Windows, puts its own tools first in the PATH, so a test cannot replace one.
 needs_posix = unittest.skipIf(os.name == "nt", "Windows has no such signals, modes or limits")
-
-# Seconds for what always comes, also on a machine that is very busy.
-LONG = 120
 
 JOB = "sms-bulk-4fe6a6274e99cf30-2e11b540"
 UPLOAD = "3f9a1c0e5b7d42688a1f0c9e7b5d3a21"
@@ -56,7 +53,7 @@ def fails_with(*lines: str, code: int = 1) -> str:
 
 def until(path: Path) -> str:
     """Shell that waits for a file, and not for ever."""
-    return f"n=0; until [ -e '{path.as_posix()}' ] || [ $n -ge 500 ]; do sleep 0.02; n=$((n + 1)); done"
+    return f"n=0; until [ -e '{path.as_posix()}' ] || [ $n -ge {LONG * 50} ]; do sleep 0.02; n=$((n + 1)); done"
 
 
 class SendCase(unittest.TestCase):
@@ -112,22 +109,11 @@ class SendCase(unittest.TestCase):
         return run_sh(SCRIPT, *map(str, args), env=self.env(**extra), cwd=cwd or self.tmp)
 
     def start(self, *args) -> subprocess.Popen:
-        process = subprocess.Popen(
-            [SH, SCRIPT.as_posix(), *map(str, args)], env=self.env(), cwd=self.tmp,
-            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, start_new_session=os.name != "nt",
-            # Of a run in the background, a Ctrl-C would be ignored here too.
-            preexec_fn=None if os.name == "nt" else lambda: signal.signal(signal.SIGINT, signal.SIG_DFL),
-        )  # fmt: skip
+        process = start_sh(SCRIPT, *map(str, args), env=self.env(), cwd=self.tmp)
         self.addCleanup(process.stdout.close)
         self.addCleanup(process.wait)
         self.addCleanup(process.kill)
         return process
-
-    def wait_for(self, path: Path):
-        deadline = time.monotonic() + 20
-        while not path.exists():
-            self.assertLess(time.monotonic(), deadline, f"{path.name} never came")
-            time.sleep(0.01)
 
     def calls(self) -> list[list[str]]:
         """The arguments of each call to `toque`."""
@@ -182,16 +168,18 @@ class TestSends(SendCase):
     @needs_posix
     def test_the_mark_is_on_the_disk_before_it_sends(self):
         synced = self.tmp / "synced"
-        self.toque(f"cat '{synced.as_posix()}'\n{SENDS}")
-        for does in ("exit 0", '[ $# -eq 0 ]', "exit 1"):  # some take no name of a file, and a failure stops nothing
-            with self.subTest(does):
-                self.write_tool("sync", f"cp '{self.campaign.as_posix()}/sent.txt' '{synced.as_posix()}'\n{does}")
+        self.toque(f"mv '{synced.as_posix()}' '{synced.as_posix()}-before'\n{SENDS}")
+        # Some take no name of a file, and one that fails stops nothing.
+        for works, is_synced in (("true", True), ("[ $# -eq 0 ]", True), ("false", False)):
+            with self.subTest(works):
+                for file in (self.campaign / "sent.txt", self.tmp / "synced-before"):
+                    file.unlink(missing_ok=True)
+                self.write_tool("sync", f"{works} && cp '{self.campaign.as_posix()}/sent.txt' '{synced.as_posix()}'")
                 result = self.send()
                 self.assertEqual(result.returncode, 0, result.stderr)
-                self.assertRegex(result.stdout, "^[0-9TZ:-]+ sending\n")
                 self.assertEqual(result.stderr, "")
-                (self.campaign / "sent.txt").unlink()
-                synced.unlink()
+                if is_synced:
+                    self.assertRegex((self.tmp / "synced-before").read_text(encoding="utf-8"), "^[0-9TZ:-]+ sending\n$")
 
     def test_says_the_job_and_where_to_follow_it(self):
         result = self.send()
@@ -285,7 +273,8 @@ class TestSends(SendCase):
                 self.assert_clean()
 
     def test_a_wrong_key_leaves_the_folder_open(self):
-        self.toque(f"echo 'Template: /uploads/message.txt'\necho 'CSV: /Uploads/recipients.csv'\n{fails_with(WRONG_KEY)}")
+        files = "echo 'Template: /uploads/message.txt'\necho 'CSV: /Uploads/recipients.csv'"
+        self.toque(f"{files}\n{fails_with(WRONG_KEY)}")
         for sends in (1, 2):
             result = self.send()
             self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
@@ -319,35 +308,32 @@ class TestSends(SendCase):
 
     def test_the_text_of_toque_is_shown_while_it_works(self):
         # Of a large file it says how to go on with its upload, and the run may be cut after that.
-        go_on = self.tmp / "go-on"
-        self.toque(f"echo 'Uploading' >&2\n{until(go_on)}\n{SENDS}")
+        go_on, went_on = self.tmp / "go-on", self.tmp / "went-on"
+        self.toque(f"echo 'Uploading' >&2\n{until(go_on)}\ntouch '{went_on.as_posix()}'\n{SENDS}")
         process = self.start(self.campaign)
-        seen = []
-        reader = threading.Thread(target=lambda: seen.append(process.stdout.readline()))
-        reader.start()
-        reader.join(8)
-        seen_before_it_goes_on = [line.strip() for line in seen]
+        self.assertEqual(process.stdout.readline().strip(), b"Uploading")
+        self.assertFalse(went_on.exists(), "it was shown when toque had ended")
         go_on.touch()
-        self.assertEqual(seen_before_it_goes_on, [b"Uploading"])
         self.assertIn(JOB.encode(), process.stdout.read())
         self.assertEqual(process.wait(), 0)
 
     @needs_posix
     def test_a_send_that_is_cut_is_not_confirmed(self):
         working = self.tmp / "working"
-        self.toque(f"touch '{working.as_posix()}'\nsleep 30")
+        # As one program, like toque: a shell that forks has moments when a Ctrl-C does not end it.
+        self.toque(f": >'{working.as_posix()}'\nexec sleep {LONG}")
         for cut in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
             with self.subTest(cut):
+                for file in (working, self.campaign / "sent.txt"):
+                    file.unlink(missing_ok=True)
                 process = self.start(self.campaign)
-                self.wait_for(working)
+                wait_until(working.exists, "toque")
                 os.killpg(process.pid, cut)
-                output = process.communicate(timeout=20)[0].decode()
+                output = process.communicate(timeout=LONG)[0].decode()
                 self.assertEqual(process.returncode, 3, output)
                 self.assertIn("toque sms list", output)
                 self.assertEqual(self.steps(), ["sending", "not-confirmed"])
                 self.assert_clean()
-                working.unlink()
-                (self.campaign / "sent.txt").unlink()
 
     @needs_posix
     def test_a_reader_that_goes_away_does_not_lose_the_job(self):
@@ -379,13 +365,14 @@ class TestSends(SendCase):
                         if before:
                             self.write_steps(*before)
                         process = self.start(self.campaign, *args)
-                        self.wait_for(waiting)
+                        wait_until(waiting.exists, tool)
                         if whole_group:
                             os.killpg(process.pid, signal.SIGTERM)
                         else:
                             process.send_signal(signal.SIGTERM)
                         go_on.touch()
-                        process.communicate(timeout=LONG)
+                        # It was cut: no program that ended with it is an error to tell.
+                        self.assertNotIn(b"Error: ", process.communicate(timeout=LONG)[0])
                         self.assertEqual(process.returncode, 1)
                         self.assertEqual(self.calls(), [])
                         steps = self.steps() if mark.exists() else []
@@ -400,11 +387,10 @@ class TestSends(SendCase):
         go_on, working = self.tmp / "go-on", self.tmp / "working"
         self.toque(f"touch '{working.as_posix()}'\n{until(go_on)}\n{SENDS}")
         process = self.start(self.campaign)
-        self.wait_for(working)
+        wait_until(working.exists, "toque")
         process.send_signal(signal.SIGTERM)
-        time.sleep(0.2)
         go_on.touch()
-        process.communicate(timeout=20)
+        process.communicate(timeout=LONG)
         self.assertEqual(process.returncode, 0)
         self.assertEqual(self.steps(), ["sending", f"sent {JOB}"])
 
@@ -656,10 +642,10 @@ class TestTwoAtOnce(SendCase):
             f'exec "{shutil.which("date")}" "$@"',
         ]))
         first = self.start(folder)
-        self.wait_for(waiting)
+        wait_until(waiting.exists, "the mark of the first run")
         second = self.send(folder)
         go_on.touch()
-        output = first.communicate(timeout=20)[0].decode()
+        output = first.communicate(timeout=LONG)[0].decode()
         self.assertEqual(len(self.calls()), 1, output + second.stdout + second.stderr)
         self.assertEqual(sorted([first.returncode, second.returncode]), [0, 1], output + second.stderr)
         self.assertEqual(self.steps(folder), [*before, "sending", f"sent {JOB}"])
@@ -690,12 +676,12 @@ class TestTwoAtOnce(SendCase):
         go_on, working = self.tmp / "go-on", self.tmp / "working"
         self.toque(f"touch '{working.as_posix()}'\n{until(go_on)}\n{SENDS}")
         first = self.start(self.campaign)
-        self.wait_for(working)
+        wait_until(working.exists, "toque")
         second = self.send()
         go_on.touch()
         self.assertEqual(second.returncode, 1, second.stdout)
         self.assertIn("toque sms list", second.stderr)
-        first.communicate(timeout=20)
+        first.communicate(timeout=LONG)
         self.assertEqual(len(self.calls()), 1)
         self.assertEqual(first.returncode, 0)
         self.assertEqual(self.steps(), ["sending", f"sent {JOB}"])
@@ -749,7 +735,7 @@ class TestChecksBefore(SendCase):
 
     def test_without_toque_it_says_so_before_it_marks(self):
         (self.bin / "toque").unlink()
-        self.refuses_without_a_mark(says="toque")
+        self.refuses_without_a_mark(says="not installed")
 
     def test_an_old_toque_does_not_send(self):
         # 0.5.1 says this too when the connection is cut after the request, and the campaign may be running.
@@ -875,7 +861,7 @@ class TestFakeApi(unittest.TestCase):
         return api
 
     def ask(self, api: FakeApi, method: str, path: str, body: bytes = b"", type_: str = "application/json"):
-        connection = http.client.HTTPConnection("127.0.0.1", api.server_port, timeout=10)
+        connection = http.client.HTTPConnection("127.0.0.1", api.server_port, timeout=LONG)
         self.addCleanup(connection.close)
         connection.request(method, path, body, {"Content-Type": type_, "Authorization": "Bearer fake"})
         answer = connection.getresponse()
@@ -971,12 +957,9 @@ class TestFakeApi(unittest.TestCase):
 
     def test_a_request_is_in_the_log_before_its_body_comes(self):
         api = self.serve()
-        with socket.create_connection(("127.0.0.1", api.server_port), timeout=10) as connection:
+        with socket.create_connection(("127.0.0.1", api.server_port), timeout=LONG) as connection:
             connection.sendall(b"POST /v1/toque/sms/bulk HTTP/1.1\r\nContent-Length: 100\r\n\r\n")
-            deadline = time.monotonic() + 10
-            while not self.log.exists() or not self.log.read_text(encoding="utf-8"):
-                self.assertLess(time.monotonic(), deadline, "it is not in the log")
-                time.sleep(0.01)
+            wait_until(lambda: self.log.exists() and self.log.stat().st_size > 0, "the line in the log")
         self.assertEqual(self.log.read_text(encoding="utf-8"), "POST /v1/toque/sms/bulk\n")
 
     def test_what_sends_can_be_refused_or_cut(self):
@@ -1005,7 +988,7 @@ class TestFakeApi(unittest.TestCase):
         self.addCleanup(process.kill)
         address = re.fullmatch(r"http://127\.0\.0\.1:([0-9]+)", process.stdout.readline().decode().split()[-1])
         port = int(address[1])
-        connection = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
+        connection = http.client.HTTPConnection("127.0.0.1", port, timeout=LONG)
         self.addCleanup(connection.close)
         connection.request("GET", "/v1/checkout/balance")
         self.assertEqual(connection.getresponse().status, 200)
@@ -1015,7 +998,7 @@ class TestFakeApi(unittest.TestCase):
                 socket.create_connection(("127.0.0.2", port), timeout=2).close()
         other = subprocess.run(
             [sys.executable, str(FAKE_API), "--port", "0", "--log", str(self.log), "--host", "0.0.0.0"],
-            capture_output=True, timeout=20,
+            capture_output=True, timeout=LONG,
         )  # fmt: skip
         self.assertEqual(other.returncode, 2)
 

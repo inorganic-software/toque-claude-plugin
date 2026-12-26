@@ -4,11 +4,17 @@ from __future__ import annotations
 
 import os
 import shutil
+import signal
 import subprocess
+import time
 from pathlib import Path
+from typing import Callable
 
 _wanted = os.environ.get("TEST_SH") or "sh"
 SH: str = shutil.which(_wanted) or _wanted
+
+# Seconds for what always comes, also on a machine that is very busy.
+LONG = 120
 
 
 def run_sh(
@@ -29,3 +35,26 @@ def run_sh(
     return subprocess.CompletedProcess(
         result.args, result.returncode, result.stdout.decode("utf-8"), result.stderr.decode("utf-8")
     )
+
+
+def start_sh(script: Path, *args: str, env: dict, cwd: Path) -> subprocess.Popen:
+    """Start a script in a process group of its own, to send it signals. Its two outputs come as one."""
+    return subprocess.Popen(
+        [SH, Path(script).as_posix(), *args],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        env=env,
+        cwd=cwd,
+        start_new_session=os.name != "nt",
+        # When the tests run in the background, a Ctrl-C is ignored, and it would be in the script too.
+        preexec_fn=None if os.name == "nt" else lambda: signal.signal(signal.SIGINT, signal.SIG_DFL),
+    )
+
+
+def wait_until(ready: Callable[[], bool], what: str) -> None:
+    """Wait for something that a test needs. To wait for some time is not enough on a slow machine."""
+    deadline = time.monotonic() + LONG
+    while not ready():
+        if time.monotonic() > deadline:
+            raise AssertionError(f"{what} never came")
+        time.sleep(0.01)

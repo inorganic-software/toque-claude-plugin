@@ -8,12 +8,11 @@ import signal
 import subprocess
 import tempfile
 import threading
-import time
 import unittest
 from functools import partial
 from pathlib import Path
 
-from tests.shell import SH, run_sh
+from tests.shell import LONG, SH, run_sh, start_sh, wait_until
 
 SCRIPT = Path(__file__).resolve().parent.parent / "plugins/toque/scripts/install-cli.sh"
 
@@ -501,7 +500,7 @@ class TestRefuses(InstallCase):
         try:
             result = subprocess.run(
                 [SH, SCRIPT.as_posix(), "--dir", "/nowhere/tools"],
-                env=self.env(), cwd=self.tmp, capture_output=True, timeout=20,
+                env=self.env(), cwd=self.tmp, capture_output=True, timeout=LONG,
             )  # fmt: skip
         except subprocess.TimeoutExpired:
             self.fail("the script waits for ever")
@@ -593,46 +592,41 @@ class TestDownloads(InstallCase):
 
 @needs_posix
 class TestInterrupt(InstallCase):
-    def interrupt_when(self, ready, *args):
-        """Start the script, send it a Ctrl-C when `ready()` is true, and return it when it has ended."""
-        process = subprocess.Popen(
-            [SH, SCRIPT.as_posix(), *args],
-            env=self.env(),
-            cwd=self.tmp,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            start_new_session=True,
-        )
-        deadline = time.monotonic() + 10
-        while not ready() and time.monotonic() < deadline:
-            time.sleep(0.05)
-        self.assertTrue(ready(), "the script did not get where the test wanted it")
+    def setUp(self):
+        super().setUp()
+        self.running = self.tmp / "running"
+        # What a program does that never ends. A shell that forks has moments when a Ctrl-C does not end it.
+        self.never_ends = f": >'{self.running.as_posix()}'\nexec sleep {LONG}"
+
+    def interrupt(self, *args):
+        """Start the script, and send it a Ctrl-C when it waits for the program that never ends."""
+        process = start_sh(SCRIPT, *args, env=self.env(), cwd=self.tmp)
+        wait_until(self.running.exists, "the program that never ends")
         os.killpg(process.pid, signal.SIGINT)
-        process.communicate(timeout=20)
+        process.communicate(timeout=LONG)
         self.assertNotEqual(process.returncode, 0)
 
     def test_ctrl_c_removes_the_temporary_folder(self):
-        # The metadata never comes: curl waits on a program that sleeps.
-        self.write_tool("curl", "sleep 30\nexit 7")
-        self.interrupt_when(lambda: self.leftovers(), "--dir", (self.tmp / "d").as_posix())
+        self.write_tool("curl", self.never_ends)
+        self.interrupt("--dir", (self.tmp / "d").as_posix())
         self.assertEqual(self.leftovers(), [])
         self.assertFalse((self.tmp / "d").exists())
 
     def test_ctrl_c_removes_the_file_that_is_staged_next_to_the_old_one(self):
         # The new binary is in the folder, checked, and its `version` never ends.
-        self.bucket.publish(content=b"#!/bin/sh\nsleep 30\n")
+        self.bucket.publish(content=f"#!/bin/sh\n{self.never_ends}\n".encode())
         target = self.tmp / "d"
         target.mkdir()
         (target / "toque").write_bytes(b"old")
-        self.interrupt_when(lambda: len(list(target.iterdir())) == 2, "--dir", target.as_posix())
+        self.interrupt("--dir", target.as_posix())
         self.assertEqual(sorted(p.name for p in target.iterdir()), ["toque"])
         self.assertEqual((target / "toque").read_bytes(), b"old")
         self.assertEqual(self.leftovers(), [])
 
     def test_ctrl_c_removes_the_folder_that_was_made_for_the_staged_file(self):
-        self.bucket.publish(content=b"#!/bin/sh\nsleep 30\n")
+        self.bucket.publish(content=f"#!/bin/sh\n{self.never_ends}\n".encode())
         target = self.tmp / "new" / "d"
-        self.interrupt_when(lambda: target.is_dir() and any(target.iterdir()), "--dir", target.as_posix())
+        self.interrupt("--dir", target.as_posix())
         self.assertFalse((self.tmp / "new").exists())
         self.assertEqual(self.leftovers(), [])
 
