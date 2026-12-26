@@ -110,7 +110,7 @@ def text_rows(*rows):
     return "".join(
         f'<row r="{number}">'
         + "".join(
-            f'<c r="{"ABCDEFGH"[column]}{number}" t="inlineStr"><is><t>{escape(value)}</t></is></c>'
+            f'<c r="{"ABCDEFGHI"[column]}{number}" t="inlineStr"><is><t>{escape(value)}</t></is></c>'
             for column, value in enumerate(row)
         )
         + "</row>"
@@ -400,6 +400,15 @@ class WorkbookTest(RecipientsTest):
         rows = text_rows(["telefono"], ["600000001"]).replace('<row r="1">', '<row r="1" hidden="1">')
         self.assertEqual(self.read("a.xlsx", workbook({"Hoja1": rows})).hidden, frozenset())
 
+    def test_two_sheets_with_the_same_name_to_the_eye(self):
+        sheet = ONE_SHEET["Hoja1"]
+        content = workbook({"Bajas": sheet, "Clientes": sheet, "Clientes ": sheet})
+        self.assertEqual(self.read("a.xlsx", content).sheet, "Bajas")
+        for name in ("Clientes", "Clientes "):
+            self.assertIn('two sheets with the name "Clientes"', self.refused("a.xlsx", content, sheet=name))
+        content = workbook({"Clientes": sheet, "Clientes\N{NO-BREAK SPACE}": sheet})
+        self.assertIn('two sheets with the name "Clientes"', self.refused("a.xlsx", content))
+
     def test_xlsx_sheets(self):
         content = workbook(
             {
@@ -575,9 +584,21 @@ class RefusedTest(RecipientsTest):
         with mock.patch.object(recipients, "MAX_BYTES", 20_000):
             self.assertIn("too big", self.refused("a.xlsx", big))
             self.assertIn("too big", self.refused("a.csv", "telefono\n" + "600000001\n" * 3_000))
-        far = text_rows(["telefono"], ["600000001"], ["600000002"]) + '<row r="4"><c r="XFD4"><v>1</v></c></row>'
-        with mock.patch.object(recipients, "MAX_CELLS", 40_000):
-            self.assertIn("too big", self.refused("a.xlsx", workbook({"Hoja1": far})))
+
+    def test_a_sheet_with_too_many_cells_is_refused_while_it_is_read(self):
+        # The last column of a sheet is XFD, the 16,384th. The formula after the last row is never reached.
+        rows = recipients.MAX_CELLS // 16_384 + 1
+        far = "".join(
+            f'<row r="{n}"><c r="A{n}"><v>{n}</v></c><c r="XFD{n}"><v>1</v></c></row>' for n in range(2, rows + 2)
+        )
+        never = f'<row r="{rows + 2}"><c r="A{rows + 2}"><f>1</f></c></row>'
+        content = workbook({"Hoja1": text_rows(["telefono"]) + far + never})
+        self.assertLess(len(content), 50_000)
+        self.assertIn("too big", self.refused("a.xlsx", content))
+        # One value there makes every row that long.
+        near = "".join(f'<row r="{n}"><c r="A{n}"><v>{n}</v></c></row>' for n in range(3, rows + 3))
+        far = '<row r="2"><c r="XFD2"><v>1</v></c></row>'
+        self.assertIn("too big", self.refused("a.xlsx", workbook({"Hoja1": text_rows(["telefono"]) + far + near})))
 
 
 class JsonTest(RecipientsTest):
@@ -781,6 +802,7 @@ class InspectTest(RecipientsTest):
                 self.assertIn('--column "importe (€)=importe"', self.line(out, "importe (€)"))
                 self.assertIn("0 of 4", self.line(out, "vacía"))
                 self.assertIn('"nota" is the header of columns 4 and 5', self.notes(out))
+                self.assertNotIn("nota=", out)  # an option cannot tell one from the other
                 if name.endswith(".xlsx"):
                     self.assertIn('Sheet: "Hoja1"', out)
                     self.assertIn('"Bajas"', out)
@@ -822,7 +844,8 @@ class InspectTest(RecipientsTest):
         self.assertIn('--column "%=column_3"', out)
         # In double quotes a shell would run it.
         self.assertIn("""--column 'saldo "$(id)"=saldo_id'""", out)
-        self.assertIn("- column 5, with no header", out)
+        self.assertIn("- column 5, with no header", out.split("\nColumns:\n")[1])
+        self.assertIn("- column 5 has values and no header", self.notes(out))
 
     def test_no_column_is_the_phone_when_few_are_mobiles(self):
         path = self.write("a.csv", "telefono,nombre\n600000001,Ana\n910000001,Eva\n")
@@ -835,6 +858,8 @@ class InspectTest(RecipientsTest):
         """The output for these rows of a CSV, and the header that is marked as the phone."""
         code, out, err = self.inspect(self.write("a.csv", "".join(";".join(row) + "\n" for row in rows)))
         self.assertEqual((code, err), (0, ""))
+        for value in {value for row in rows[1:] for value in row if value}:
+            self.assertNotIn(value, out)
         marked = [line.split('"')[1] for line in out.splitlines() if "PHONE" in line]
         self.assertLessEqual(len(marked), 1)
         return out, marked[0] if marked else None
@@ -857,6 +882,13 @@ class InspectTest(RecipientsTest):
         self.assertIn('the sheet shows more than the value in "saldo"', self.notes(out))
         self.assert_no_secret(out)
         self.assertNotIn("8.264", out)
+        # The spaces between the digits of a phone are of no use to anyone.
+        rows = text_rows(["telefono"]) + "".join(
+            f'<row r="{n}"><c r="A{n}" s="{OTHER}"><v>{phone}</v></c></row>'
+            for n, phone in ((2, 600000001), (3, 600000002), (4, 910000001))
+        )
+        _, out, _ = self.inspect(self.write("a.xlsx", workbook({"Hoja1": rows}, number_format=r"000\ 00\ 00\ 00")))
+        self.assertNotIn("the sheet shows more", out)
 
     def test_inspect_says_that_there_are_hidden_rows(self):
         rows = text_rows(["telefono", "nombre"], *[[f"60000000{n}", "Zulema"] for n in (1, 2, 3)])
@@ -871,6 +903,42 @@ class InspectTest(RecipientsTest):
             self.assert_no_secret(out)
         _, out, _ = self.inspect(self.write("a.xlsx", workbook({"Hoja1": rows})))
         self.assertNotIn("hidden", out)
+
+    def test_every_warning_at_once_says_no_value(self):
+        headers = ["movil", "telefono", "nombre", "Nombre", "nota", "nota", "saldo", "", "2pedido"]
+        cells = ["600000001", "+34 600 00 00 02", "Zulema", "MuÃ±oz Quintanilla", "xq7391", "no tiene"]
+        rows = text_rows(headers, cells, cells).replace('<row r="3">', '<row r="3" hidden="1">')
+        for n in (2, 3):
+            numbers = f'<c r="G{n}" s="{MONEY}"><v>8264.19</v></c><c r="H{n}"><v>8264.19</v></c></row>'
+            before, row, after = rows.partition(f'<row r="{n}"')
+            rows = before + row + after.replace("</row>", numbers, 1)
+        code, out, err = self.inspect(self.write("a.xlsx", workbook({"Hoja1": rows})))
+        self.assertEqual((code, err), (0, ""))
+        for warning in (
+            "which one is the customers'", "hidden", "accents", "the sheet shows more", "column 8 has values",
+            '"nota" is the header', "the name of another column",
+        ):
+            self.assertIn(warning, self.notes(out))
+        self.assert_no_secret(out)
+        self.assertNotIn("8.264,19", out)
+        self.assertNotIn("oz", out)
+
+    def test_an_empty_column_needs_no_header(self):
+        rows = text_rows(["", "telefono"], ["", "600000001"])
+        _, out, _ = self.inspect(self.write("a.xlsx", workbook({"Hoja1": rows})))
+        self.assertNotIn("To check first", out)
+        self.assertIn("- column 1, with no header; 0 of 1", out)
+
+    def test_names_that_a_message_cannot_tell_apart(self):
+        headers = ["telefono", "Nombre", "nombre", "nombre 2", "importe", "importe (€)", "importe ($)", "NOMBRE"]
+        path = self.write("a.csv", ";".join(headers) + "\n" + "600000001" + ";x" * 7 + "\n")
+        _, out, _ = self.inspect(path)
+        self.assertIn('"nombre"', self.notes(out))
+        self.assertIn("{{.Nombre}}", self.notes(out))
+        self.assertIn('--column "nombre=nombre_3"', self.notes(out))
+        self.assertIn('--column "NOMBRE=NOMBRE_4"', self.notes(out))
+        self.assertIn('--column "importe (€)=importe_2"', self.line(out, "importe (€)"))
+        self.assertIn("--column 'importe ($)=importe_3'", self.line(out, "importe ($)"))
 
     def test_inspect_says_the_encoding_when_it_is_not_utf_8(self):
         text = "telefono;nombre\n600000001;Muñoz\n"
@@ -887,7 +955,7 @@ class InspectTest(RecipientsTest):
         rows = "telefono;nombre;zona\n" + "".join(f"60000000{n};{name};León\n" for n, name in enumerate(names, 1))
         garbled = [[f"60000000{n}", name.encode("utf-8").decode("cp1252"), "LeÃ³n"] for n, name in enumerate(names, 1)]
         lost = [
-            {"telefono": f"60000000{n}", "nombre": name.replace("ñ", "\uFFFD"), "zona": "Le\uFFFDn"}
+            {"telefono": f"60000000{n}", "nombre": name.replace("ñ", "\uFFFD"), "zona": "Alcal\uFFFD"}
             for n, name in enumerate(names, 1)
         ]
         files = {
@@ -908,8 +976,8 @@ class InspectTest(RecipientsTest):
 
     def test_these_accents_are_not_broken(self):
         values = [
-            "Muñoz", "Col·legi", "O’Donnell", "D´Angelo", "Jean\u2010Luc", "Jean\u2011Luc", "Mun\u0303oz", "Mª José", "1º izq.",
-            "12 € al mes", "«Casa»", "Müller", "Łódź", "adiós… 😀",
+            "Muñoz", "Col·legi", "O’Donnell", "D´Angelo", "Jean\u2010Luc", "Jean\u2011Luc", "Mun\u0303oz", "Mª José",
+            "1º izq.", "12 € al mes", "«Casa»", "Müller", "Łódź", "adiós… 😀",
         ]
         rows = [["telefono", "nombre"], *[["600000001", value] for value in values]]
         _, out, _ = self.inspect(self.write("a.xlsx", workbook({"Hoja1": text_rows(*rows)})))

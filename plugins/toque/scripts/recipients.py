@@ -27,8 +27,9 @@ from xml.etree import ElementTree
 
 # What is read of a file, and of the zip that a workbook is. A campaign has at most 100,000 recipients.
 MAX_BYTES = 200_000_000
-# Cells in memory: one value in the last column of a sheet makes every row 16,384 cells long.
-MAX_CELLS = 50_000_000
+# Cells in memory, rows by columns: 100,000 recipients with 200 columns. One value in the last column of a sheet makes
+# every row 16,384 cells long.
+MAX_CELLS = 20_000_000
 
 
 class SourceError(Exception):
@@ -177,39 +178,51 @@ def _table(
     sheets: Iterable[str] = (),
     delimited: bool = False,
 ) -> Table:
-    rows = [(number, cells) for number, cells in rows if not _is_blank(cells)]
     sheets = list(sheets)
     where = "the file" if sheet is None else f'the sheet "{sheet}"'
+    kept: list[tuple[int, list[str]]] = []
+    width = _used_width(headers)
+    for number, cells in rows:
+        cells = cells[:_used_width(cells)]
+        if cells:
+            kept.append((number, cells))
+            width = max(width, len(cells))
+        if width * len(kept) > MAX_CELLS:
+            raise SourceError(
+                f"{where} is too big: over {MAX_CELLS // 1_000_000} million cells, rows by columns, and a row has "
+                f"{width} columns. Leave only the rows and columns you need"
+            )
     others = [name for name in sheets if name != sheet]
     advice = f", or choose another sheet with --sheet: {_quoted(others)}" if others else ""
-    if not headers and not rows:
+    if not headers and not kept:
         raise SourceError(f"{where} is empty: it needs a row with the names of its columns and a row for each customer"
                           + advice)
-    if not rows:
+    if not kept:
         raise SourceError(f"{where} has the names of its columns and no rows: add a row for each customer" + advice)
 
-    width = max(_used_width(headers), max(_used_width(cells) for _, cells in rows))
-    if width * len(rows) > MAX_CELLS:
-        raise SourceError(f"{where} is too big: {len(rows)} rows by {width} columns. Leave only the columns you need")
     places = len(headers)
     headers = headers[:width] + [""] * (width - len(headers))
-    rows = [(number, cells[:width] + [""] * (width - len(cells))) for number, cells in rows]
+    rows = [(number, cells + [""] * (width - len(cells))) for number, cells in kept]
+    _check_first_row(headers, rows, places if delimited else width)
+    if delimited:
+        _refuse_longer(rows, _used_width(headers))
+    return Table(headers, rows, sheet, sheets)
+
+
+def _check_first_row(headers: list[str], rows: list[tuple[int, list[str]]], places: int) -> None:
+    """Refuse a first row that is not the names of the columns. `places` is how many values a row can have."""
     named = sum(bool(header) for header in headers)
-    used = sum(bool(header) or any(cells[column].strip() for _, cells in rows) for column, header in enumerate(headers))
+    used = sum(bool(header) or bool(_filled(rows, column)) for column, header in enumerate(headers))
     if used > 1 and named * 2 < used:
         raise SourceError(
             f"the first row looks like a title: it has a value in {named} of the {used} columns. Leave the names of "
             "the columns in the first row, and nothing above them"
         )
-    if delimited:
-        _refuse_longer(rows, places)
+    _refuse_longer(rows, places)
     for column, header in enumerate(headers):
         # A first row with a phone that is missing or wrong is a customer too.
         if not any(char.isalpha() for char in header) and _has_phones(_filled(rows, column)):
             raise _no_names(column)
-    if delimited:
-        _refuse_longer(rows, _used_width(headers))
-    return Table(headers, rows, sheet, sheets)
 
 
 def _refuse_longer(rows: list[tuple[int, list[str]]], width: int) -> None:
@@ -530,7 +543,7 @@ def _table_of_sheet(book: _Workbook, wanted: str | None) -> Table:
     worksheets = {id_: target for id_, type_, target in targets if type_ == "worksheet"}
 
     epoch = datetime(1899, 12, 30)
-    sheets: dict[str, str] = {}
+    sheets: list[tuple[str, str]] = []  # the name and the part of each
     visible: list[str] = []
     for element in book.root(main).iter():
         if _tag(element) == "workbookPr" and _is_on(element.get("date1904")):
@@ -539,13 +552,20 @@ def _table_of_sheet(book: _Workbook, wanted: str | None) -> Table:
             part = worksheets.get(next((value for key, value in element.items() if key.endswith("}id")), ""))
             if part:  # a chart can have a sheet of its own
                 name = _one_line(element.get("name", ""))
-                sheets[name] = part
+                sheets.append((name, part))
                 if element.get("state", "visible") == "visible":
                     visible.append(name)
 
-    name = [*visible, *sheets][0] if wanted is None else _one_line(wanted)
-    if name not in sheets:
-        raise SourceError(f'the workbook has no sheet "{name}": choose one of {_quoted(sheets)}')
+    names = [name for name, _ in sheets]
+    name = [*visible, *names][0] if wanted is None else _one_line(wanted)
+    chosen = [part for sheet_name, part in sheets if sheet_name == name]
+    if not chosen:
+        raise SourceError(f'the workbook has no sheet "{name}": choose one of {_quoted(names)}')
+    if len(chosen) > 1:
+        raise SourceError(
+            f'the workbook has two sheets with the name "{name}", but for spaces or characters that are not seen: '
+            "change one of the names in Excel"
+        )
 
     parts = {type_: target for _, type_, target in targets}
     shared = []
@@ -553,7 +573,7 @@ def _table_of_sheet(book: _Workbook, wanted: str | None) -> Table:
         shared = [_rich_text(item) for item in book.elements(parts["sharedStrings"], "si")]
     formats = _cell_formats(book.root(parts["styles"])) if "styles" in parts else []
     cells = _Cells(shared, formats, epoch)
-    table = _table(*_split_header(cells.rows(book.elements(sheets[name], "row"))), sheet=name, sheets=sheets)
+    table = _table(*_split_header(cells.rows(book.elements(chosen[0], "row"))), sheet=name, sheets=names)
     numbers = [number for number, _ in table.rows]
     return table._replace(
         hidden=frozenset(cells.hidden.intersection(numbers)),
@@ -808,6 +828,7 @@ def _describe(table: Table) -> list[str]:
     mobiles = [_count_mobiles(column_values) for column_values in values]
     candidates = [column for column, count in enumerate(mobiles) if count * 2 > len(values[column])]
     phone = _phone_column(table.headers, candidates)
+    free_names = _free_names(table.headers)
 
     lines = []
     if table.sheet is not None:
@@ -819,8 +840,8 @@ def _describe(table: Table) -> list[str]:
 
     notes = [
         *_phone_notes(table.headers, mobiles, candidates, phone),
-        *_value_notes(table),
-        *_header_notes(table.headers),
+        *_value_notes(table, phone),
+        *_header_notes(table.headers, values, free_names),
     ]
     if notes:
         lines += ["", "To check first:", *(f"- {note}" for note in notes)]
@@ -828,7 +849,7 @@ def _describe(table: Table) -> list[str]:
     lines += ["", "Columns:"]
     for column, header in enumerate(table.headers):
         filled = len(values[column])
-        line = f"- {_describe_header(header, column)}; {filled} of {len(table.rows)} rows have a value"
+        line = f"- {_describe_header(header, column, free_names)}; {filled} of {len(table.rows)} rows have a value"
         if filled:
             line += f", the longest of {max(map(len, values[column]))} characters"
         if column in candidates or (filled and _names_a_phone(header)):
@@ -898,7 +919,7 @@ def _may_be_garbled(value: str) -> bool:
     )
 
 
-def _value_notes(table: Table) -> list[str]:
+def _value_notes(table: Table, phone: int | None) -> list[str]:
     notes = []
     if table.hidden:
         notes.append(
@@ -914,33 +935,70 @@ def _value_notes(table: Table) -> list[str]:
         columns = sorted({column for _, column in garbled})
         notes.append(
             f"{len(garbled)} value{'s' * (len(garbled) > 1)}, in {_columns_text(table.headers, columns)}, may have "
-            f"broken accents, in {_rows_text(rows)}: look at them, and export the file again as CSV UTF-8 if they are"
+            f"broken accents, in {_rows_text(rows)}: look at them, and if they are, export the file again in UTF-8"
         )
-    if table.partial:
+    partial = sorted(table.partial - {phone})
+    if partial:
         notes.append(
-            f"the sheet shows more than the value in {_columns_text(table.headers, sorted(table.partial))}, such as a "
-            "currency or a unit: the message has to say it"
+            f"the sheet shows more than the value in {_columns_text(table.headers, partial)}, such as a currency or a "
+            "unit: write it in the message"
         )
     return notes
 
 
-def _header_notes(headers: list[str]) -> list[str]:
-    notes = []
+def _header_notes(headers: list[str], values: list[list[str]], free_names: dict[int, str]) -> list[str]:
+    notes = [
+        f"column {column + 1} has values and no header: give it one in the file to use it"
+        for column, header in enumerate(headers) if not header and values[column]
+    ]
     for header, times in Counter(header for header in headers if header).items():
         if times > 1:
             columns = _listed(column for column, other in enumerate(headers, 1) if other == header)
             notes.append(f'"{header}" is the header of columns {columns}: give each one its own in the file')
+    for column, free_name in free_names.items():
+        name = template_name(headers[column])
+        if name:
+            notes.append(
+                f'"{headers[column]}" has the name of another column in a message, {{{{.{name}}}}}: to use it, give it '
+                f"its own with {_column_option(headers[column], free_name)}"
+            )
     return notes
 
 
-def _describe_header(header: str, column: int) -> str:
+def _free_names(headers: list[str]) -> dict[int, str]:
+    """A name for each column that no message can use, or that it cannot tell from another."""
+    names = [template_name(header) for header in headers]
+    taken = {name for name in names if name}
+    free_names = {}
+    for column, header in enumerate(headers):
+        if not header or header in headers[:column]:
+            continue  # only the file can give these a name
+        if names[column] and names[column] not in names[:column]:
+            continue
+        base = free_name = _suggested_name(header, column)
+        number = 2
+        while template_name(free_name) in taken:
+            free_name = f"{base}_{number}"
+            number += 1
+        taken.add(template_name(free_name))
+        free_names[column] = free_name
+    return free_names
+
+
+def _column_option(header: str, name: str) -> str:
+    return f"--column {_shell_quoted(f'{header}={name}')}"
+
+
+def _describe_header(header: str, column: int, free_names: dict[int, str]) -> str:
     if not header:
-        return f"column {column + 1}, with no header: give it one in the file to use it"
+        return f"column {column + 1}, with no header"
     name = template_name(header)
     if name:
         return f'"{header}": {{{{.{name}}}}}'
-    option = _shell_quoted(f"{header}={_suggested_name(header, column)}")
-    return f'"{header}": no message can use this name, so give it another with --column {option}'
+    if column not in free_names:
+        return f'"{header}": no message can use this name'
+    option = _column_option(header, free_names[column])
+    return f'"{header}": no message can use this name, so give it another with {option}'
 
 
 def _own_line(error: Exception) -> int:
