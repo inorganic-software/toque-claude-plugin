@@ -7,7 +7,7 @@ folder. The test has a folder of its own in it, so that it does not close the ca
 mkdir DIR/test-1 && cp DIR/message.txt DIR/test-1/message.txt
 ```
 
-1. Ask for the phone. It has to be theirs, or of somebody who is waiting for the test.
+1. Ask for the phone, which has to be their own.
 2. Write `DIR/test-1/recipients.csv`: the headers that `build` printed, `phone` first, and one row with that phone, nine
    digits with no prefix, and invented values.
 3. Check it as in step 5, with the two files of `DIR/test-1`. Say what it costs, and that Claude Code will ask again,

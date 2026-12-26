@@ -11,6 +11,7 @@ import shutil
 import signal
 import sqlite3
 import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -438,6 +439,28 @@ class TestCampaign(unittest.TestCase):
             rows, [("All in", *map(str, BASIC_PARTS)), ("One or more out of", *map(str, OTHER_PARTS))]
         )
         self.assertIn(f"from {BASIC_PARTS[0]} characters to {OTHER_PARTS[0]}", " ".join(self.body().split()))
+
+    @unittest.skipUnless(shutil.which("pgrep"), "pgrep is not here")
+    def test_a_send_that_is_still_at_work_is_seen(self):
+        look = re.search(r"`(pgrep -f '[^`]+')`", self.body())[1]
+        command = "import sys, time; print(flush=True); time.sleep(600)"
+        for words, seen in (
+            (["sh", "/plugin/scripts/send-campaign.sh", "DIR"], True),
+            (["toque", "sms", "send", "--template", "DIR/message.txt"], True),  # what is left when the script is killed
+            (["toque", "sms", "list"], False),
+        ):
+            with self.subTest(words):
+                process = subprocess.Popen([sys.executable, "-c", command, *words], stdout=subprocess.PIPE)
+                try:
+                    process.stdout.readline()
+                    shell = subprocess.Popen(["sh", "-c", f"{look}; :"], stdout=subprocess.PIPE, text=True)
+                    found = [int(line) for line in shell.communicate()[0].split()]
+                finally:
+                    process.kill()
+                    process.wait()
+                    process.stdout.close()
+                self.assertEqual(process.pid in found, seen)
+                self.assertNotIn(shell.pid, found)  # the shell has the pattern in its own command line
 
     def test_the_clean_up_deletes_only_what_the_skill_makes(self):
         command = next(line for line in self.lines(CAMPAIGN) if line.startswith("find DIR"))

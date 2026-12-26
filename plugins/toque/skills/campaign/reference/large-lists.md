@@ -6,7 +6,7 @@ For when `recipients.csv` has over 204800 bytes, or a check says that it has mor
 ## First, the whole list
 
 The check of step 5 uploads it to toque. Tell the person before you run it: the list can be sent for 24 hours, and if no
-campaign takes it, it is deleted two days after it was sent. `toque` has no command that deletes it sooner, so when they
+campaign takes it, it is deleted two days after the upload. `toque` has no command that deletes it sooner, so when they
 only want to know the cost, add `--discard`: it is deleted when the check ends.
 
 It can take some minutes: give the command up to 10. When it says that the file is uploaded, it prints a command to go
@@ -28,8 +28,10 @@ What a check can say:
 - **Errors.** After a check with `--csv` or `--discard`, the list was deleted: correct them, and check again with
   `--csv`. After one with `--upload ID` it is still there: if the error is in the message, correct it and use the same
   ID.
-- **The upload has expired**, or cannot be used: check again with `--csv`. If that ID was sent before, first "When a
-  send does not end well".
+- **A campaign was created from the upload**: a send made it, also if it ended with 3. Look for it in `toque sms list`,
+  and step 8, which says what it sent. Never a check again with `--csv` for the same people.
+- **The upload has expired**, or cannot be used for another reason: check again with `--csv`. If that ID was sent
+  before, first "When a send does not end well".
 - **Too many files waiting, or too many checks.** An account has 6 of these checks and 10 uploads an hour, and 3 lists
   waiting. Wait until it says. Do not send one to make room, though toque proposes it.
 - **`Large Campaigns Unavailable`**, or more recipients than a campaign may have, which are 20,000 if no other limit was
