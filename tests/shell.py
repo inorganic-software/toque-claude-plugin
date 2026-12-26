@@ -51,9 +51,9 @@ def start_sh(script: Path, *args: str, env: dict, cwd: Path) -> subprocess.Popen
     )
 
 
-def wait_until(ready: Callable[[], bool], what: str) -> None:
+def wait_until(ready: Callable[[], bool], what: str, limit: float = LONG) -> None:
     """Wait for something that a test needs. To wait for some time is not enough on a slow machine."""
-    deadline = time.monotonic() + LONG
+    deadline = time.monotonic() + limit
     while not ready():
         if time.monotonic() > deadline:
             raise AssertionError(f"{what} never came")

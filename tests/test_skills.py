@@ -10,10 +10,11 @@ import signal
 import subprocess
 import tempfile
 import threading
+import time
 import unittest
 from pathlib import Path
 
-from tests.shell import LONG, wait_until
+from tests.shell import wait_until
 
 if os.name != "nt":
     import fcntl
@@ -23,6 +24,9 @@ if os.name != "nt":
 PLUGINS = Path(__file__).resolve().parent.parent / "plugins"
 SKILLS = PLUGINS / "toque/skills"
 SETUP = SKILLS / "setup/SKILL.md"
+
+# Seconds for what a terminal does at once. There are many of these tests, and each one waits this long when it fails.
+LIMIT = 20
 
 # Claude Code shows two spaces before each line, and in a terminal of 80 columns it breaks what does not fit.
 WIDEST = 76
@@ -117,10 +121,21 @@ class TestSetup(unittest.TestCase):
             self.assertIn(quoted, installer)
 
     def test_it_asks_only_whether_the_key_is_set(self):
-        self.assertIn('[ -n "$TOQUE_API_KEY" ]', read(SETUP))
-        shows = r"printenv|\benv$|\becho [^|]*\$\{?TOQUE_API_KEY|\bcat\b|Get-ChildItem Env"
-        for _, text in blocks(SETUP):
-            self.assertNotRegex(text, re.compile(shows, re.M))
+        text = read(SETUP)
+        self.assertIn('[ -n "$TOQUE_API_KEY" ]', text)
+        rules = text[text.index("## The API key never"):text.index("## Look first")]  # they name what not to run
+        text = text.replace(rules, "")
+        shows = (
+            r"(^|[;&|]\s*)(env|printenv|set|export)\s*($|[;&|])|\becho [^|]*\$\{?TOQUE_API_KEY|^\$env:TOQUE_API_KEY$"
+            r"|\b(cat|less|head|grep)\b[^|]*(toque/env|\.env\b)|Get-ChildItem Env|GetEnvironmentVariable"
+        )
+        for code in [text for _, text in blocks(SETUP)] + re.findall(r"`([^`\n]+)`", text):
+            self.assertNotRegex(code, re.compile(shows, re.M))
+
+    def test_it_never_has_the_key_pasted_here(self):
+        text = read(SETUP)
+        self.assertIn("**Never ask for it.**", text)
+        self.assertNotRegex(text, r"(?i)(?<!don't )\bpaste\b[^.]*\bkey\b[^.]*\b(here|conversation|chat)\b")
 
     def test_it_may_run_nothing_that_sends(self):
         rules = re.findall(r"\w+(?:\([^)]*\))?", frontmatter(SETUP)["allowed-tools"])
@@ -136,15 +151,22 @@ class TestSetup(unittest.TestCase):
                 self.assertFalse(fnmatch.fnmatchcase(command, rule.split("(", 1)[1][:-1]), f"{rule} runs {command}")
 
     def test_the_lines_to_paste_are_not_broken_by_a_narrow_terminal(self):
-        for language in ("sh", "powershell"):
-            text = lines_that_store_the_key(language)
-            self.assertNotIn("\t", text, "a terminal takes a tab as a question")
-            for line in text.splitlines():
-                self.assertLessEqual(len(line), WIDEST, line)
+        lines = [line for _, text in blocks(SETUP) for line in text.splitlines()]
+        for line in lines + re.findall(r"`([^`\n]+)`", read(SETUP)):
+            self.assertLessEqual(len(line), WIDEST, line)
+            self.assertNotIn("\t", line, "a terminal takes a tab as a question")
+
+    def test_on_windows_the_key_is_hidden_and_for_the_user_only(self):
+        text = lines_that_store_the_key("powershell")
+        self.assertRegex(text, r"Read-Host .* -AsSecureString\n")
+        self.assertRegex(text, r"SetEnvironmentVariable\(\s*'TOQUE_API_KEY', .*, 'User'\)\n")
 
 
 def fake_key(letter: str, size: int = 650) -> str:
     return "".join(f"{letter}{n}._-" for n in range(1000, 1100))[:size]
+
+
+REFUSED = re.compile(rb"Not an API key \(\d+ characters\)\. Nothing was changed\.")
 
 
 class Terminal:
@@ -182,31 +204,35 @@ class Terminal:
         return bool(flags & termios.ICANON), bool(flags & termios.ECHO)
 
     def wait_for_the_shell(self):
-        wait_until(lambda: not self._mode()[0], "the prompt of the shell")
+        wait_until(lambda: not self._mode()[0], "the prompt of the shell", LIMIT)
 
-    def wait_for_the_question(self):
-        wait_until(lambda: self._mode() == (True, False), "the question for the key, with what is typed not shown")
+    def wait_for_the_question(self, refused: int = 0):
+        """Wait until the lines ask for the key, with what is typed not shown, after they refused so many."""
+        wait_until(
+            lambda: len(REFUSED.findall(self.shown)) >= refused and self._mode() == (True, False),
+            f"the question for the key after {refused} refused", LIMIT,
+        )  # fmt: skip
 
     def write(self, text: str):
-        data = text.encode()
+        data = text.replace("\n", "\r").encode()  # a terminal gives a CR for the end of a line
         while data:
             data = data[os.write(self.master, data):]
 
     def close(self) -> str:
         self.write("fc -l 1 >.history; exit\n")  # the history, in bash and in zsh
-        self.process.wait(LONG)
+        self.process.wait(LIMIT)
         self._end()
         return self.shown.decode("utf-8", "replace")
 
     def _end(self):
         os.close(self.slave)
-        self.reader.join(LONG)
+        self.reader.join(LIMIT)
         os.close(self.master)
 
     def kill(self):
         if self.process.poll() is None:
             os.killpg(self.process.pid, signal.SIGKILL)
-            self.process.wait(LONG)
+            self.process.wait(LIMIT)
             self._end()
 
 
@@ -235,19 +261,28 @@ class StoreTheKey:
         self.addCleanup(terminal.kill)
         return terminal
 
-    def store(self, *keys: str) -> str:
-        """Paste the lines, all at once, and then the key; and so for each key. Returns what the terminal showed."""
+    def ask(self) -> Terminal:
+        """Paste the lines, all at once, and wait for their question."""
         terminal = self.open()
-        for key in keys:
-            terminal.wait_for_the_shell()
-            terminal.write(self.lines)
-            terminal.wait_for_the_question()
-            terminal.write(key + "\n")
+        terminal.wait_for_the_shell()
+        terminal.write(self.lines)
+        terminal.wait_for_the_question()
+        return terminal
+
+    def end(self, terminal: Terminal) -> str:
+        """Leave the terminal. Returns what it showed, which has nothing of the keys, and neither has its history."""
         terminal.wait_for_the_shell()
         shown = terminal.close()
-        self.assert_no_part_of(self.KEY, shown)
-        self.assert_no_part_of(self.NEW_KEY, shown)
+        history = self.home / ".history"
+        for text in (shown, history.read_text(encoding="utf-8", errors="replace") if history.exists() else ""):
+            self.assert_no_part_of(self.KEY, text)
+            self.assert_no_part_of(self.NEW_KEY, text)
         return shown
+
+    def store(self, key: str) -> str:
+        terminal = self.ask()
+        terminal.write(key + "\n")
+        return self.end(terminal)
 
     def assert_no_part_of(self, key: str, text: str):
         parts = [key[i:i + 8] for i in range(len(key) - 7)]
@@ -294,7 +329,8 @@ class StoreTheKey:
         self.assert_stored(self.KEY)
 
     def test_a_new_key_takes_the_place_of_the_old_one(self):
-        self.store(self.KEY, self.NEW_KEY)
+        self.store(self.KEY)
+        self.store(self.NEW_KEY)
         self.assert_stored(self.NEW_KEY)
         for name in self.profiles:
             self.assertEqual(read(self.home / name).count(self.LINE), 1)
@@ -305,35 +341,79 @@ class StoreTheKey:
         self.assert_stored(self.KEY)
 
     def test_what_is_not_a_key_changes_nothing(self):
-        self.assertIn("Nothing was changed", self.store(""))
-        self.assertEqual(self.files(), {})
-        self.store(self.KEY)
-        before = self.files()
         key = self.NEW_KEY
         bad = [
             "", "   ", "toque", key[:300] + " " + key[300:], key[:300] + "\u00f1" + key[300:], key + ";", f"'{key}'",
-            f'"{key}"', f"export TOQUE_API_KEY={key}", f"$(touch run){key}", f"`touch run`{key}", self.KEY[:600] + key,
+            f'"{key}"', f"export TOQUE_API_KEY={key}", f"$(touch run){key}", f"`touch run`{key}",
+            self.KEY[:310] + key,  # no longer: macOS takes 1024 bytes in a line, and not the end of a longer one
         ]  # fmt: skip
-        self.assertEqual(self.store(*bad).count("Nothing was changed.\r\n"), len(bad))
-        self.assertEqual(self.files(), before)
+        for before in ({}, None):  # with no key stored, and with one
+            if before is None:
+                self.store(self.KEY)
+                before = self.files()
+            terminal = self.ask()
+            for count, typed in enumerate(bad, 1):
+                terminal.write(typed + "\n")
+                terminal.wait_for_the_question(refused=count)
+            terminal.write("\x03")
+            self.end(terminal)
+            self.assertEqual(self.files(), before)
+
+    def test_the_lines_pasted_at_their_own_question_change_nothing(self):
+        # They are still in the clipboard, and nothing shows. A terminal gives them all at once or little by little.
+        lines = self.lines.splitlines(keepends=True)
+        for pause in (None, 0.01):
+            with self.subTest(pause=pause):
+                self.store(self.KEY)
+                before = self.files()
+                terminal = self.ask()
+                for part in lines if pause else [self.lines]:
+                    terminal.write(part)
+                    time.sleep(pause or 0)
+                terminal.wait_for_the_question(refused=len(lines))
+                self.assertEqual(self.files(), before)
+                terminal.write(self.NEW_KEY + "\n")
+                self.assertIn("Stored in", self.end(terminal))
+                self.assert_stored(self.NEW_KEY)
+
+    def test_one_enter_too_many_is_no_key(self):
+        self.store(self.KEY)
+        terminal = self.ask()
+        terminal.write("\n")
+        terminal.wait_for_the_question(refused=1)
+        terminal.write(self.NEW_KEY + "\n")
+        self.end(terminal)
+        self.assert_stored(self.NEW_KEY)
 
     def test_after_a_ctrl_c_the_terminal_shows_what_is_typed(self):
+        for refused in (0, 1):  # at the first question and at the second
+            with self.subTest(refused=refused):
+                terminal = self.ask()
+                terminal.write("toque\n" * refused)
+                terminal.wait_for_the_question(refused)
+                terminal.write(self.KEY[:200])
+                terminal.write("\x03")
+                terminal.wait_for_the_shell()
+                terminal.write("stty -a >mode\n")
+                self.end(terminal)
+                self.assertRegex(read(self.home / "mode"), r"[\s;]echo[\s;]")
+                self.assertEqual(set(self.files()), {"mode"})
+
+    def test_when_the_disk_is_full_the_old_key_stays(self):
+        self.store(self.KEY)
+        before = self.files()
         terminal = self.open()
         terminal.wait_for_the_shell()
-        terminal.write(self.lines)
+        terminal.write("trap '' XFSZ; ulimit -f 0\n" + self.lines)  # no file may grow, and that is an error
         terminal.wait_for_the_question()
-        terminal.write(self.KEY[:200])
-        terminal.write("\x03")
-        terminal.wait_for_the_shell()
-        terminal.write("stty -a >mode\n")
-        terminal.close()
-        self.assertRegex(read(self.home / "mode"), r"[\s;]echo[\s;]")
-        self.assertEqual(set(self.files()), {"mode"})
+        terminal.write(self.NEW_KEY + "\n")
+        self.assertIn("Could not write ~/.config/toque/env.\r\n", self.end(terminal))
+        self.assertEqual(self.files(), before)
 
     def test_the_key_is_not_an_argument_of_any_command(self):
         tools, log = self.tmp / "bin", self.tmp / "log"
         tools.mkdir()
-        for name in ("bash", "mkdir", "rm", "grep"):  # all that the lines may run
+        for name in ("bash", "mkdir", "mktemp", "rm", "mv", "grep"):  # all that the lines may run
             tool = tools / name
             tool.write_text(
                 f"#!/bin/sh\nprintf '%s\\n' \"{name} $*\" >>'{log}'\nexec '{shutil.which(name)}' \"$@\"\n",
@@ -345,7 +425,7 @@ class StoreTheKey:
         self.env["PATH"] = path
         self.assert_stored(self.KEY)
         ran = read(log)
-        for name in ("bash", "mkdir", "rm", "grep"):
+        for name in ("bash", "mkdir", "mktemp", "mv", "grep"):
             self.assertRegex(ran, re.compile(f"^{name} ", re.M))
         self.assert_no_part_of(self.KEY, ran)
 
@@ -360,11 +440,16 @@ class StoreTheKey:
 
     def test_a_link_in_its_place_is_not_followed(self):
         self.file.parent.mkdir(parents=True)
+        (self.home / "folder").mkdir()
         (self.home / "in git").write_text("old\n", encoding="utf-8")
-        self.file.symlink_to(self.home / "in git")
-        self.store(self.KEY)
-        self.assert_stored(self.KEY)
-        self.assertEqual(read(self.home / "in git"), "old\n")
+        for target in ("in git", "folder", "nothing"):
+            with self.subTest(target):
+                self.file.unlink(missing_ok=True)
+                self.file.symlink_to(self.home / target)
+                self.store(self.KEY)
+                self.assertEqual(set(self.files()), {".config/toque/env", "in git", *self.profiles})
+                self.assert_stored(self.KEY)
+                self.assertEqual(read(self.home / "in git"), "old\n")
 
     def test_a_folder_in_its_place_is_left_there(self):
         self.file.mkdir(parents=True)
@@ -440,6 +525,48 @@ class TestStoreTheKeyInZsh(StoreTheKey, unittest.TestCase):
         self.store(self.KEY)
         self.assertEqual(set(self.files()), {".config/toque/env", "z dir/.zshrc"})
         self.assert_stored(self.KEY)
+
+
+POWERSHELL = shutil.which(os.environ.get("TEST_POWERSHELL") or "powershell.exe")
+
+
+@unittest.skipUnless(POWERSHELL, "Windows PowerShell is not here, and TEST_POWERSHELL names no other")
+class TestStoreTheKeyInPowerShell(unittest.TestCase):
+    # In place of the person: it gives the next of the answers, and only as Read-Host gives what is not shown.
+    READ_HOST = """
+$script:next = 0
+function Read-Host([string]$Prompt, [switch]$AsSecureString) {
+  if (-not $AsSecureString) { throw 'the key would be shown' }
+  $secure = [Security.SecureString]::new()
+  foreach ($char in $script:answers[$script:next].ToCharArray()) { $secure.AppendChar($char) }
+  $script:next++
+  $secure
+}
+"""
+
+    def test_it_asks_until_it_has_a_key(self):
+        first, second = fake_key("a"), fake_key("b", 700)
+        lines = lines_that_store_the_key("powershell")
+        self.assertIn("'User'", lines)
+        lines = lines.replace("'User'", "'Process'")  # the environment of the test, not the one of the person
+        with tempfile.TemporaryDirectory() as tmp:
+            script = Path(tmp) / "store.ps1"
+            say = "[Console]::Out.WriteLine('<' + $env:TOQUE_API_KEY + '>')\n"  # in one line, however long
+            answers = f"$script:answers = '{first}', '', '{first} {second}', '  {second} '\n"
+            script.write_text(answers + self.READ_HOST + lines + say + lines + say, encoding="utf-8")
+            kept = ("PATH", "PATHEXT", "SYSTEMROOT", "WINDIR", "COMSPEC", "TEMP", "TMP", "PROGRAMDATA")
+            env = {name: os.environ[name] for name in kept if name in os.environ}
+            env.update(HOME=tmp, USERPROFILE=tmp, DOTNET_SYSTEM_GLOBALIZATION_INVARIANT="1")
+            result = subprocess.run(
+                [POWERSHELL, "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", str(script)],
+                env=env, stdin=subprocess.DEVNULL, capture_output=True, text=True, encoding="utf-8", errors="replace",
+            )  # fmt: skip
+        self.assertEqual(re.findall("<(.*)>", result.stdout), [first, second], result.stderr)
+        said = re.sub("<.*>", "", result.stdout)
+        self.assertEqual(len(REFUSED.findall(said.encode())), 2)
+        self.assertEqual(said.count("Stored"), 2)
+        self.assertNotIn(first[:20], said)
+        self.assertNotIn(second[:20], said)
 
 
 if __name__ == "__main__":

@@ -19,14 +19,17 @@ A key can send and spend credits, has no scopes, and lasts 10 years. So:
 - **Never ask for it.** Tell the person why: "Don't paste your API key here: whoever reads it can send SMS and spend
   your credits. It goes from the dashboard straight to your own terminal."
 - **Ask only whether it is set**, as in "Look first". Never run what would show it: `env`, `printenv`, `set`, `export`,
-  `echo "$TOQUE_API_KEY"`, `Get-ChildItem Env:`. Never open `~/.config/toque/env`, nor a shell profile such as
-  `~/.zshrc`: it may have a key.
+  `echo "$TOQUE_API_KEY"`; in PowerShell `$env:TOQUE_API_KEY` alone, `Get-ChildItem Env:` and
+  `[Environment]::GetEnvironmentVariable`.
+- **Never open the files that may have it, nor search in them**: `~/.config/toque/env`, a shell profile such as
+  `~/.zshrc`, and the `.env` files of a project.
 - **The person stores it, in their own terminal.** Not here with the `!` prefix, which puts the command and its output
   in the conversation.
 - **It goes only where step 3 puts it.** Never in `settings.json`, never as an option of a command, and never in a
   project's `.env` unless git ignores that file.
-- **A key that was pasted here is lost.** Do not use it, not even "just this once", and do not repeat it. Tell them to
-  revoke it at https://toque.cc/dashboard/apikeys, make another, and store that one with step 3.
+- **A key that was pasted here is lost**, and so is one in a picture of the page of keys. Do not use it, not even "just
+  this once", and do not repeat it. Tell them to revoke it at https://toque.cc/dashboard/apikeys, make another, and
+  store that one with step 3.
 
 ## Look first
 
@@ -44,8 +47,7 @@ Then go to the first step that is missing:
   - **It is set there and not here**: Claude Code was opened before the key was stored, or not from that terminal. They
     close it and run `claude` in that terminal, in this folder (`claude --continue` goes on with this conversation). If
     it was opened from the dock, a menu or an editor, they quit that program whole and open it again; if the key is
-    still not set here, they run `claude` in the terminal. If a new terminal does not have the key, step 3 makes it
-    last.
+    still not set here, they run `claude` in the terminal. If a new terminal has no key, step 3 makes it last.
 
 ## Step 1. An account
 
@@ -56,15 +58,15 @@ credits at https://toque.cc/dashboard/billing. Credits are for sending: the rest
 
 It is how a program says whose account it uses. They make it at https://toque.cc/dashboard/apikeys: one for each system,
 with its name, and revoked when it is not needed. The page shows the key only once: it stays open until step 3 is done.
+The page also suggests typing an export of the key. Not that: it stays in the history of the terminal. Step 3 does it.
 
 ## Step 3. The key in `TOQUE_API_KEY`
 
-It is where the CLI and their code look for the key. Give the person the lines for their system, word for word, and
-this:
+It is where the CLI and their code look for it. Give the person the lines for their system, word for word, and this:
 
 1. Open a terminal of your own, outside Claude Code.
-2. Paste all the lines at once and press Enter. (In Claude Code, `/copy` copies them as they are.)
-3. When it says `Paste the API key`, and not before, paste the key and press Enter. The key is not shown.
+2. Paste all the lines at once and press Enter. (In Claude Code, `/copy` copies them: choose the block, not all.)
+3. When it says `Paste the API key`, and not before, copy the key, paste it and press Enter. The key is not shown.
 4. Close Claude Code, start it in a **new** terminal, and run `/toque:setup` again. It reads the environment only when
    it starts.
 
@@ -74,24 +76,29 @@ On Linux, macOS and WSL, the same lines for bash, zsh and fish:
 
 ```sh
 zsh="$ZSH_VERSION" zdir="$ZDOTDIR" fish="$__fish_config_dir" bash -c '
-read -rsp "Paste the API key once (nothing shows), then Enter: " key; echo
-LC_ALL=C; valid="^[[:space:]]*([A-Za-z0-9._-]{100,})[[:space:]]*$"
-if [[ ${#key} -gt 1000 || ! $key =~ $valid ]]; then
-  echo "Not an API key (${#key} characters). Nothing was changed."; exit 1
-fi
-umask 077; mkdir -p ~/.config/toque && rm -f ~/.config/toque/env &&
-  echo "export TOQUE_API_KEY=${BASH_REMATCH[1]}" >~/.config/toque/env ||
-  { echo "Could not write ~/.config/toque/env."; exit 1; }
+file=~/.config/toque/env
 line="[ ! -r ~/.config/toque/env ] || . ~/.config/toque/env"
 for f in ~/.{bash_profile,bash_login,profile}; do [ -r "$f" ] && break; done
 set -- ~/.bashrc "$f"
 [ "$zsh" ] && set -- "${zdir:-$HOME}/.zshrc"
 [ "$fish" ] && set -- "$fish/config.fish" && line=${line/ . / source }
-for f; do
-  grep -qxF "$line" "$f" 2>/dev/null || printf "\n%s\n" "$line" >>"$f" ||
-    echo "Could not write in $f. Add this line to it: $line"
+ask="Paste the API key once, then Enter. Nothing shows. Ctrl-C stops: "
+LC_ALL=C; valid="^[[:space:]]*([A-Za-z0-9._-]{100,})[[:space:]]*$"
+until read -rsp "${ask:?}" key || break; echo
+  [[ ${#key} -le 1000 && $key =~ $valid ]]; do
+  echo "Not an API key (${#key} characters). Nothing was changed."
 done
-echo "Stored in ~/.config/toque/env. Start Claude Code in a new terminal."
+if key=${BASH_REMATCH[1]:?no key, nothing was changed} &&
+  mkdir -p ~/.config/toque && new=$(mktemp "$file.XXXXXX") &&
+  echo "export TOQUE_API_KEY=$key" >"$new" &&
+  { [ ! -L "$file" ] || rm -f "$file"; } && [ ! -d "$file" ] &&
+  mv -f "$new" "$file"; then
+  for f; do
+    grep -qxF "$line" "$f" 2>/dev/null || printf "\n%s\n" "$line" >>"$f" ||
+      echo "Could not write in $f. Add this line to it: $line"
+  done
+  echo "${new:+Stored in $file. Start Claude Code in a new terminal.}"
+else rm -f "$new"; echo "Could not write ~/.config/toque/env."; fi
 '
 ```
 
@@ -103,14 +110,18 @@ On Windows, in PowerShell:
 ```powershell
 & {
   $ErrorActionPreference = 'Stop'
-  $typed = Read-Host 'Paste the API key once, then Enter' -AsSecureString
-  $key = [Net.NetworkCredential]::new('', $typed).Password.Trim()
-  if ($key -cnotmatch '\A[A-Za-z0-9._-]{100,1000}\z') {
-    "Not an API key ($($key.Length) characters). Nothing was changed."
-  } else {
-    [Environment]::SetEnvironmentVariable('TOQUE_API_KEY', $key, 'User')
-    'Stored for your Windows user. Close every terminal window, open a new'
-    'one, and start Claude Code in it.'
+  $ask = 'Paste the API key once, then Enter. Ctrl+C stops'
+  while ($true) {
+    $typed = Read-Host $ask -AsSecureString
+    $k = [Net.NetworkCredential]::new('', $typed).Password
+    if ($k -cmatch '\A\s*[A-Za-z0-9._-]{100,1000}\s*\z') {
+      [Environment]::SetEnvironmentVariable(
+        'TOQUE_API_KEY', $k.Trim(), 'User')
+      'Stored for your Windows user. Close every terminal window, open a'
+      'new one, and start Claude Code in it.'
+      break
+    }
+    "Not an API key ($($k.Length) characters). Nothing was changed."
   }
 }
 ```
@@ -119,8 +130,10 @@ They keep the key in the environment of the Windows user. If Ctrl+V does not pas
 
 What can go wrong:
 
-- `Not an API key`: a key has some 600 to 700 letters, digits, `.`, `_` and `-`, and no quotes or spaces. All the lines
-  again, and the key pasted once.
+- `Not an API key`: nothing was changed, and it asks again. It may be one Enter too many, or these lines, which were
+  still in the clipboard. A key has some 600 to 700 letters, digits, `.`, `_` and `-`: they copy it whole and
+  paste it once.
+- Enter does nothing: too much was pasted. Ctrl-C, and all the lines again.
 - The key was pasted where a command goes: it is in the history of the terminal. Revoke it and make another.
 - `Could not write ~/.config/toque/env`: a folder is in its place, or it is not theirs. They move it and try again.
 - `Could not write in` a profile: the key is stored but nothing loads it. That file is read-only, so another program
@@ -145,14 +158,15 @@ says and what to do:
 
 - `Add ... to your PATH`: until Claude Code is opened again, call it here as `"$HOME/.local/bin/toque"`. For new
   terminals, the person runs the line of their shell in their own:
-  - zsh: `printf '\n%s\n' 'export PATH="$HOME/.local/bin:$PATH"' >>"${ZDOTDIR:-$HOME}/.zshrc"`
+  - zsh: `printf '\n%s\n' 'export PATH="$HOME/.local/bin:$PATH"' >>~/.zshrc`. If they have a `ZDOTDIR`, the `.zshrc` of
+    that folder in its place.
   - bash: `printf '\n%s\n' 'export PATH="$HOME/.local/bin:$PATH"' >>~/.bashrc`. On macOS, `~/.bash_profile` in its
     place, or `~/.profile` if that is the one there.
   - fish: `fish_add_path ~/.local/bin`
   - Windows: "Edit environment variables for your account", and `%USERPROFILE%\.local\bin` as a new entry of `Path`.
 - `Another toque ... comes first`: an older one is somewhere else. Use the full path here. They remove the old one.
 - `published without checksums`: nothing is wrong on their machine, and nothing was installed. They run this setup again
-  when there is a later version.
+  when there is a later version. An older `toque` stays as it was: it does for step 5, and campaigns need 0.6.1.
 - `does not match`: once more, and if it fails again, stop there.
 - `curl is needed`: they install it with the package manager of their system, and you run the installer again.
 - `no binary for` or `There is no toque for`: it exists for Linux and macOS, on amd64 and arm64, and for Windows.
@@ -165,7 +179,8 @@ it has not been tried.
 
 It sends nothing: `toque version`, and then `toque sms list --limit 1`, with the full path if step 4 said so. A list, or
 `No bulk SMS jobs found`, says that the key and the CLI work. Tell them so, and what they can do now: `/toque:integrate`
-to send from their own code, and `/toque:campaign` to launch a campaign.
+to send from their own code, and `/toque:campaign` to launch a campaign. A campaign looks for `toque` in the `PATH`: if
+the full path was needed, they open Claude Code again in a new terminal before it.
 
 - 401, or `authentication failed`: it is the key. If they stored another one after Claude Code was opened, they open it
   again. If not, that key is wrong or revoked, or their profile sets an older one after the line of step 3, which they
