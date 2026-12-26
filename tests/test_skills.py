@@ -788,7 +788,7 @@ class TestIntegrate(unittest.TestCase):
                 "24 hours after the first request toque forgets the key",
                 "It follows no redirect",
                 "It goes on only if `valid` is `true`, `creditsMissing` is 0",
-                "The row is written first",
+                "**The row is written first**, `pending`, with a unique `name` such as",
                 "Only the cron writes it",
                 "Who changes no row stops",
                 "The code never creates it again after a 504 or after no answer",
@@ -804,6 +804,7 @@ class TestIntegrate(unittest.TestCase):
                 "a table of its own, unique by what it is of (the `event`, or the `name` and the `due`)",
                 "Who can write that row tells, and who cannot says nothing",
                 "in a transaction that ends when it was told",
+                "All that is told in one turn goes in one email, with its list",
                 "**Somebody is told** of each one that is `refused` or `unconfirmed`",
                 "of one that an hour after its `due` is still `pending` or `sending`",
                 "of a night that an hour after its time has no row",
@@ -1113,28 +1114,33 @@ class Campaigns:
                 self.ask(row["name"], row["messages"], row["upload_id"])
             else:
                 self.look(row)
+        news = []
         for name, due in nights:
             there = self.db.execute("SELECT 1 FROM campaigns WHERE name = ?", (name,)).fetchone()
             if not there and self.clock() - due > self.HOUR:
-                self.tell(name, due, "no row")
+                news.append((name, due, "no row"))
         for row in self.db.execute("SELECT * FROM campaigns").fetchall():
             if row["state"] in ("refused", "unconfirmed"):
-                self.tell(row["name"], row["due"], row["state"])
+                news.append((row["name"], row["due"], row["state"]))
             elif row["state"] == "created" and row["answer"] == "found in the list":
-                self.tell(row["name"], row["due"], row["href"])
+                news.append((row["name"], row["due"], row["href"]))
             elif row["state"] != "created" and self.clock() - row["due"] > self.HOUR:
-                self.tell(row["name"], row["due"], "still " + row["state"])
+                news.append((row["name"], row["due"], "still " + row["state"]))
+        self.tell(news)
 
-    def tell(self, name: str, due: float, what: str) -> None:
-        """Who can write its row tells it, and the row stays only if it was told."""
+    def tell(self, news: list) -> None:
+        """One email with a line for each thing whose row this can write. The rows stay only if it was sent."""
         with contextlib.suppress(ConnectionError):
             self.db.execute("BEGIN IMMEDIATE")
             try:
-                if self.db.execute("INSERT OR IGNORE INTO told VALUES (?, ?, ?)", (name, due, what)).rowcount:
+                write = "INSERT OR IGNORE INTO told VALUES (?, ?, ?)"
+                lines = [f"{name}: {what}" for name, due, what in news
+                         if self.db.execute(write, (name, due, what)).rowcount]  # fmt: skip
+                if lines:
                     if self.mail_fails:
                         self.mail_fails -= 1
                         raise ConnectionError("no mail")
-                    self.told.append(f"{name}: {what}")
+                    self.told.append("\n".join(lines))
                 self.db.execute("COMMIT")
             except ConnectionError:
                 self.db.execute("ROLLBACK")
@@ -1442,7 +1448,7 @@ class TestACampaignOfIntegrate(unittest.TestCase):
                 self.assertEqual((code.row(self.NAME)["state"], api.creations), (state, asked))
 
     def minutes_go_by(self, api: KeyedApi, minutes: int, nights=()) -> None:
-        """One timer alone, each minute. What it says goes in `told`."""
+        """One timer alone, each minute. The emails that it sends go in `told`."""
         with self.process(api) as code:
             for _ in range(minutes):
                 self.now += 60
@@ -1507,6 +1513,14 @@ class TestACampaignOfIntegrate(unittest.TestCase):
             code.cron(self.NAME)
             self.minutes_go_by(api, 8 * 60)
             self.assertEqual(self.told, [f"{self.NAME}: still sending", f"{self.NAME}: unconfirmed"])
+
+    def test_what_is_told_in_one_turn_is_one_email(self):
+        with self.night() as (api, code):
+            api.checks = [error(401, "unauthorized")] * 5
+            names = [f"{self.NAME}, part {number} of 5" for number in range(1, 6)]
+            code.db.executemany("INSERT INTO campaigns (name, due) VALUES (?, ?)", [(n, self.now) for n in names])
+            self.minutes_go_by(api, 5)
+            self.assertEqual(self.told, ["\n".join(f"{name}: refused" for name in names)])
 
     def test_two_timers_tell_it_once(self):
         with self.night(LOST) as (api, code):

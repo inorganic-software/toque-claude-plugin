@@ -59,7 +59,7 @@ https://toque.cc/dashboard/singlesms. If it is there as `sent` or `delivered`, i
 **It is said once, and it is not lost.** What was said goes in a table of its own, unique by what it is of (the `event`,
 or the `name` and the `due`) and by what is said (`refused`, `still pending`, `no row`...). Who can write that row
 tells, and who cannot says nothing. It is written in a transaction that ends when it was told: one that fails is said in
-the next turn, as here twice is better than never.
+the next turn, as here twice is better than never. All that is told in one turn goes in one email, with its list.
 
 **What a person sends again** is a new row, with a new key and an `event` of its own, such as
 `order 1042 shipped, again 1`. Only what a person does writes one of those. With the same `event` nothing would be
