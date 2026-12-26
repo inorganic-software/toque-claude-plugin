@@ -1695,7 +1695,7 @@ class BuildTest(CampaignTest):
                     code, out, err = self.run_here("build", source, "--phone", "movil", "--out", self.out)
                 self.assertEqual((code, out), (1, ""))
                 self.assertIn(reason, err)
-                self.assertNotIn("bug", err)
+                self.assertNotIn("has a bug", err)
                 self.assertEqual(files_in(self.out), {})
 
     def test_the_data_goes_only_where_git_leaves_it_out(self):
@@ -1908,7 +1908,7 @@ class SplitTest(CampaignTest):
                     code, out, err = self.run_here("split", self.out, "--max-bytes", 200)
                 self.assertEqual((code, out), (1, ""))
                 self.assertIn("part-2", err)
-                self.assertNotIn("bug", err)
+                self.assertNotIn("has a bug", err)
                 self.assertEqual(files_in(self.out), before)
 
     def test_the_earlier_parts_are_all_taken_away_or_none(self):
@@ -1983,7 +1983,7 @@ class SplitTest(CampaignTest):
         with mock.patch.object(recipients, "_cut", side_effect=ValueError("Zulema")):
             code, _, err = self.run_here("split", self.out, "--max-bytes", 200)
         self.assertEqual(code, 1)
-        self.assertIn("bug", err)
+        self.assertIn("has a bug", err)
         self.assert_no_secret(err)
         self.assertNotIn(".lock", files_in(self.out))
 
