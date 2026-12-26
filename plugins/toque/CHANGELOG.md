@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.2.0 (2026-12-26)
+
+- `/toque:setup`: from no account to a `toque` command that works. You store the API key in your own terminal, and it
+  does not pass through the conversation.
+- `/toque:campaign`: an SMS campaign from an Excel file, a CSV, a JSON or a database. Claude writes the message with you
+  and says what it costs before you decide. It works with the names of the columns and the counts of your list, and not
+  with the data of your customers. It also follows a campaign, stops it, and does not repeat one that may have gone out.
+- `/toque:integrate`: SMS from your own code with the API, or from a script or CI with the `toque` command, with tests
+  against a stand-in for the API, and with what is needed not to send the same SMS twice.
+- Claude Code asks you before a command that sends an SMS. It does not see a send inside a script or a program of yours.
+- It needs Claude Code 2.1.211 or later and, for campaigns, Python 3.9 or later and `toque` 0.6.1 or later.
+
 ## 0.1.0 (2026-12-26)
 
 - First release: an empty plugin, with no skills yet.
