@@ -1,7 +1,8 @@
 # Without Python
 
-With no Python 3.9 or later there is nothing here that reads their file, so the list has to come ready from the program
-where it is: the person exports it, or arranges it in their spreadsheet. You do not open it to help.
+Python 3.9 or later is at https://www.python.org/downloads/: offer it first. Without it there is nothing here that reads
+their file, so the list has to come ready from the program where it is: the person exports it, or arranges it in their
+spreadsheet. You do not open it to help.
 
 1. The folder, in the one of the project, and then `DIR` is `toque-campaigns/NAME`:
 

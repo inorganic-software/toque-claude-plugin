@@ -9,6 +9,7 @@ import re
 import shlex
 import shutil
 import signal
+import sqlite3
 import subprocess
 import tempfile
 import threading
@@ -184,6 +185,9 @@ class TestSetup(unittest.TestCase):
         self.assertRegex(text, r"SetEnvironmentVariable\(\s*'TOQUE_API_KEY', .*, 'User'\)\n")
 
 
+# What fits in one part, and in each of them when there are more: in the basic alphabet of an SMS, and in the other one.
+BASIC_PARTS, OTHER_PARTS = (160, 153), (70, 67)
+
 # The basic alphabet of an SMS, GSM 03.38, and the characters that take two places in it. The standard has `Ç` where the
 # table of unicode.org has `ç`, so `ç` counts as out of it.
 BASIC = set(
@@ -195,9 +199,9 @@ ESCAPED = set("^{}\\[~]|€")
 
 def parts(message: str) -> int:
     if set(message) <= BASIC | ESCAPED:
-        size, one, each = len(message) + sum(char in ESCAPED for char in message), 160, 153
+        size, (one, each) = len(message) + sum(char in ESCAPED for char in message), BASIC_PARTS
     else:
-        size, one, each = len(message), 70, 67
+        size, (one, each) = len(message), OTHER_PARTS
     return 1 if size <= one else -(-size // each)
 
 
@@ -210,13 +214,21 @@ class TestCampaign(unittest.TestCase):
     def body(self) -> str:
         return read(CAMPAIGN).split("\n---\n", 1)[1]
 
+    @staticmethod
+    def lines(path: Path) -> list:
+        """The lines of the code blocks of a file, also of the ones inside a list, each command in one."""
+        found = re.findall(r"^( *)```\w*\n(.*?)^\1```$", read(path), re.M | re.S)
+        return [line for _, block in found for line in block.replace("\\\n", " ").splitlines()]
+
+    def step(self, start: str) -> str:
+        """The text of a part of the skill, by how its title starts."""
+        return self.body().split(f"\n## {start}", 1)[1].split("\n## ", 1)[0]
+
     def commands(self, script: str) -> list:
         """The arguments of each call to a script of the plugin, in a block or in a line."""
         found = []
         for path in self.FILES:
-            text = read(path)
-            codes = [line for _, block in blocks(path) for line in block.replace("\\\n", " ").splitlines()]
-            codes += re.findall(rf"`({re.escape(script)} [^`]+)`", text)
+            codes = self.lines(path) + re.findall(rf"`({re.escape(script)} [^`]+)`", read(path))
             for code in codes:
                 words = shlex.split(code)
                 found += [words[place + 1:] for place, word in enumerate(words) if word.split("/")[-1] == script]
@@ -240,11 +252,14 @@ class TestCampaign(unittest.TestCase):
         self.assertIn("toque sms check --no-preview", self.body())
 
     def test_what_shows_the_customers_is_in_no_command(self):
-        shows = r"\b(cat|less|more|head|tail|grep|sed|awk|cut|sort|open)\b[^|]*\.(csv|tsv|xlsx)\b|sms\s+messages|--json"
+        shows = (
+            r"\b(cat|less|more|head|tail|grep|sed|awk|cut|sort|open)\b[^|]*(\.(csv|tsv|xlsx)|errors\.txt)\b"
+            r"|sms\s+messages|--json|(?<!&& )cat DIR/count"  # the count is shown only when the client ended with 0
+        )
         for path in self.FILES:
-            for _, text in blocks(path):
-                with self.subTest(path.name, text=text):
-                    self.assertNotRegex(text, shows)
+            for line in self.lines(path):
+                with self.subTest(path.name, line=line):
+                    self.assertNotRegex(line, shows)
 
     def test_it_has_the_addresses(self):
         for address in ("https://toque.cc/dashboard/bulksms", "https://toque.cc/dashboard/billing", "`/toque:setup`"):
@@ -254,14 +269,25 @@ class TestCampaign(unittest.TestCase):
         allowed = frontmatter(CAMPAIGN)["allowed-tools"]
         self.assertNotRegex(allowed, "send|single|cancel|messages")
 
-    def test_the_script_is_run_as_it_is_allowed(self):
+    def test_the_commands_are_as_they_are_allowed(self):
         # A rule is compared with the text of the command, quotes included.
-        allowed = [rule[len("Bash("):-len("*)")] for rule in rules(CAMPAIGN) if "recipients.py" in rule]
-        self.assertEqual(len(allowed), 1)
-        lines = [line for _, text in blocks(CAMPAIGN) for line in text.splitlines() if "recipients.py" in line]
-        self.assertTrue(lines)
-        for line in lines:
-            self.assertTrue(line.startswith(allowed[0]), line)
+        for name, files in (("recipients.py", [CAMPAIGN]), ("toque sms check", self.FILES)):
+            allowed = [rule[len("Bash("):-len("*)")] for rule in rules(CAMPAIGN) if name in rule]
+            self.assertEqual(len(allowed), 1)
+            lines = [line.strip() for path in files for line in self.lines(path) if name in line]
+            self.assertTrue(lines)
+            for line in lines:
+                with self.subTest(line):
+                    self.assertTrue(line.startswith(allowed[0]))
+
+    def test_a_check_that_shows_messages_is_not_allowed(self):
+        # The CLI prints the first one, to go on with a check that was cut.
+        for command in (
+            "toque sms check --template DIR/message.txt --upload 0123456789abcdef0123456789abcdef",
+            "toque sms check --json --template DIR/message.txt --csv DIR/recipients.csv",
+        ):
+            for rule in rules(CAMPAIGN):
+                self.assertFalse(fnmatch.fnmatchcase(command, rule.split("(", 1)[1][:-1]), rule)
 
     def test_the_script_takes_every_example(self):
         parser, used = recipients._parser(), set()
@@ -269,6 +295,15 @@ class TestCampaign(unittest.TestCase):
             with self.subTest(words):
                 used.add(parser.parse_args(words).command)
         self.assertEqual(used, {"init", "inspect", "build", "split"})
+        # Without them, `build` takes another sheet, and the rows that a filter hides.
+        for step, command, flags in (
+            ("Step 3", "inspect", ["--sheet"]), ("Step 4", "build", ["--sheet", "--skip-hidden"]),
+        ):  # fmt: skip
+            for flag in flags:
+                with self.subTest(step, flag=flag):
+                    self.assertIn(f"`{flag}", self.step(step))
+            words = next(words for words in self.commands("recipients.py") if words[0] == command)
+            parser.parse_args([*words, "--sheet", "Enero", *flags[1:]])
         for words in self.commands("send-campaign.sh"):
             with self.subTest(words):
                 self.assertRegex(" ".join(words), r"^DIR(/\S+)?( --upload ID)?( --again)?$")
@@ -277,8 +312,12 @@ class TestCampaign(unittest.TestCase):
         text = " ".join(" ".join(map(read, self.FILES)).split())
         plugin = PLUGINS / "toque"
         sources = {
-            plugin / "scripts/recipients.py": ("To check first", "Columns of recipients.csv", ".lock"),
-            plugin / "scripts/send-campaign.sh": ("not-confirmed", "failed", ".lock"),
+            plugin / "scripts/recipients.py": (
+                "To check first", "Columns of recipients.csv", ".lock", "(the others: ", "may have been sent",
+            ),
+            plugin / "scripts/send-campaign.sh": (
+                "not-confirmed", "failed", ".lock", "was sent already", "may be running",
+            ),
             plugin / "hooks/confirm-send.sh": (
                 "This sends real SMS and spends credits", "Esto envía SMS reales y gasta créditos",
             ),
@@ -340,14 +379,77 @@ class TestCampaign(unittest.TestCase):
         self.assertNotRegex(text, r"PGPASSWORD|MYSQL_PWD|SQLCMDPASSWORD|--password|\s-p\S|\s-P\s|://[^/\s]*:[^/\s]*@")
         for client in ("psql", "mysql", "sqlite3", "bq", "sqlcmd"):
             with self.subTest(client):
-                commands = [
-                    line for _, block in blocks(self.DATABASES) for line in block.replace("\\\n", " ").splitlines()
-                    if re.search(rf"(^|\s){client}\s", line) and "query.sql" in line
-                ]  # fmt: skip
-                self.assertTrue(commands)
-                for command in commands:  # a dry run and a count have no data
-                    if "--dry_run" not in command:
-                        self.assertRegex(command, r"(>|-o|--output=)\s*DIR/source\.[ct]sv")
+                exports, counts = self.queries(client)
+                for command in exports:
+                    self.assertRegex(command, r"(>|-o|--output=)\s*DIR/source\.[ct]sv")
+                # An error can quote a customer's value: psql gives its code, and the others write it in a file.
+                for command in exports + counts:
+                    self.assertRegex(command, r"VERBOSITY=sqlstate|2>&1|2> DIR/errors\.txt|-o DIR/source\.csv")
+
+    def queries(self, client: str) -> tuple:
+        """The commands that export with a client, and the ones that count. A dry run has no data."""
+        lines = [line for line in self.lines(self.DATABASES) if re.search(rf"(^|\s){client}\s", line)]
+        exports = [line for line in lines if "query.sql" in line and "--dry_run" not in line]
+        counts = [line for line in lines if "count.sql" in line]
+        self.assertTrue(exports and counts)
+        return exports, counts
+
+    def test_what_keeps_things_safe_is_there(self):
+        exports, counts = 0, 1
+        for client, which, needed in (
+            ("psql", exports, "PGOPTIONS='-c default_transaction_read_only=on'"),
+            ("psql", counts, "PGOPTIONS='-c default_transaction_read_only=on'"),
+            ("psql", exports, "-v ON_ERROR_STOP=1"),
+            ("psql", counts, "-v ON_ERROR_STOP=1"),  # without it, an error ends with 0
+            ("psql", exports, "-v VERBOSITY=sqlstate"),
+            ("psql", counts, "-v VERBOSITY=sqlstate"),
+            ("mysql", exports, "--init-command='SET SESSION TRANSACTION READ ONLY'"),
+            ("mysql", counts, "--init-command='SET SESSION TRANSACTION READ ONLY'"),
+            ("sqlite3", exports, " -readonly "),
+            ("sqlite3", counts, " -readonly "),
+            ("bq", exports, " --max_rows="),
+            ("sqlcmd", exports, " -b "),
+            ("sqlcmd", counts, " -b "),
+        ):
+            with self.subTest(client, which=("export", "count")[which], needed=needed):
+                for command in self.queries(client)[which]:
+                    self.assertIn(needed, command)
+
+    def test_an_empty_amount_is_not_zero(self):
+        # In SQLite, printf('%.2f', NULL) is 0.00.
+        formula = re.search(r"CASE WHEN total IS NULL THEN '' ELSE [^`]* END", " ".join(read(self.DATABASES).split()))
+        self.assertTrue(formula)
+        with sqlite3.connect(":memory:") as database:
+            query = f"SELECT {formula[0]} FROM (SELECT NULL AS total UNION ALL SELECT 1234.5)"
+            rows = database.execute(query).fetchall()
+        database.close()
+        self.assertEqual(rows, [("",), ("1234,50",)])
+
+    def test_its_numbers_are_the_ones_of_the_plugin(self):
+        sender = read(PLUGINS / "toque/scripts/send-campaign.sh")
+        text, template = " ".join(map(read, self.FILES)), read(self.TEMPLATE)
+        self.assertEqual(set(re.findall(r"\b(\d{6,}) bytes", text)), {str(recipients.MAX_REQUEST_BYTES)})
+        self.assertIn(f"{recipients.MAX_MESSAGE_CHARS} characters", template)
+        self.assertIn(f"{re.search('need message.txt ([0-9]+)', sender)[1]} bytes", template)
+        lowest = re.search(r"has to be ([\d.]+) or later", sender)[1]
+        self.assertEqual(re.findall(r"`toque version`, which must be ([\d.]+) or later", self.body()), [lowest])
+        rows = re.findall(r"^\| (All in|One or more out of) .* \| (\d+) \| (\d+) \|$", template, re.M)
+        self.assertEqual(
+            rows, [("All in", *map(str, BASIC_PARTS)), ("One or more out of", *map(str, OTHER_PARTS))]
+        )
+        self.assertIn(f"from {BASIC_PARTS[0]} characters to {OTHER_PARTS[0]}", " ".join(self.body().split()))
+
+    def test_the_clean_up_deletes_only_what_the_skill_makes(self):
+        command = next(line for line in self.lines(CAMPAIGN) if line.startswith("find DIR"))
+        made = ["recipients.csv", "rejected.csv", "sample.csv", "source.csv", "source.tsv", "count.txt", "errors.txt",
+                "part-1/recipients.csv", "test-1/recipients.csv"]  # fmt: skip
+        kept = ["message.txt", "sent.txt", "query.sql", "part-1/sent.txt", "clientes.csv", "a.tsv", "a.xlsx"]
+        names = shlex.split(command.replace("\\(", "").replace("\\)", ""))
+        patterns = [names[place + 1] for place, word in enumerate(names) if word == "-name"]
+        for name in made + kept:
+            with self.subTest(name):
+                deleted = any(fnmatch.fnmatchcase(name.split("/")[-1], pattern) for pattern in patterns)
+                self.assertEqual(deleted, name in made)
 
 
 def fake_key(letter: str, size: int = 650) -> str:

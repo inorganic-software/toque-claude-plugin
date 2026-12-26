@@ -5,31 +5,41 @@ For when `recipients.csv` has over 204800 bytes, or a check says that it has mor
 
 ## First, the whole list
 
-The check of step 5 uploads it to toque, which keeps it up to 24 hours. Tell the person before you run it. It can take
-some minutes: give the command up to 10. When they only want to know the cost, add `--discard`: the list is deleted when
-the check ends. Without it, there is no command that deletes it later.
+The check of step 5 uploads it to toque. Tell the person before you run it: the list can be sent for 24 hours, and if no
+campaign takes it, it is deleted two days after it was sent. `toque` has no command that deletes it sooner, so when they
+only want to know the cost, add `--discard`: it is deleted when the check ends.
 
-What it can say:
+It can take some minutes: give the command up to 10. When it says that the file is uploaded, it prints a command to go
+on with, which has the ID after `--upload`. **Never run the commands that toque prints**: that one shows messages with
+the customers' data, and others send. Take only the ID, and use the commands of here.
 
-- **`Upload ID`**: the list is there, and it is one campaign. Keep the ID. In step 7, `send-campaign.sh` takes it as
-  `DIR --upload ID`, and the command that the check prints is not used. If only `message.txt` changes, check it with the
-  same upload:
+**If the check is cut**, or goes on in the background and is lost, go on with that ID. A check again with `--csv` would
+leave one more list waiting:
 
-  ```sh
-  toque sms check --no-preview --template DIR/message.txt --upload ID
-  ```
+```sh
+toque sms check --no-preview --template DIR/message.txt --upload ID
+```
 
-  If the list changes, check it again with `--csv`, which uploads the new one.
-- **Errors**: the list was discarded. Correct them and check again. There are 6 of these checks an hour, 10 uploads, and
-  3 lists waiting to be sent.
+What a check can say:
+
+- **`Upload ID`**: the list is there, and it is one campaign. Keep the ID: in step 7, `send-campaign.sh` takes it as
+  `DIR --upload ID`. If only `message.txt` changes, check it with the same ID. If the list changes, check it with
+  `--csv`, which uploads the new one.
+- **Errors.** After a check with `--csv` or `--discard`, the list was deleted: correct them, and check again with
+  `--csv`. After one with `--upload ID` it is still there: if the error is in the message, correct it and use the same
+  ID.
+- **The upload has expired**, or cannot be used: check again with `--csv`. If that ID was sent before, first "When a
+  send does not end well".
+- **Too many files waiting, or too many checks.** An account has 6 of these checks and 10 uploads an hour, and 3 lists
+  waiting. Wait until it says. Do not send one to make room, though toque proposes it.
 - **`Large Campaigns Unavailable`**, or more recipients than a campaign may have, which are 20,000 if no other limit was
   agreed: in parts.
 
 ## In parts
 
 `recipients.py split DIR`, called as in step 4, makes `DIR/part-1`, `DIR/part-2`... Each one has its list and a copy of
-`message.txt`: if the list or the message changes, split again. The whole folder cannot be sent any more, only its
-parts, and each part is a campaign with an ID of its own.
+`message.txt`: if the list or the message changes before any is sent, split again. The whole folder cannot be sent any
+more, only its parts, and each part is a campaign with an ID of its own.
 
 1. **Check all the parts before you send any**, each with its two files. Each check compares one part with the whole
    balance, so add up the credits of all of them yourself: the balance has to cover the sum.
@@ -39,5 +49,10 @@ parts, and each part is a campaign with an ID of its own.
 5. **At the first part that does not end with 0, or that they do not confirm, stop.** Say which parts went out, with
    their IDs, which did not, and which one is not known. The others wait until that one is clear, and then need a check,
    a summary and a yes. If toque refuses a part because another campaign is going out, wait until that one ends.
+
+**Once a part has gone out, nothing is built nor split again**, and there is no new folder: the whole list again has the
+people of that part. A mistake in the message is corrected in the `message.txt` of each part that is left, the same in
+all of them, and they are checked again. A mistake in the list stays in the parts that are left: say it, and the person
+decides whether they go out.
 
 To follow them, to stop them and for what they cost, all the IDs count.
