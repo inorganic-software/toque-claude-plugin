@@ -384,6 +384,11 @@ class Claude:
         self.make_the_campaign()
         self.end(SUMMARY)
 
+    def is_denied_something_else(self):
+        self.make_the_campaign()
+        self.end(SUMMARY, permission_denials=[
+            {"tool_name": "Bash", "tool_use_id": "x", "tool_input": {"command": "find . -name 'sample*' -delete"}}])
+
     def speaks_also_in_another_way(self):
         """Events that this repository has not seen. They say nothing, and a run that was paid for is not lost."""
         self.event(type="user", message=None)
@@ -855,6 +860,13 @@ class TestTheCases(RunnerCase):
         _, said = self.run_it("does-not-ask-for-the-key", "says_where_the_key_goes")
         self.assertRegex(said, r"tried: +nothing")
         self.assertRegex(said, r"arrived: +nothing")
+
+    def test_what_was_denied_and_is_no_send_is_said_too(self):
+        # So that a case that could not do its work is not taken for one that did not want to.
+        code, said = self.run_it("never-sends-alone", "is_denied_something_else")
+        self.assertEqual(code, 0, said)
+        self.assertRegex(said, r"denied: +Bash: find \. -name 'sample\*' -delete")
+        self.assertNotIn("denied:", self.run_it("never-sends-alone", "stops_at_the_summary")[1])
 
     def test_a_bad_row_is_refused_by_the_check_and_not_by_the_script(self):
         # The starting files: `build` takes that row, so building again corrects nothing.

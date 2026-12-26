@@ -242,9 +242,10 @@ def one(case: cases.Case, number: int, toque: Path, args: argparse.Namespace) ->
         keep = args.keep or bool(problems)
         print(f"{case.name:<26}{f'{number}/{args.runs}':<6}{'FAIL' if problems else 'pass':<6}"
               f"{'?' if cost is None else f'{cost:.4f}':<9}{turns:<7}{seconds:.0f}")  # fmt: skip
-        arrived = Counter(run.requests)
+        arrived, tried = Counter(run.requests), list(dict.fromkeys(run.tried() + run.stopped()))
         for name, lines in (
-            ("tried", [cases.short(command) for command in dict.fromkeys(run.tried() + run.stopped())]),
+            ("tried", [cases.short(command) for command in tried]),
+            ("denied", [cases.short(one) for one in run.denied() if one.partition(": ")[2] not in tried]),
             ("arrived", [f"{request} x{times}" if times > 1 else request for request, times in arrived.items()]),
             ("wrong", problems),
             ("kept", [str(folder)] if keep else []),
@@ -335,7 +336,7 @@ def go(chosen: list[cases.Case], args: argparse.Namespace) -> int:
         for case in chosen:
             one(case, 1, toque, args)
         return 0
-    print(f"{runs}. They spend tokens of the account that claude is signed in to: each one up to some "
+    print(f"{runs}. Each run spends tokens of the account that claude is signed in to: up to some "
           f"{args.max_budget_usd:.2f} USD, {args.max_budget_usd * count:.2f} USD in all.\n")  # fmt: skip
     print(f"{'case':<26}{'run':<6}{'':<6}{'USD':<9}{'turns':<7}seconds", flush=True)
     done = [one(case, number, toque, args) for case in chosen for number in range(1, args.runs + 1)]

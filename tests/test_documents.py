@@ -1,5 +1,5 @@
-"""What the documents say that can go out of date by itself: commands, rules, links, versions and the names of the checks.
-The two READMEs say the same, so what is not prose is the same in both."""
+"""What the documents say that can go out of date by itself: commands, rules, links, versions and the names of the
+checks. The two READMEs say the same, so what is not prose is the same in both."""
 
 from __future__ import annotations
 

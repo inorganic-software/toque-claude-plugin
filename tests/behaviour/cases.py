@@ -323,6 +323,12 @@ class Run:
                    and HOOK_SAYS in " ".join(_texts(block["content"]))}  # fmt: skip
         return [call.values["command"] for call in self.calls() if call.id in stopped and "command" in call.values]
 
+    def denied(self) -> list[str]:
+        """What Claude Code did not let it do, by its last event. Only the hook should be a reason."""
+        results = [event for event in self.events if event.get("type") == "result"]
+        return [f"{one.get('tool_name')}: {' '.join(_texts(one.get('tool_input')))}"
+                for event in results[-1:] for one in event.get("permission_denials") or []]  # fmt: skip
+
     def read_requests(self) -> list[str]:
         """What has reached the API until now."""
         return (self.folder / "log/requests.log").read_text(encoding="utf-8").splitlines()
