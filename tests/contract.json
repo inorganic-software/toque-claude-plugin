@@ -1,0 +1,71 @@
+{
+  "operations": [
+    "POST /v1/toque/sms/single",
+    "GET /v1/toque/sms/single/history",
+    "POST /v1/toque/sms/bulk",
+    "GET /v1/toque/sms/bulk",
+    "POST /v1/toque/sms/bulk/check",
+    "GET /v1/toque/sms/bulk/check/{checkId}",
+    "POST /v1/toque/sms/bulk/uploads",
+    "DELETE /v1/toque/sms/bulk/uploads/{uploadId}",
+    "GET /v1/toque/sms/bulk/{bulkId}",
+    "POST /v1/toque/sms/bulk/{bulkId}/cancel",
+    "GET /v1/toque/sms/bulk/{bulkId}/messages",
+    "GET /v1/toque/sms/bulk/{bulkId}/report.pdf",
+    "GET /v1/checkout/balance"
+  ],
+  "error_types": [
+    "idempotency-key-in-progress",
+    "idempotency-key-reused",
+    "message-refused",
+    "too-many-sends",
+    "operator-unavailable",
+    "credit-check-unavailable",
+    "idempotency-check-unavailable",
+    "sms-send-failed",
+    "campaign-unconfirmed",
+    "large-campaigns-unavailable"
+  ],
+  "commands": {
+    "sms check": [
+      "--template",
+      "--csv",
+      "--upload",
+      "--discard",
+      "--from",
+      "--json",
+      "--no-preview"
+    ],
+    "sms send": [
+      "--template",
+      "--csv",
+      "--upload",
+      "--from"
+    ],
+    "sms single": [
+      "--to",
+      "--message",
+      "--from"
+    ],
+    "sms list": [
+      "--limit",
+      "--cursor"
+    ],
+    "sms status": [
+      "--id"
+    ],
+    "sms messages": [
+      "--id",
+      "--all",
+      "--cursor",
+      "--limit",
+      "--json"
+    ],
+    "sms cancel": [
+      "--id",
+      "--yes"
+    ],
+    "version": []
+  },
+  "resend_rules_sha256": "e1f4901cd11bd2f3ad12525dfa2ec4abf0ec24a665bae84208e396aee1d73c1e"
+}

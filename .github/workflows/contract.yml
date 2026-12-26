@@ -1,0 +1,103 @@
+name: contract
+
+# The API and the CLI change without the plugin: this says so the same day.
+
+on:
+  pull_request:
+  schedule:
+    - cron: '17 6 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  contract:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    outputs:
+      status: ${{ steps.check.outputs.status }}
+      report: ${{ steps.check.outputs.report }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: "3.14"
+      - name: Install the CLI
+        id: install
+        run: sh plugins/toque/scripts/install-cli.sh --dir "$RUNNER_TEMP/toque-bin"
+      - name: Check what the skills name
+        id: check
+        run: |
+          status=0
+          python3 tools/check_contract.py --spec https://api.toque.cc/openapi.yaml \
+            --toque "$RUNNER_TEMP/toque-bin/toque" >"$RUNNER_TEMP/contract.txt" 2>&1 || status=$?
+          cat "$RUNNER_TEMP/contract.txt"
+          {
+            echo "status=$status"
+            echo "report<<END_OF_REPORT_$$"
+            head -c 20000 "$RUNNER_TEMP/contract.txt"
+            echo
+            echo "END_OF_REPORT_$$"
+          } >>"$GITHUB_OUTPUT"
+          exit "$status"
+      - name: Tests with the real CLI
+        if: ${{ !cancelled() && steps.install.outcome == 'success' }}
+        run: |
+          TEST_TOQUE="$RUNNER_TEMP/toque-bin/toque" python3 -m unittest \
+            tests.test_send_campaign.TestWithTheRealCli -v 2>"$RUNNER_TEMP/real-cli.txt" || {
+            cat "$RUNNER_TEMP/real-cli.txt"
+            exit 1
+          }
+          cat "$RUNNER_TEMP/real-cli.txt"
+          # Tests that are skipped end with "OK (skipped=N)": that is not a pass.
+          if [ "$(tail -n 1 "$RUNNER_TEMP/real-cli.txt")" != OK ]; then
+            echo "Some of the tests with the real CLI did not run." >&2
+            exit 1
+          fi
+
+  issue:
+    needs: contract
+    if: ${{ always() && github.event_name == 'schedule' && needs.contract.result == 'failure' }}
+    runs-on: ubuntu-latest
+    permissions:
+      issues: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+      STATUS: ${{ needs.contract.outputs.status }}
+      REPORT: ${{ needs.contract.outputs.report }}
+    steps:
+      - name: Open an issue, unless one is open
+        run: |
+          set -eu
+          if [ "$(gh issue list --label contract --state open --limit 1 --json number --jq length)" != 0 ]; then
+            echo "An issue with the label contract is open."
+            exit 0
+          fi
+          case "$STATUS" in
+            1) title="The API or the CLI no longer has what the skills name" ;;
+            2) title="The contract check could not run" ;;
+            *) title="The contract check failed before it could say what is missing" ;;
+          esac
+          body="$RUNNER_TEMP/issue.md"
+          {
+            case "$STATUS" in
+              1) echo "The daily check found that something the skills name is missing or changed." ;;
+              2) echo "The daily check could not run, so it says nothing about the skills." ;;
+              *) echo "A step of the daily check failed before the check could report (for example the install of the CLI, or the tests with it)." ;;
+            esac
+            echo
+            echo "Run: $RUN_URL"
+            if [ -n "$REPORT" ]; then
+              echo
+              echo "Output of the check:"
+              echo
+              echo '~~~~'
+              printf '%s\n' "$REPORT"
+              echo '~~~~'
+            fi
+          } >"$body"
+          gh label create contract --force --color B60205 --description "The API or the CLI no longer match the skills"
+          gh issue create --title "$title" --label contract --body-file "$body"
