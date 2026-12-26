@@ -52,12 +52,8 @@ class Operation(NamedTuple):
 
 
 KEY_RE = re.compile(r"""^["']?([^\s"':]+)["']?:(?:\s|$)""")
-BLOCK_SCALAR_RE = re.compile(r""":\s*[|>][+-]?\d*\s*(#.*)?$""")
-REF_RE = re.compile(r"""\$ref:\s*["']?#/components/schemas/([\w.-]+)""")
-
-
-def _indent(line: str) -> int:
-    return len(line) - len(line.lstrip(" "))
+REF_RE = re.compile(r"""["']?\$ref["']?:\s*["']?([^\s"']+)""")
+COMPONENT_RE = re.compile(r"^#/components/([\w.-]+)/([\w.-]+)$")
 
 
 def _children(lines: List[str]) -> dict:
@@ -65,28 +61,17 @@ def _children(lines: List[str]) -> dict:
     children = {}
     level = None
     current = None
-    scalar_indent = None  # inside a block scalar, a line that looks like a key is text
     for line in lines:
         stripped = line.strip()
-        if not stripped or (stripped.startswith("#") and scalar_indent is None):
-            if current is not None:
-                current.append(line)
-            continue
-        indent = _indent(line)
-        if scalar_indent is not None and indent > scalar_indent:
-            current.append(line)
-            continue
-        scalar_indent = None
-        if level is None:
+        indent = len(line) - len(line.lstrip(" "))
+        is_key = bool(stripped) and not stripped.startswith("#")
+        if is_key and level is None:
             level = indent
-        match = KEY_RE.match(stripped) if indent == level else None
+        match = KEY_RE.match(stripped) if is_key and indent == level else None
         if match:
             current = children.setdefault(match.group(1), [])
+        if current is not None:
             current.append(line)
-        elif current is not None:
-            current.append(line)
-        if BLOCK_SCALAR_RE.search(stripped):
-            scalar_indent = indent
     return children
 
 
@@ -104,24 +89,17 @@ def _section(spec: str, key: str) -> List[str]:
     return []
 
 
-def _text(lines: List[str]) -> str:
-    """The text of some lines with runs of white space made one, and the lines that are only a comment left out."""
-    kept = []
-    scalar_indent = None
-    for line in lines:
-        stripped = line.strip()
-        if not stripped:
-            continue
-        indent = _indent(line)
-        if scalar_indent is not None and indent <= scalar_indent:
-            scalar_indent = None
-        if scalar_indent is None:
-            if stripped.startswith("#"):
-                continue
-            if BLOCK_SCALAR_RE.search(stripped):
-                scalar_indent = indent
-        kept.append(stripped)
-    return " ".join(" ".join(kept).split())
+def _text(lines) -> str:
+    """The text of some lines with runs of white space made one. A comment is text too: one more look costs little."""
+    return " ".join(" ".join(lines).split())
+
+
+def _of_key(lines: List[str]) -> List[str]:
+    """The lines of a key without the key, but with what comes after it on its line."""
+    value = lines[0].split(":", 1)[1].strip()
+    if value.startswith("#") or re.fullmatch(r"[|>][+-]?\d*(\s+#.*)?", value):
+        value = ""
+    return [value] + lines[1:]
 
 
 def operations(spec: str) -> List[Operation]:
@@ -138,8 +116,9 @@ def operations(spec: str) -> List[Operation]:
 
 
 def rules_hash(spec: str) -> str:
-    """The hash of the texts on repeating a send: the description of the API, the three operations, and the schemas
-    that the two operations that send reach by $ref (directly or through another schema), each once, by name."""
+    """The hash of the texts on repeating a send: the description of the API, the three operations, and what the two
+    operations that send reach by $ref of any kind (directly or through another), each once, by kind and name. The
+    method line and the operationId line are not in it: they are how the operation is found."""
     by_id = {op.id: op for op in operations(spec) if op.id}
     for wanted in RESEND_OPERATIONS:
         if wanted not in by_id:
@@ -147,20 +126,27 @@ def rules_hash(spec: str) -> str:
     info = _children(_section(spec, "info")).get("description")
     if not info:
         raise MissingRules("the description of the API")
-    schemas = _children(_children(_section(spec, "components")).get("schemas", [])[1:])
+    kinds = {kind: _children(lines[1:]) for kind, lines in _children(_section(spec, "components")).items()}
     reached = {}
-    pending = [name for op in SENDING_OPERATIONS for name in REF_RE.findall("\n".join(by_id[op].block))]
+    pending = [ref for op in SENDING_OPERATIONS for ref in REF_RE.findall("\n".join(by_id[op].block))]
     while pending:
-        name = pending.pop()
-        if name in reached:
+        ref = pending.pop()
+        match = COMPONENT_RE.match(ref)
+        if not match:
+            raise MissingRules(f"the reference {ref}, which is not to a component")
+        kind, name = match.groups()
+        if (kind, name) in reached:
             continue
-        if name not in schemas:
-            raise MissingRules(f"the schema {name}")
-        reached[name] = schemas[name]
-        pending += REF_RE.findall("\n".join(schemas[name]))
-    parts = [info] + [by_id[op].block for op in RESEND_OPERATIONS] + [reached[name] for name in sorted(reached)]
-    text = "\n".join(_text(part) for part in parts)
-    return hashlib.sha256(text.encode("utf-8")).hexdigest()
+        if name not in kinds.get(kind, {}):
+            raise MissingRules(f"{ref}")
+        reached[kind, name] = kinds[kind][name]
+        pending += REF_RE.findall("\n".join(reached[kind, name]))
+    parts = [_text(_of_key(info))]
+    for wanted in RESEND_OPERATIONS:
+        lines = by_id[wanted].block[1:]
+        parts.append(_text(l for l in lines if not re.match(r"\s*operationId:", l)))
+    parts += [f"{k}/{n} " + _text(_of_key(reached[k, n])) for k, n in sorted(reached)]
+    return hashlib.sha256("\n".join(parts).encode("utf-8")).hexdigest()
 
 
 def read_spec(source: str) -> str:

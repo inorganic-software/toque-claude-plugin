@@ -14,12 +14,13 @@ import urllib.error
 from pathlib import Path
 from unittest import mock
 
-from tests.skill_names import names_in, skill_files, unknown_in_folder, unknown_names
+from tests.skill_names import script_flags, skill_files, unknown_in_folder, unknown_names
 from tools import check_contract
 
 ROOT = Path(__file__).resolve().parent.parent
 CONTRACT = ROOT / "tests/contract.json"
 SKILLS = ROOT / "plugins/toque/skills"
+SCRIPTS = ROOT / "plugins/toque/scripts"
 
 SPEC = """\
 openapi: "3.1.0"
@@ -50,6 +51,9 @@ paths:
         Creates a campaign. An answer that is cut is `campaign-unconfirmed`:
         look at the list before you send it again.
       operationId: CreateBulkSMS
+      responses:
+        '504':
+          $ref: '#/components/responses/Unconfirmed'
     get:
       summary: List the campaigns
       operationId: ListBulkSMS
@@ -64,6 +68,9 @@ paths:
         Wait until the job has ended, or they may be sent twice.
       operationId: GetBulkSMSMessages
 components:
+  responses:
+    Unconfirmed:
+      description: Not sent for sure: wait before you send it again.
   schemas:
     SingleResponse:
       type: object
@@ -252,6 +259,7 @@ class TestCheck(CheckCase):
         for what, old, new in [
             ("the description of the API", "Do not create a campaign again", "Create a campaign again"),
             ("a schema that is reached by a $ref, through another", "Do not send it again blindly", "Send it again"),
+            ("a response that is reached by $ref", "wait before you send it again", "do not wait"),
             ("the messages of a campaign", "Wait until the job has ended", "Do not wait"),
             ("a text in the responses", "error code `too-many-sends`", "error code `too-many-sends` or none"),
             ("the last line of a block", "error code `too-many-sends`\n", "error code `slow-down`\n"),
@@ -286,32 +294,45 @@ class TestCheck(CheckCase):
         self.assertNotEqual(swapped, SPEC)
         self.assertEqual(check_contract.rules_hash(swapped), check_contract.rules_hash(SPEC))
 
-    def test_a_comment_line_does_not_count_but_a_hash_sign_in_a_text_does(self):
+    def test_a_comment_in_a_block_is_text(self):
         commented = SPEC.replace("      operationId: SendSingleSMS\n", "      # a note\n      operationId: SendSingleSMS\n")
-        self.assertNotEqual(commented, SPEC)
-        self.assertEqual(check_contract.rules_hash(commented), check_contract.rules_hash(SPEC))
+        self.assertNotEqual(check_contract.rules_hash(commented), check_contract.rules_hash(SPEC))
         in_text = SPEC.replace("        Sends one message.", "        # Rules\n        Sends one message.")
         self.assertNotEqual(check_contract.rules_hash(in_text), check_contract.rules_hash(SPEC))
 
-    def test_comments_after_keys_and_quoted_keys_are_read(self):
-        spec = (
-            SPEC.replace("paths:\n", "paths: # the paths\n")
-            .replace("    post:\n      summary: Send a single", '    "post": # send\n      summary: Send a single')
-            .replace("  /v1/toque/sms/bulk:\n", '  "/v1/toque/sms/bulk": # campaigns\n')
-            .replace("operationId: CreateBulkSMS", 'operationId: "CreateBulkSMS"')
-            .replace("components:\n", "components: # the parts\n")
-            .replace("info:\n", "info: # about\n")
-        )
-        self.assertEqual(self.run_check(spec, contract_for(spec))[:2], (0, []))
+    def test_the_method_line_and_the_operation_id_are_not_in_the_hash(self):
+        for what, old, new in [
+            ("a comment after the method", "    post:\n      summary: Send a single", "    post: # send\n      summary: Send a single"),
+            ("a quoted method", "    post:\n      summary: Send a single", '    "post":\n      summary: Send a single'),
+            ("a quoted operationId", "operationId: SendSingleSMS", 'operationId: "SendSingleSMS"'),
+            ("a comment after paths", "paths:\n", "paths: # the paths\n"),
+            ("a quoted path", "  /v1/toque/sms/bulk:\n", '  "/v1/toque/sms/bulk": # campaigns\n'),
+            ("comments after components and info", "components:\n", "components: # the parts\n"),
+        ]:
+            with self.subTest(what):
+                changed = SPEC.replace(old, new)
+                self.assertNotEqual(changed, SPEC)
+                self.assertEqual(check_contract.rules_hash(changed), check_contract.rules_hash(SPEC))
+                self.assertEqual(self.run_check(changed, contract_for(SPEC))[:2], (0, []))
 
-    def test_without_the_operation_there_is_no_hash(self):
-        spec = SPEC.replace("SendSingleSMS", "SendOne")
-        with self.assertRaises(check_contract.MissingOperation):
-            check_contract.rules_hash(spec)
-        code, lines, _ = self.run_check(spec)
-        self.assertEqual(code, 1)
-        self.assertEqual(len(lines), 1, lines)
-        self.assertIn("SendSingleSMS", lines[0])
+    def test_every_ref_is_followed_whatever_its_kind_or_quotes(self):
+        quoted = SPEC.replace("$ref: '#/components/schemas/Reason'", '"$ref": "#/components/schemas/Reason"')
+        self.assertNotEqual(quoted, SPEC)
+        changed = quoted.replace("Do not send it again blindly", "Send it again")
+        self.assertNotEqual(check_contract.rules_hash(changed), check_contract.rules_hash(quoted))
+
+    def test_a_ref_that_points_nowhere_or_to_something_else_is_not_a_silent_pass(self):
+        for what, new in [
+            ("a response that is not there", "#/components/responses/Gone"),
+            ("a kind that is not there", "#/components/examples/Gone"),
+            ("another file", "other.yaml#/Unconfirmed"),
+            ("a place that is not a component", "#/paths/~1v1~1toque~1sms~1single"),
+        ]:
+            with self.subTest(what):
+                spec = SPEC.replace("#/components/responses/Unconfirmed", new)
+                with self.assertRaises(check_contract.MissingRules):
+                    check_contract.rules_hash(spec)
+                self.assert_one_line(spec, contract_for(), "could not be compared")
 
     def assert_one_line(self, spec, contract, *words):
         code, lines, err = self.run_check(spec, contract)
@@ -383,16 +404,19 @@ class TestCannotCheck(CheckCase):
         del contract["error_types"]
         self.assert_cannot(self.run_check(contract=contract), "contract", "error_types")
 
-    def test_a_contract_that_is_not_json(self):
+    def test_a_contract_that_is_not_an_object_or_not_json(self):
         spec_file = self.tmp / "openapi.yaml"
         spec_file.write_text(SPEC, encoding="utf-8")
         contract_file = self.tmp / "contract.json"
-        contract_file.write_text("[1, 2]", encoding="utf-8")
-        err = io.StringIO()
-        with contextlib.redirect_stderr(err), contextlib.redirect_stdout(io.StringIO()):
-            code = check_contract.main(["--spec", str(spec_file), "--toque", str(self.fake_toque()),
-                                        "--contract", str(contract_file)])  # fmt: skip
-        self.assertEqual(code, 2)
+        for text in ("{not json", "[1, 2]"):
+            with self.subTest(text):
+                contract_file.write_text(text, encoding="utf-8")
+                err = io.StringIO()
+                with contextlib.redirect_stderr(err), contextlib.redirect_stdout(io.StringIO()):
+                    code = check_contract.main(["--spec", str(spec_file), "--toque", str(self.fake_toque()),
+                                                "--contract", str(contract_file)])  # fmt: skip
+                self.assertEqual(code, 2)
+                self.assertIn("contract", err.getvalue())
 
     def test_an_unexpected_error_is_not_an_exit_1(self):
         with mock.patch.object(check_contract, "check", side_effect=RuntimeError("odd")):
@@ -506,7 +530,13 @@ class TestDownload(unittest.TestCase):
 
         def refuse(request, timeout):
             error = urllib.error.HTTPError(request.full_url, 503, "no", {}, io.BytesIO(b"no"))
-            error.close = lambda: closed.append(1)
+            close = error.close
+
+            def counting_close():
+                closed.append(1)
+                close()  # the real one too: an HTTPError that is not closed gives a ResourceWarning
+
+            error.close = counting_close
             raise error
 
         with mock.patch.object(check_contract.urllib.request, "urlopen", refuse):
@@ -524,109 +554,106 @@ class TestDownload(unittest.TestCase):
 
 
 class TestSkillsNameOnlyTheContract(unittest.TestCase):
-    SAMPLE = """\
-Run `toque sms check --template msg.txt --csv=people.csv` first, then:
-
-```sh
-toque sms send --template msg.txt \\
-  --csv people.csv \\
-  --from 600000001
-curl "$API/v1/toque/sms/bulk/{id}/messages?limit=5"
-curl https://api.toque.cc/v1/toque/sms/bulk/sms-bulk-0123456789abcdef-01234567/cancel
-curl -X POST /v1/toque/sms/bulk/$BULK_ID/cancel
-curl /v1/toque/sms/bulk/${BULK_ID}/cancel /v1/toque/sms/bulk/<id>/cancel /v1/toque/sms/bulk/:id/cancel
-toque sms status --id "$BULK_ID" | jq --raw-output .status
-"$HOME/.local/bin/toque" version
-```
-
-Then toque sms status --id x. See /v1/toque/sms/single.
-Run `send-campaign.sh --dry-run` and `recipients.py --no-header`, and `git push --force`.
-`toque sms send` takes `--template` and `--csv`, and `send-campaign.sh` takes `--dry-run`.
-"""
     CONTRACT = {
         "operations": [
+            "POST /v1/toque/sms/single",
             "POST /v1/toque/sms/bulk",
+            "GET /v1/toque/sms/bulk",
             "GET /v1/toque/sms/bulk/{bulkId}/messages",
             "POST /v1/toque/sms/bulk/{bulkId}/cancel",
-            "POST /v1/toque/sms/single",
         ],
         "commands": {
-            "sms check": ["--template", "--csv"],
-            "sms send": ["--template", "--csv", "--from"],
+            "sms check": ["--template", "--csv", "--upload", "--from"],
+            "sms send": ["--template", "--csv", "--upload", "--from"],
+            "sms single": ["--to", "--message", "--from"],
             "sms status": ["--id"],
+            "sms list": ["--limit"],
             "version": [],
         },
     }
+    SCRIPT_FLAGS = {"--again", "--dir", "--dry-run"}
 
     def unknown(self, text):
-        return unknown_names(text, self.CONTRACT)
+        return unknown_names(text, self.CONTRACT, self.SCRIPT_FLAGS)
 
-    def test_what_is_in_the_contract_is_not_reported(self):
-        self.assertEqual(self.unknown(self.SAMPLE), [])
+    RIGHT = [
+        # commands and their flags, in inline code and in blocks
+        "`toque sms check --template msg.txt --csv=people.csv`",
+        "```sh\ntoque sms send --template msg.txt \\\n  --csv people.csv \\\n  --from 600000001\n```",
+        "```\n$ toque sms status --id x\n! toque version\nFOO=1 toque sms list --limit 5\n```",
+        "`\"$HOME/.local/bin/toque\" version` and `$TOQUE sms list` and `${TOQUE} sms list` and `toque.exe version`",
+        "`x=$(toque sms status --id 1)`",
+        "`toque sms status --id \"$BULK_ID\" | jq --raw-output .status`",
+        "`toque sms single --to 600000001 --message \"a --bogus; b\"`",
+        "`toque sms single --message \"$(cat m.txt)\" --to 600000001`",
+        "`toque sms check --help` and `toque --help` and `toque sms --help`",
+        "`toque sms` and `toque sms ...` and `toque sms <command>` and `toque`",
+        "`toque sms send [--upload ID] [--from NUMBER]`",
+        "`toque sms send --csv FILE | --upload ID`",
+        # a command that is not toque is not looked at
+        "`psql --csv`, `mysql --batch`, `npm install --save`, `docker run --rm`, `sqlite3 --csv`, `bq --format=json`",
+        "`sqlcmd --foo`, `gh issue list --label x`, `recipients.py build --phone 1`, `git push --force`",
+        "```sh\npsql --csv\ngh issue list --label x\n```",
+        # a flag alone is right if toque or a script of the plugin has it
+        "look in `toque sms list`, once more after a minute. Use `--again` only after they have seen that",
+        "use `--again` of `send-campaign.sh`, and pass `--dir` to `install-cli.sh`",
+        "Send with `toque sms send` and follow it with `toque sms status`. A large list goes with `--upload`.",
+        "`toque version` 0.6.1 or later: without it, use `--csv`",
+        "`-m, --message`, `[--from]` and `--csv FILE | --upload ID`; short flags such as -z are not looked at",
+        # in prose, `toque` is also the name of the service
+        "toque is a service. Visit toque.cc. toque sms single sends one message. The toque version is new.",
+        # paths
+        '"/v1/toque/sms/bulk/%s/messages"',
+        '"/v1/toque/sms/bulk/{}/messages".format(id)',
+        "`/v1/toque/sms/bulk/${job.id}/messages` and /v1/toque/sms/bulk/${encodeURIComponent(id)}/messages",
+        "/v1/toque/sms/bulk/{$job->id}/messages and /v1/toque/sms/bulk/{bulk_id}/cancel",
+        '"/v1/toque/sms/bulk/" + id',
+        'BASE = "https://api.toque.cc/v1/toque/sms"',
+        "`/v1/...` and /v1/ and **/v1/toque/sms/single** and _/v1/toque/sms/single_ and (/v1/toque/sms/single).",
+        "curl \"$API/v1/toque/sms/bulk/{id}/messages?limit=5\" /v1/toque/sms/bulk/$BULK_ID/cancel",
+        "/v1/toque/sms/bulk/<id>/cancel /v1/toque/sms/bulk/:id/cancel /v1/toque/sms/bulk/sms-bulk-0123456789abcdef-01/cancel",
+    ]
 
-    def test_what_is_found(self):
-        names = names_in(self.SAMPLE)
-        self.assertIn(("flag", "sms check", "--csv"), names)  # with `=`
-        self.assertIn(("flag", "sms send", "--from"), names)  # after a line that goes on
-        self.assertIn(("command", "version"), names)  # after a quote and a path
-        self.assertIn(("path", "/v1/toque/sms/bulk/{id}/messages"), names)
-        self.assertIn(("path", "/v1/toque/sms/bulk/$BULK_ID/cancel"), names)
-        self.assertIn(("path", "/v1/toque/sms/bulk/<id>/cancel"), names)
-        self.assertNotIn(("flag", "sms status", "--raw-output"), names)  # a flag of another command
-        self.assertNotIn(("flag", "sms send", "--dry-run"), names)  # a flag of a script of the plugin
+    REPORTED = [
+        ("toque sms nothing", ["command `toque sms nothing`"]),
+        ("`toque sms nothing --id 1`", ["command `toque sms nothing`"]),
+        ("`toque.exe sms nothing`", ["command `toque sms nothing`"]),
+        ('`"$HOME/.local/bin/toque" sms nothing`', ["command `toque sms nothing`"]),
+        ("`$TOQUE sms nothing` and `${TOQUE} sms nothing`", ["command `toque sms nothing`"]),
+        ("`x=$(toque sms nothing)` and `a | toque sms nothing`", ["command `toque sms nothing`"]),
+        ("```\nFOO=1 toque sms nothing\n```", ["command `toque sms nothing`"]),
+        ("`toque login`", ["command `toque login`"]),
+        ("`toque sms send --template a --bogus`", ["flag `--bogus` of `toque sms send`"]),
+        ("`toque sms send --csv FILE | --bogus ID`", ["flag `--bogus` of `toque sms send`"]),
+        ("`toque sms send [--bogus]`", ["flag `--bogus` of `toque sms send`"]),
+        ("`toque sms single --message \"$(cat m.txt)\" --bogus 1`", ["flag `--bogus` of `toque sms single`"]),
+        ('`toque sms single --message "a; b" --bogus`', ["flag `--bogus` of `toque sms single`"]),
+        ("`toque sms single --to 1 | cat; toque sms status --bogus`", ["flag `--bogus` of `toque sms status`"]),
+        ("```\ntoque sms check --template a \\\n  --bogus\n```", ["flag `--bogus` of `toque sms check`"]),
+        ("toque version --short", ["flag `--short`"]),
+        ("`toque version --short`", ["flag `--short` of `toque version`"]),
+        ("`toque sms check` takes:\n\n- `--bogus`\n- `--template`\n", ["flag `--bogus`"]),
+        ("`-b, --bogus`", ["flag `--bogus`"]),
+        ("`[--bogus]`", ["flag `--bogus`"]),
+        ("`--csv FILE | --bogus ID`", ["flag `--bogus`"]),
+        ("Use `toque sms check --template a`, and add --bogus.", ["flag `--bogus`"]),
+        ("toque sms status --identity 1", ["flag `--identity`"]),
+        ("`toque sms status` takes `--again`, as `psql --csv` does not", []),
+        ("`/v1/toque/sms/nothing`", ["path `/v1/toque/sms/nothing`"]),
+        ("/v1/toque/sms/bulk/x/nothing", ["path `/v1/toque/sms/bulk/x/nothing`"]),
+        ("/v1/toque/sms/bulk/messages", ["path `/v1/toque/sms/bulk/messages`"]),
+        ("/v1/toque/sms/bulk/{id}/messages/more", ["path `/v1/toque/sms/bulk/{id}/messages/more`"]),
+    ]
 
-    def test_an_unknown_command_flag_and_path_are_reported(self):
-        text = (
-            "toque sms nothing --id 1\n"
-            "`toque sms send --template a --bogus`\n"
-            "see /v1/toque/sms/nothing and /v1/toque/sms/bulk/x/nothing\n"
-        )
-        self.assertEqual(
-            self.unknown(text),
-            [
-                "command `toque sms nothing`",
-                "flag `--bogus` of `toque sms send`",
-                "path `/v1/toque/sms/nothing`",
-                "path `/v1/toque/sms/bulk/x/nothing`",
-            ],
-        )
-
-    def test_a_flag_that_is_longer_is_not_the_one(self):
-        self.assertEqual(self.unknown("toque sms status --identity 1"), ["flag `--identity` of `toque sms status`"])
-
-    def test_flags_in_the_prose_belong_to_the_command_that_came_before(self):
-        flag = "flag `--no-such-flag` of `toque sms check`"
-        for text in [
-            "`toque sms check` takes `--no-such-flag`.",
-            "| `toque sms check` | takes `--no-such-flag` |",
-            "Use `toque sms check --template a`, and add --no-such-flag.",
-            "Use `toque sms check`\nand give it\n`--no-such-flag`.",
-            "Use toque sms check\nwith --no-such-flag.",
-            "```\ntoque sms check --template a \\\n  --no-such-flag\n```",
-        ]:
+    def test_what_is_right_is_not_reported(self):
+        for text in self.RIGHT:
             with self.subTest(text):
-                self.assertEqual(self.unknown(text), [flag])
+                self.assertEqual(self.unknown(text), [])
 
-    def test_a_flag_of_another_program_is_not_looked_at(self):
-        text = "`send-campaign.sh` takes `--dry-run`, and then `toque sms status` takes `--id`. Run `git --version`."
-        self.assertEqual(self.unknown(text), [])
-        self.assertEqual(self.unknown("`toque sms status`, then `recipients.py` takes `--id` and `--zzz`."), [])
-
-    def test_a_command_that_does_not_start_the_line_is_found(self):
-        for text in ['"$HOME/.local/bin/toque" sms nothing', "$TOQUE sms nothing", '"${TOQUE}" sms nothing',
-                     "x=$(toque sms nothing)", "FOO=1 toque sms nothing"]:  # fmt: skip
+    def test_what_is_not_in_the_contract_is_reported(self):
+        for text, expected in self.REPORTED:
             with self.subTest(text):
-                self.assertEqual(self.unknown(text), ["command `toque sms nothing`"])
-
-    def test_toque_version_is_looked_at(self):
-        self.assertEqual(self.unknown("toque version"), [])
-        self.assertEqual(self.unknown("toque version --short"), ["flag `--short` of `toque version`"])
-
-    def test_a_word_where_the_contract_has_a_parameter(self):
-        for fits in ["{id}", "{bulkId}", "$ID", "${ID}", ":id", "<id>", "sms-bulk-0123456789abcdef-01234567", "42"]:
-            self.assertEqual(self.unknown(f"/v1/toque/sms/bulk/{fits}/cancel"), [], fits)
-        for no in ["messages", "x", "nothing"]:
-            self.assertEqual(self.unknown(f"/v1/toque/sms/bulk/{no}/cancel"), [f"path `/v1/toque/sms/bulk/{no}/cancel`"])
+                self.assertEqual(self.unknown(text), expected)
 
     def test_a_folder_is_read_and_each_name_has_its_file(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -634,7 +661,7 @@ Run `send-campaign.sh --dry-run` and `recipients.py --no-header`, and `git push 
             (folder / "a").mkdir()
             (folder / "a/SKILL.md").write_text("toque sms nothing\n", encoding="utf-8")
             (folder / "a/more.md").write_text("`toque sms send --bogus` and /v1/toque/sms/nothing\n", encoding="utf-8")
-            (folder / "b.md").write_text("toque sms check --template a\n", encoding="utf-8")
+            (folder / "b.md").write_text("`toque sms check --template a`\n", encoding="utf-8")
             self.assertEqual(len(skill_files(folder)), 3)
             self.assertEqual(
                 unknown_in_folder(folder, self.CONTRACT),
@@ -648,10 +675,15 @@ Run `send-campaign.sh --dry-run` and `recipients.py --no-header`, and `git push 
     def test_a_folder_that_is_not_there_has_no_skills(self):
         self.assertEqual(skill_files(Path(tempfile.gettempdir()) / "toque-no-such-folder"), [])
 
+    def test_the_flags_of_the_scripts_are_read_from_their_text(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            (Path(tmp) / "run.sh").write_text("# --one and --two-words\nuse --three=1\n", encoding="utf-8")
+            self.assertEqual(script_flags(Path(tmp)), {"--one", "--two-words", "--three"})
+
     def test_skills_name_only_the_contract(self):
         contract = json.loads(CONTRACT.read_text(encoding="utf-8"))
         self.assertTrue(skill_files(SKILLS), "no skill was read")
-        problems = unknown_in_folder(SKILLS, contract)
+        problems = unknown_in_folder(SKILLS, contract, script_flags(SCRIPTS))
         self.assertEqual(problems, [], "\n".join(problems))
 
 

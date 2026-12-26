@@ -2,150 +2,187 @@
 
 import re
 from pathlib import Path
-from typing import List, Tuple
+from typing import Iterable, List
 
-# `toque`, with a path before it, in quotes, or as $TOQUE.
-_TOQUE = r"""["']?(?:(?:[\w$.{}~-]*/)*toque|\$TOQUE|\$\{TOQUE\})["']?"""
-MENTION = re.compile(r"(?<![\w./-])" + _TOQUE + r"\s+(?:sms\s+([A-Za-z][\w-]*)|(version)(?![\w-]))")
-FLAG = re.compile(r"(?<![\w-])--[A-Za-z][\w-]*")
-SEPARATORS = re.compile(r"\|\||\||&&|;|\$\(|\)")
-PATH = re.compile(r"/v1/(?:[^\s`\"'),;<>]|<[^\s<>]*>)*")
 FENCE = re.compile(r"^\s*(```|~~~)")
-NEW_PARAGRAPH = re.compile(r"^\s*(\||#|[-*+]\s|\d+[.)]\s)")
-OTHER_PROGRAMS = {"git", "curl", "jq", "python", "python3", "sh", "bash", "claude", "gh", "sed", "grep"}
-PARAM = re.compile(r"\{[^{}]+\}|\$\{?\w+\}?|:\w+|<[^<>]+>")
-
-OTHER = "other program"
-
-
-def _is_other_program(segment: str) -> bool:
-    words = [w for w in segment.split() if not re.match(r"^\w+=", w)]
-    if not words:
-        return False
-    first = words[0].strip("\"'").rsplit("/", 1)[-1]
-    return first in OTHER_PROGRAMS or first.endswith((".sh", ".py"))
+SPAN = re.compile(r"`([^`]+)`")
+FLAG = re.compile(r"(?<![\w-])--[A-Za-z][\w-]*")
+PROSE_COMMAND = re.compile(r"(?<![\w./-])toque\s+sms\s+([A-Za-z][\w-]*)")
+PLACEHOLDER = re.compile(r"[A-Za-z][\w-]*")
+ALWAYS_OK = "--help"
 
 
-def _scan(text: str, in_code: bool) -> list:
-    """What a text says of toque: ("mention", command, flags), ("lead", flags) for flags that come before any command
-    in a piece of prose, and ("other",) for a program that is not toque."""
-    events = []
-    for segment in SEPARATORS.split(text):
-        mentions = list(MENTION.finditer(segment))
-        if not mentions:
-            if in_code and _is_other_program(segment):
-                events.append(("other",))
-            elif not in_code:
-                events.append(("lead", FLAG.findall(segment)))
+def _without_subshells(code: str):
+    """The code with each `$( ... )` made one word, and the text inside each of them, to be read as code too."""
+    inner = []
+    while True:
+        code, found = re.subn(r"\$\(([^()]*)\)", lambda m: inner.append(m.group(1)) or "$X", code)
+        if not found:
+            return code, inner
+
+
+def _commands(code: str) -> List[List[str]]:
+    """The commands of a line of code, each as its words with their quotes. A command ends at `|`, `&&`, `||`, `;` or
+    `)` that is not in quotes; a `|` or a `(` that is followed by a flag belongs to a synopsis, and does not end it."""
+    commands, words, word, quote, i = [], [], "", None, 0
+
+    def end_word():
+        nonlocal word
+        if word:
+            words.append(word)
+        word = ""
+
+    def end_command():
+        nonlocal words
+        end_word()
+        if words:
+            commands.append(words)
+        words = []
+
+    while i < len(code):
+        char, after = code[i], code[i + 1:].lstrip()
+        op = next((o for o in ("&&", "||", ";", "|", ")") if code.startswith(o, i)), None) if not quote else None
+        if quote:
+            word += char
+            quote = None if char == quote else quote
+        elif char in "\"'":
+            word += char
+            quote = char
+        elif char.isspace():
+            end_word()
+        elif op == "|" and after.startswith("--"):  # `--csv FILE | --upload ID`
+            end_word()
+        elif op:
+            end_command()
+            i += len(op) - 1
+        elif char == "(" and not word and not after.startswith(("--", "[")):
+            end_command()
+        else:
+            word += char
+        i += 1
+    end_command()
+    return commands
+
+
+def _flag(word: str):
+    """The flag that a word is, without the marks of a synopsis. What is in quotes is not a flag."""
+    match = re.match(r"^[\[(<]*(--[A-Za-z][\w-]*)", word)
+    return match.group(1) if match else None
+
+
+def _is_toque(word: str) -> bool:
+    value = word.strip("\"'")
+    return value in ("$TOQUE", "${TOQUE}") or re.search(r"(^|[/\\])toque(\.exe)?$", value) is not None
+
+
+def _read_code(code: str, contract: dict, every_flag: set) -> list:
+    problems = []
+    outer, inner = _without_subshells(code)
+    for text in inner:
+        problems += _read_code(text, contract, every_flag)
+    commands = _commands(outer)
+    if outer.lstrip().lstrip("[({<").startswith("-"):  # a flag alone: of which command, it does not say
+        return problems + [f"flag `{_flag(w)}`" for c in commands for w in c if _flag(w) not in (None, ALWAYS_OK)
+                           and _flag(w) not in every_flag]  # fmt: skip
+    for words in commands:
+        while words and (words[0] in ("$", "!") or re.match(r"^\w+=", words[0])):
+            words = words[1:]
+        if not words or not _is_toque(words[0]):
+            continue  # another program: its flags are not ours
+        args = [w.strip("\"'") if not _flag(w) else w for w in words[1:]]
+        if args and args[0] == "sms" and len(args) > 1 and PLACEHOLDER.fullmatch(args[1]):
+            command, args = "sms " + args[1], args[2:]
+        elif args and args[0] == "version":
+            command, args = "version", args[1:]
+        elif args and args[0] not in ("sms", ALWAYS_OK) and not _flag(args[0]):
+            problems.append(f"command `toque {args[0]}`")
             continue
-        if not in_code:
-            events.append(("lead", FLAG.findall(segment[: mentions[0].start()])))
-        for number, mention in enumerate(mentions):
-            end = mentions[number + 1].start() if number + 1 < len(mentions) else len(segment)
-            command = "sms " + mention.group(1) if mention.group(1) else "version"
-            events.append(("mention", command, FLAG.findall(segment[mention.end():end])))
-    return events
+        else:
+            continue
+        if command not in contract["commands"]:
+            problems.append(f"command `toque {command}`")
+            continue
+        known = contract["commands"][command]
+        problems += [f"flag `{_flag(w)}` of `toque {command}`" for w in args
+                     if _flag(w) not in (None, ALWAYS_OK) and _flag(w) not in known]  # fmt: skip
+    return problems
 
 
-def _paragraphs(text: str) -> Tuple[List[str], List[str]]:
-    """The prose, as paragraphs with their lines joined, and the lines of code, with `\\` continuations joined."""
-    prose, code = [], []
-    paragraph = []
-    fenced = False
-    pending = ""
+def _path_ends(text: str) -> list:
+    """The `/v1/...` paths of a text: up to a space, a quote or a backtick that is outside braces."""
+    paths = []
+    for match in re.finditer(r"/v1/", text):
+        depth, end = 0, match.start()
+        for end, char in enumerate(text[match.start():], match.start()):
+            depth += (char == "{") - (char == "}" and depth > 0)
+            if depth == 0 and (char.isspace() or char in "\"'`"):
+                break
+        else:
+            end += 1
+        path = re.sub(r"[?#].*$", "", text[match.start():end])
+        paths.append(re.sub(r"(\.\.\.|[*_.,;:)])+$", "", path))
+    return paths
 
-    def flush():
-        if paragraph:
-            prose.append(" ".join(paragraph))
-            paragraph.clear()
 
+def _path_is_right(path: str, templates: list) -> bool:
+    """Right if it is a path of the contract or the start of one, by whole segments. A segment with `{`, `$`, `%`, `<`,
+    `:` or a digit stands for a `{param}`."""
+    segments = path.split("/")
+    if segments[-1] == "":
+        segments.pop()
+    for template in templates:
+        if len(segments) <= len(template) and all(
+            s == t or (t.startswith("{") and re.search(r"[{$%<:\d]", s)) for s, t in zip(segments, template)
+        ):
+            return True
+    return False
+
+
+def unknown_names(text: str, contract: dict, script_flags: Iterable[str] = ()) -> list:
+    """What the text names that the contract does not have, each once."""
+    every_flag = {f for flags in contract["commands"].values() for f in flags} | set(script_flags)
+    code, prose, fenced, pending = [], [], False, ""
     for line in text.splitlines():
         if FENCE.match(line):
-            flush()
             fenced = not fenced
-            if pending:
+        elif fenced:
+            pending += line.rstrip()[:-1] + " " if line.rstrip().endswith("\\") else line
+            if not line.rstrip().endswith("\\"):
                 code.append(pending)
                 pending = ""
-        elif fenced:
-            if line.rstrip().endswith("\\"):
-                pending += line.rstrip()[:-1] + " "
-            else:
-                code.append(pending + line)
-                pending = ""
-        elif not line.strip():
-            flush()
         else:
-            if NEW_PARAGRAPH.match(line):
-                flush()
-            paragraph.append(line.strip())
-    flush()
-    return prose, code
-
-
-def names_in(text: str) -> list:
-    """What a text names: ("command", "sms check"), ("flag", "sms check", "--csv") and ("path", "/v1/...")."""
-    names = []
-    prose, code = _paragraphs(text)
-    for line in code:
-        for event in _scan(line, in_code=True):
-            if event[0] == "mention":
-                names.append(("command", event[1]))
-                names += [("flag", event[1], flag) for flag in event[2]]
-    for paragraph in prose:
-        current = None  # the command that the flags that come alone belong to, or OTHER
-        for part in re.split(r"(`[^`]+`)", paragraph):
-            is_code = len(part) > 1 and part.startswith("`") and part.endswith("`")
-            text_of_part = part[1:-1].strip() if is_code else part
-            if is_code and text_of_part.startswith("--"):
-                events = [("lead", FLAG.findall(SEPARATORS.split(text_of_part)[0]))]
-            else:
-                events = _scan(text_of_part, in_code=is_code)
-            for event in events:
-                if event[0] == "mention":
-                    current = event[1]
-                    names.append(("command", current))
-                    names += [("flag", current, flag) for flag in event[2]]
-                elif event[0] == "other":
-                    current = OTHER
-                elif current not in (None, OTHER):
-                    names += [("flag", current, flag) for flag in event[1]]
-    for match in PATH.finditer(text):
-        names.append(("path", re.sub(r"[?#].*$|[.:]+$", "", match.group(0))))
-    return names
-
-
-def _path_fits(path: list, template: list) -> bool:
-    """Where the contract has `{id}`, a text has what stands for one: `{x}`, `$X`, `${X}`, `:x`, `<x>`, or a word
-    with a digit in it, as a real id has."""
-    return len(path) == len(template) and all(
-        p == t or (t.startswith("{") and (PARAM.fullmatch(p) or re.search(r"\d", p))) for p, t in zip(path, template)
-    )
-
-
-def unknown_names(text: str, contract: dict) -> list:
-    """What `names_in` finds in the text that the contract does not have, each once."""
+            code += SPAN.findall(line)
+            prose.append(SPAN.sub(" ", line))
+    prose_text = "\n".join(prose)
+    problems = []
+    for unit in code:
+        problems += _read_code(unit, contract, every_flag)
+    for match in PROSE_COMMAND.finditer(prose_text):
+        if "sms " + match.group(1) not in contract["commands"]:
+            problems.append(f"command `toque sms {match.group(1)}`")
+    problems += [f"flag `{f}`" for f in FLAG.findall(prose_text) if f != ALWAYS_OK and f not in every_flag]
     templates = [op.split(" ", 1)[1].split("/") for op in contract["operations"]]
-    unknown = []
-    for name in names_in(text):
-        if name[0] == "command":
-            if name[1] not in contract["commands"]:
-                unknown.append(f"command `toque {name[1]}`")
-        elif name[0] == "flag":
-            if name[1] in contract["commands"] and name[2] not in contract["commands"][name[1]]:
-                unknown.append(f"flag `{name[2]}` of `toque {name[1]}`")
-        elif not any(_path_fits(name[1].split("/"), template) for template in templates):
-            unknown.append(f"path `{name[1]}`")
-    return list(dict.fromkeys(unknown))
+    problems += [f"path `{p}`" for p in _path_ends(text) if not _path_is_right(p, templates)]
+    return list(dict.fromkeys(problems))
+
+
+def script_flags(folder: Path) -> set:
+    """The flags that the scripts of the plugin name in their text."""
+    found = set()
+    for path in Path(folder).glob("*"):
+        if path.is_file():
+            found |= set(FLAG.findall(path.read_text(encoding="utf-8", errors="replace")))
+    return found
 
 
 def skill_files(folder: Path) -> list:
     return sorted(Path(folder).rglob("*.md")) if Path(folder).is_dir() else []
 
 
-def unknown_in_folder(folder: Path, contract: dict) -> list:
+def unknown_in_folder(folder: Path, contract: dict, flags_of_scripts: Iterable[str] = ()) -> list:
     """What the skills in a folder name that the contract does not have, each with its file."""
     problems = []
     for path in skill_files(folder):
-        text = path.read_text(encoding="utf-8")
-        problems += [f"{path.relative_to(folder).as_posix()}: {name}" for name in unknown_names(text, contract)]
+        names = unknown_names(path.read_text(encoding="utf-8"), contract, flags_of_scripts)
+        problems += [f"{path.relative_to(folder).as_posix()}: {name}" for name in names]
     return problems
