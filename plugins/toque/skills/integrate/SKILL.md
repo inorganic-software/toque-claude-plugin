@@ -85,7 +85,7 @@ what may be repeated, do what sends less, and tell them.
 
 ## Step 4. Write it
 
-Read first, whole: [reference/api.md](reference/api.md) for the API, or
+Read first: [reference/api.md](reference/api.md) for the API, the sections that its first lines say, or
 [reference/cli-and-ci.md](reference/cli-and-ci.md) for the CLI, a script or a workflow. Then, in this order:
 
 1. **The address comes from their settings**, as `TOQUE_API_URL`, and is `https://api.toque.cc` when there is none.
@@ -98,7 +98,7 @@ Read first, whole: [reference/api.md](reference/api.md) for the API, or
 3. The row of each message, with its key, written before the request. Only for what happens from now on: the orders that
    were shipped already get none, nor in the migration.
 4. The request, with what the table says for each answer. Then what runs again what is pending, and tells a person of
-   what is left in doubt.
+   what did not go out or is left in doubt.
 5. In the logs, the ID of the message, and never a phone, a text or the key.
 
 ## Step 5. Prove it, against a fake

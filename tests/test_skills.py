@@ -576,6 +576,33 @@ CAMPAIGN_ROWS = {
     ),
 }  # fmt: skip
 
+BUSY, SLOW = error(503, "limits-unavailable"), error(408, "request-too-slow")
+TAKEN, LOST = Answer(sends=True), Answer()
+UNCONFIRMED = error(504, "campaign-unconfirmed", sends=True, location=True)
+
+# The table on a campaign from an upload: the state that is left by the first request, and by one that repeats it.
+UPLOAD_ROWS = {
+    "202": ([CREATED], "created", "created"),
+    "408, 429, 503, 504, no answer, or any with no `type`": (
+        [SLOW, error(429, "campaign-already-sending", after="300"), BUSY, UNCONFIRMED, TAKEN, LOST, Answer(502, PAGE)],
+        "sending", "sending",
+    ),
+    "Any other": (
+        [error(400, "no-credits"), error(401, "unauthorized"), error(409, "campaign-conflict"),
+         error(500, "internal-error")],
+        "refused", "unconfirmed",
+    ),
+}  # fmt: skip
+
+# The table of the look, with the first answer to the creation and what the look finds.
+LOOK_ROWS = {
+    "Its `href`: 200, or a 503 `status-unavailable`": (UNCONFIRMED, "created"),
+    "Its `href`: 404": (error(504, "campaign-unconfirmed", location=True), "unconfirmed"),
+    "No `href`, and one in the list that can be this one": (TAKEN, "created"),
+    "No `href`, and none in the list": (LOST, "unconfirmed"),
+    "Any other answer, or none": (TAKEN, "sending"),
+}
+
 
 class KeyedApi(http.server.ThreadingHTTPServer):
     """An API that keeps each message by its key, as the one of toque does, and makes a campaign each time that it is
@@ -588,6 +615,7 @@ class KeyedApi(http.server.ThreadingHTTPServer):
         self.orders, self.lock, self.closing = list(orders), threading.Lock(), threading.Event()
         self.requests, self.messages, self.kept, self.reads = [], [], {}, []
         self.creations, self.campaigns, self.blind, self.clock = 0, [], 0, time.time
+        self.checks, self.uploads = [], {}  # what the checks answer, in order, and the campaign of each upload
         self.look = lambda: None  # what a test looks at while a request is here
         self.url = f"http://127.0.0.1:{self.server_port}"
 
@@ -617,21 +645,43 @@ class KeyedHandler(http.server.BaseHTTPRequestHandler):
             found = [campaign for campaign in api.campaigns if campaign["id"] == name]
             if name == "bulk":
                 return self.reply(Answer(200, json.dumps({"items": api.campaigns})))
+            if "/check/" in self.path:
+                return self.reply(Answer(200, json.dumps({"state": "completed", "check": self.right(int(name))})))
         self.reply(Answer(200, json.dumps(found[0])) if found else error(404, "not-found"))
 
+    @staticmethod
+    def right(messages: int) -> dict:
+        return {"valid": True, "creditsMissing": 0, "totalMessages": messages}
+
+    def do_PUT(self):
+        self.rfile.read(int(self.headers["Content-Length"]))
+        self.reply(Answer(400 if self.headers["Authorization"] else 200))
+
     def campaign(self, body: dict):
-        api = self.server
+        api, upload = self.server, body.get("user_data_upload_id")
+        if self.path.endswith("/uploads"):
+            upload = f"{len(api.uploads) + 1:032x}"
+            api.uploads[upload] = None
+            address = f"{api.url}/storage/{upload}"
+            return self.reply(Answer(201, json.dumps({"uploadId": upload, "uploadUrl": address})))
         if self.path.endswith("/check"):
-            answer = {"valid": True, "creditsMissing": 0, "totalMessages": body["messages"]}
-            return self.reply(Answer(200, json.dumps(answer)))
+            if api.checks:
+                return self.reply(api.checks.pop(0))
+            if api.uploads.get(upload):
+                return self.reply(error(400, "upload-file-gone"))  # its campaign has read it
+            href = json.dumps({"href": f"{self.path}/{body['messages']}"})
+            return self.reply(Answer(202, href) if upload else Answer(200, json.dumps(self.right(body["messages"]))))
         api.look()
         with api.lock:
             api.creations += 1
             answer = api.orders.pop(0) if api.orders else CREATED
-            number = f"sms-bulk-{api.creations:016x}-00000000"
-            if answer.sends:
+            made = api.uploads.get(upload)  # an upload makes one campaign, however many times it is asked for
+            number = made or f"sms-bulk-{api.creations:016x}-00000000"
+            if answer.sends and not made:
                 now = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(api.clock()))
                 api.campaigns.append({"id": number, "createdAt": now, "totalMessages": body["messages"]})
+                if upload:
+                    api.uploads[upload] = number
         body = json.dumps({"href": f"{self.path}/{number}"}) if answer.status == 202 else answer.body
         location = f"{self.path}/{number}" if answer.location else None
         self.reply(Answer(answer.status, body, after=answer.after, location=location))
@@ -670,9 +720,9 @@ def part(path: Path, title: str) -> str:
     return read(path).split(f"\n## {title}\n", 1)[1].split("\n## ", 1)[0]
 
 
-def table(path: Path, title: str) -> list:
-    """The rows of the table of the answers under a title, each as its cells."""
-    lines = re.search(r"^\| What came back (?:.*\n)(?:^\|.*\n)+", part(path, title), re.M)[0].splitlines()
+def table(path: Path, title: str, start: str = "What came back") -> list:
+    """The rows of a table under a title, each as its cells. Its first line starts so."""
+    lines = re.search(rf"^\| {start} \|(?:.*\n)(?:^\|.*\n)+", part(path, title), re.M)[0].splitlines()
     return [[cell.strip() for cell in line.strip("|").split("|")] for line in lines[2:]]
 
 
@@ -736,9 +786,23 @@ class TestIntegrate(unittest.TestCase):
                 "It follows no redirect",
                 "It goes on only if `valid` is `true`, `creditsMissing` is 0",
                 "The row is written first",
+                "Only the cron writes it",
                 "Who changes no row stops",
                 "The code never creates it again after a 504 or after no answer",
-                "The parts are fixed, and written, before the first one is created",
+                "The parts are fixed, and written in one transaction, before the first one is created",
+                "once, on a new connection, and with a limit of time well under those 600 seconds",
+                "but for a 202, which is always written",
+                "It creates nothing, and a row in `sending` never goes back to `pending` by itself",
+                "An upload makes one campaign",
+                "a check that has to be made again takes the same one",
+                "It stops 23 hours after `asked_at`",
+                "With any other, as the 401 of a key that was revoked, the campaign is `refused` at once",
+                "**Somebody is told**, where they are told of the messages: of each one that is `refused` or",
+                "of one that an hour after its time is still `pending` or `sending`",
+                "of a night that an hour after its time has no row",
+                "notes in the row that it did",
+                "with that `href`. Tell somebody",
+                "It is `refused` if `unanswered` is 0, and `unconfirmed` if not",
                 "HttpURLConnection", "`-Dsun.net.http.retryPost=false`", "`CURLOPT_FRESH_CONNECT`", "`net/http`",
                 "takes the request and closes",
             )),
@@ -971,17 +1035,20 @@ class Died(BaseException):
 
 class Campaigns:
     """The rules of `integrate` on a campaign, as a project would have them. It is written by hand from `api.md`: its
-    states, its table and its look, with the two UPDATE of the text itself. **If a rule of the text changes, this has to
-    change by hand too.**"""
+    states, its tables and who is told, with the two UPDATE of the text itself. **If a rule of the text changes, this
+    has to change by hand too.**"""
 
-    TABLE = """CREATE TABLE IF NOT EXISTS campaigns (name TEXT PRIMARY KEY, state TEXT DEFAULT 'pending',
-        next_try REAL DEFAULT 0, asked_at REAL, tries INTEGER DEFAULT 0, messages INTEGER, href TEXT)"""
+    TABLE = """CREATE TABLE IF NOT EXISTS campaigns (name TEXT PRIMARY KEY, state TEXT DEFAULT 'pending', due REAL,
+        next_try REAL DEFAULT 0, asked_at REAL, tries INTEGER DEFAULT 0, messages INTEGER, upload_id TEXT, href TEXT,
+        told TEXT DEFAULT '')"""
     SQL = "".join(text for language, text in blocks(TestIntegrate.API) if language == "sql")
     TAKE, SEND_IT = re.findall(r"^UPDATE campaigns [^;]*", SQL, re.M)
     STEPS = ("written", "checked", "taken", "asked", "answered")
+    HOUR = 3600
 
-    def __init__(self, url: str, file: Path, clock, dies_at: str = "", most: int = 100):
-        self.url, self.clock, self.dies_at, self.most = url + "/v1/toque/sms/bulk", clock, dies_at, most
+    def __init__(self, url: str, file: Path, clock, dies_at: str = "", large: bool = False):
+        self.url, self.clock, self.dies_at, self.large = url + "/v1/toque/sms/bulk", clock, dies_at, large
+        self.people, self.most, self.told = 2, 100, []
         self.db = sqlite3.connect(file, timeout=LIMIT, isolation_level=None)
         self.db.row_factory = sqlite3.Row
         self.db.execute(self.TABLE)
@@ -990,12 +1057,13 @@ class Campaigns:
         if name == self.dies_at:
             raise Died(name)
 
-    def call(self, url: str, body=None):
+    def call(self, url: str, body=None, method=None):
         """The status, the end of the `type`, the headers and the body, or None with no answer."""
         opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        request = urllib.request.Request(url, json.dumps(body).encode() if body else None, method=method)
         try:
             try:
-                answer = opener.open(url, json.dumps(body).encode() if body else None, LIMIT)
+                answer = opener.open(request, None, LIMIT)
             except urllib.error.HTTPError as error:
                 answer = error
             with answer:
@@ -1015,58 +1083,100 @@ class Campaigns:
     def row(self, name: str) -> dict:
         return dict(self.db.execute("SELECT * FROM campaigns WHERE name = ?", (name,)).fetchone())
 
-    def turn(self, name: str, messages: int = 2) -> None:
-        """What the cron of the night does, and then the timer each minute."""
-        self.db.execute("INSERT OR IGNORE INTO campaigns (name) VALUES (?)", (name,))
+    def cron(self, name: str) -> None:
+        """The cron of the night: the only one that writes a row."""
+        self.db.execute("INSERT OR IGNORE INTO campaigns (name, due) VALUES (?, ?)", (name, self.clock()))
         self.step("written")
-        row = self.row(name)
-        if row["next_try"] > self.clock():
-            return
-        if row["state"] == "pending":
-            self.create(name, messages)
-        elif row["state"] == "sending":
-            self.look(row)
+        self.timer()
 
-    def create(self, name: str, messages: int) -> None:
-        answer = self.call(self.url + "/check", {"messages": messages})
-        if not answer or answer[0] != 200:
+    def timer(self, nights=()) -> None:
+        """Each minute. `nights` are the names that there have to be by now, each with its time."""
+        rows = self.db.execute(
+            "SELECT * FROM campaigns WHERE state IN ('pending', 'sending') AND next_try <= ?", (self.clock(),)
+        )
+        for row in rows.fetchall():
+            too_late = self.clock() - row["due"] > 6 * self.HOUR
+            if row["state"] == "pending" and too_late:
+                self.change(row["name"], "pending", state="refused")
+            elif row["state"] == "pending":
+                self.create(row["name"], row["upload_id"])
+            elif row["upload_id"] and not too_late and self.clock() - row["asked_at"] < 23 * self.HOUR:
+                self.db.execute("UPDATE campaigns SET tries = tries + 1 WHERE name = ?", (row["name"],))
+                self.ask(row["name"], row["messages"], row["upload_id"])
+            else:
+                self.look(row)
+        for name, due in nights:
+            there = self.db.execute("SELECT 1 FROM campaigns WHERE name = ?", (name,)).fetchone()
+            if not there and self.clock() - due > self.HOUR:
+                self.told.append(f"{name}: no row")
+        self.tell()
+
+    def tell(self) -> None:
+        """From the row, so that a process that dies after it changed the row leaves nobody without knowing."""
+        for row in self.db.execute("SELECT * FROM campaigns").fetchall():
+            if row["state"] in ("refused", "unconfirmed"):
+                news = row["state"]
+            elif row["state"] != "created" and self.clock() - row["due"] > self.HOUR:
+                news = "an hour"
+            else:
+                continue
+            told = "UPDATE campaigns SET told = ? WHERE name = ? AND told != ?"
+            if self.db.execute(told, (news, row["name"], news)).rowcount:
+                self.told.append(f"{row['name']}: {news}")
+
+    def create(self, name: str, upload) -> None:
+        if self.large and not upload:
+            answer = self.call(self.url + "/uploads", {"sizeBytes": 300_000})
+            upload = answer[3]["uploadId"]
+            assert self.call(answer[3]["uploadUrl"], "the file", "PUT")[0] == 200
+            self.change(name, "pending", upload_id=upload)
+        body = {"messages": self.people, **({"user_data_upload_id": upload} if upload else {})}
+        answer = self.call(self.url + "/check", body)
+        if answer and answer[0] == 202:
+            answer = self.call(f"http://{self.url.split('/')[2]}{answer[3]['href']}")
+        if not answer or answer[0] in (408, 429) or answer[0] >= 500:
             return self.change(name, "pending", next_try=self.clock() + 60)
-        check = answer[3]
-        if not check["valid"] or check["creditsMissing"] or check["totalMessages"] > self.most:
+        check = answer[3].get("check", answer[3])
+        if answer[0] != 200 or not check["valid"] or check["creditsMissing"] or check["totalMessages"] > self.most:
             return self.change(name, "pending", state="refused")
         self.step("checked")
-        values = {"name": name, "now": self.clock(), "messages": check["totalMessages"]}
-        if not self.db.execute(self.TAKE, values).rowcount:
-            return
-        self.step("taken")
-        answer = self.call(self.url, {"messages": messages})
+        values = {"name": name, "now": self.clock(), "messages": check["totalMessages"], "upload": upload}
+        if self.db.execute(self.TAKE, values).rowcount:
+            self.step("taken")
+            self.ask(name, check["totalMessages"], upload)
+
+    def ask(self, name: str, messages: int, upload) -> None:
+        """The request that creates it, the first one or, with an upload, one more."""
+        body = {"messages": messages, **({"user_data_upload_id": upload} if upload else {})}
+        answer = self.call(self.url, body)
         self.step("asked")
         if answer and answer[0] == 202:  # whatever the row says by now
             href = answer[3]["href"]
             self.db.execute("UPDATE campaigns SET state = 'created', href = ? WHERE name = ?", (href, name))
         else:
-            self.change(name, "sending", **self.after(answer, self.row(name)["tries"]))
+            self.change(name, "sending", **self.after(answer, self.row(name)["tries"], upload))
         self.step("answered")
 
-    def after(self, answer, tries: int) -> dict:
+    def after(self, answer, tries: int, upload) -> dict:
         soon = self.clock() + 60
         if answer is None:
             return {"next_try": soon}
         status, code, headers, _ = answer
-        if status == 413 or code and status in (400, 401, 404, 409, 500):
-            return {"state": "refused"}
         if code and status in (408, 429, 503):
-            wait = int(headers["Retry-After"] or 60)
-            return {"state": "pending" if tries < 6 else "refused", "next_try": self.clock() + wait}
+            soon = self.clock() + int(headers["Retry-After"] or 60)
+            return {"next_try": soon, **({} if upload else {"state": "pending" if tries < 6 else "refused"})}
+        if status == 413 or code and status in (400, 401, 404, 409, 500):
+            return {"state": "unconfirmed" if upload and tries > 1 else "refused"}
         return {"next_try": soon, "href": headers["Location"]}
 
     def look(self, row: dict) -> None:
-        """It creates nothing. What it cannot read, it reads again a minute later."""
         address = f"http://{self.url.split('/')[2]}{row['href']}" if row["href"] else self.url
         answer = self.call(address)
         if answer and (answer[0] == 200 or answer[1] == "status-unavailable"):
             href = row["href"] or self.in_the_list(answer[3]["items"], row)
             self.change(row["name"], "sending", state="created" if href else "unconfirmed", href=href)
+            if href and not row["href"]:
+                self.told.append(f"{row['name']}: {href}")
         elif answer and answer[0] == 404:
             self.change(row["name"], "sending", state="unconfirmed")
         else:
@@ -1098,8 +1208,8 @@ class TestACampaignOfIntegrate(unittest.TestCase):
         self.folder, self.now = Path(folder.name), 1_800_000_000.0
 
     @contextlib.contextmanager
-    def night(self, *orders):
-        self.file = self.folder / f"{len(list(self.folder.iterdir()))}.db"
+    def night(self, *orders, large: bool = False):
+        self.file, self.large = self.folder / f"{len(list(self.folder.iterdir()))}.db", large
         with KeyedApi(*orders) as api:
             api.clock = lambda: self.now
             with self.process(api) as code:
@@ -1107,7 +1217,7 @@ class TestACampaignOfIntegrate(unittest.TestCase):
 
     @contextlib.contextmanager
     def process(self, api: KeyedApi, dies_at: str = ""):
-        code = Campaigns(api.url, self.file, lambda: self.now, dies_at)
+        code = Campaigns(api.url, self.file, lambda: self.now, dies_at, self.large)
         try:
             yield code
         finally:
@@ -1137,7 +1247,7 @@ class TestACampaignOfIntegrate(unittest.TestCase):
     def later(self, api: KeyedApi, minutes: int = 40) -> None:
         for _ in range(minutes // 5):
             self.now += 300
-            self.at_once(api, lambda code: code.turn(self.NAME))
+            self.at_once(api, lambda code: code.timer())
 
     def test_the_table_is_the_one_that_runs_here(self):
         rows = [
@@ -1145,6 +1255,10 @@ class TestACampaignOfIntegrate(unittest.TestCase):
             for name, _, state, again in table(TestIntegrate.API, "A campaign")
         ]
         self.assertEqual(rows, [(name, state, again) for name, (_, state, again) in CAMPAIGN_ROWS.items()])
+        for start, expected in (("With an upload, what came back", UPLOAD_ROWS), ("What the look finds", LOOK_ROWS)):
+            rows = [[row[0], *(re.match("`(.*?)`", cell)[1] for cell in row[1:])]
+                    for row in table(TestIntegrate.API, "A campaign", start)]  # fmt: skip
+            self.assertEqual(rows, [[name, *states] for name, (_, *states) in expected.items()])
 
     def test_the_text_takes_the_row_with_one_change(self):
         self.assertIn("state = 'pending'", Campaigns.TAKE.split("WHERE", 1)[-1])
@@ -1154,7 +1268,7 @@ class TestACampaignOfIntegrate(unittest.TestCase):
         for name, (orders, state, again) in CAMPAIGN_ROWS.items():
             for number, order in enumerate(orders):
                 with self.subTest(name, number=number), self.night(order) as (api, code):
-                    code.turn(self.NAME)
+                    code.cron(self.NAME)
                     self.assertEqual(code.row(self.NAME)["state"], state)
                     if order.after:
                         self.assertEqual(code.row(self.NAME)["next_try"], self.now + int(order.after))
@@ -1171,7 +1285,7 @@ class TestACampaignOfIntegrate(unittest.TestCase):
                 for dies_at in ("", *Campaigns.STEPS):
                     case = {"answer": order.body[:60], "number": number, "dies_at": dies_at}
                     with self.subTest(**case), self.night(order) as (api, code):
-                        self.at_once(api, lambda code: code.turn(self.NAME), dies_at)
+                        self.at_once(api, lambda code: code.cron(self.NAME), dies_at)
                         self.later(api)
                         self.assertLessEqual(len(api.campaigns), 1)
                         self.assertNotIn(code.row(self.NAME)["state"], ("pending", "sending"))
@@ -1180,7 +1294,7 @@ class TestACampaignOfIntegrate(unittest.TestCase):
 
     def test_a_row_is_left_free_while_it_waits(self):
         with self.night(error(429, "campaign-already-sending", after="3000")) as (api, code):
-            code.turn(self.NAME)
+            code.cron(self.NAME)
             self.later(api, 45)
             self.assertEqual((code.row(self.NAME)["state"], api.creations), ("pending", 1))
             self.later(api, 10)
@@ -1188,6 +1302,7 @@ class TestACampaignOfIntegrate(unittest.TestCase):
 
     def test_what_is_always_busy_ends(self):
         with self.night(*[error(429, "campaign-already-sending")] * 50) as (api, code):
+            code.cron(self.NAME)
             self.later(api, 120)
             self.assertEqual((code.row(self.NAME)["state"], api.creations), ("refused", 6))
 
@@ -1196,7 +1311,7 @@ class TestACampaignOfIntegrate(unittest.TestCase):
         first = error(504, "campaign-unconfirmed", location=True)
         for second in (CREATED, Answer(sends=True), Answer()):
             with self.subTest(second.status, sends=second.sends), self.night(first, second) as (api, code):
-                code.turn(self.NAME)
+                code.cron(self.NAME)
                 self.later(api)
                 self.assertEqual((code.row(self.NAME)["state"], api.creations), ("unconfirmed", 1))
                 self.at_once(api, lambda code: code.send_it(self.NAME))
@@ -1211,12 +1326,12 @@ class TestACampaignOfIntegrate(unittest.TestCase):
         def another_machine():
             self.now += 120
             with self.process(api) as other:
-                other.turn(self.NAME)
+                other.timer()
                 seen.append(other.row(self.NAME)["state"])
 
         with self.night() as (api, code):
             seen, api.look = [], another_machine
-            code.turn(self.NAME)
+            code.cron(self.NAME)
             self.assertEqual((seen, api.reads), (["sending"], []))
             self.assertEqual((code.row(self.NAME)["state"], api.creations), ("created", 1))
 
@@ -1224,39 +1339,162 @@ class TestACampaignOfIntegrate(unittest.TestCase):
         def another_machine():
             self.now += 700
             with self.process(api) as other:
-                other.turn(self.NAME)
+                other.timer()
                 seen.append(other.row(self.NAME)["state"])
 
         with self.night() as (api, code):
             seen, api.look = [], another_machine
-            code.turn(self.NAME)
+            code.cron(self.NAME)
             self.assertEqual((seen, code.row(self.NAME)["state"]), (["unconfirmed"], "created"))
             self.at_once(api, lambda code: code.send_it(self.NAME))
             self.later(api)
             self.assertEqual(len(api.campaigns), 1)
 
+    def test_each_thing_that_the_look_finds_leaves_its_state(self):
+        for name, (order, state) in LOOK_ROWS.items():
+            with self.subTest(name), self.night(order) as (api, code):
+                code.cron(self.NAME)
+                self.assertEqual(code.row(self.NAME)["state"], "sending")
+                api.blind = int(state == "sending")
+                self.now += 60
+                code.timer()
+                self.assertEqual((code.row(self.NAME)["state"], api.creations), (state, 1))
+                # Another system can have made what is only in the list: somebody has to look at it.
+                found = f"{self.NAME}: /v1/toque/sms/bulk/{api.campaigns[0]['id']}" if api.campaigns else ""
+                self.assertEqual(found in code.told, name.startswith("No `href`, and one"))
+
+    def test_each_answer_with_an_upload_leaves_its_state(self):
+        for name, (orders, first, repeated) in UPLOAD_ROWS.items():
+            for number, order in enumerate(orders):
+                for before, state in (([], first), ([LOST], repeated), ([TAKEN], repeated), ([BUSY], repeated)):
+                    with self.subTest(name, number=number, before=len(before)):
+                        with self.night(*before, order, large=True) as (api, code):
+                            code.cron(self.NAME)
+                            for _ in before:
+                                self.now += 60
+                                code.timer()
+                            self.assertEqual(code.row(self.NAME)["state"], state)
+                            self.later(api)
+                            self.assertEqual(len(api.uploads), 1)
+                            self.assertLessEqual(len(api.campaigns), 1)
+                            last = "created" if state == "sending" else state
+                            self.assertEqual(code.row(self.NAME)["state"], last)
+
+    def test_an_upload_makes_one_campaign_wherever_a_process_dies(self):
+        refused = error(500, "internal-error")
+        for orders in (
+            [], [TAKEN, BUSY], [UNCONFIRMED, BUSY], [TAKEN, SLOW], [TAKEN, refused], [LOST, BUSY, TAKEN, BUSY],
+        ):  # fmt: skip
+            # One machine alone sees each answer in its order, and two at once hide some of them from each other.
+            for machines, dies_at in ((1, ""), *((2, step) for step in ("", *Campaigns.STEPS))):
+                with self.subTest([order.status for order in orders], machines=machines, dies_at=dies_at):
+                    with self.night(*orders, large=True) as (api, code):
+                        if machines == 1:
+                            code.cron(self.NAME)
+                            self.everybody_told(api, 40)
+                        else:
+                            self.at_once(api, lambda code: code.cron(self.NAME), dies_at)
+                            self.later(api)
+                        state = code.row(self.NAME)["state"]
+                        self.assertIn(state, ("created", "unconfirmed") if refused in orders else ("created",))
+                        self.assertEqual(len(api.campaigns), 1)
+
+    def test_a_check_that_is_made_again_leaves_no_more_files_waiting(self):
+        with self.night(large=True) as (api, code):
+            api.checks = [BUSY] * 20
+            code.cron(self.NAME)
+            self.everybody_told(api, 30)
+            self.assertEqual((code.row(self.NAME)["state"], len(api.uploads)), ("created", 1))
+
+    def test_a_person_sends_a_large_one_with_the_list_of_now(self):
+        with self.night(LOST, error(500, "internal-error"), large=True) as (api, code):
+            code.cron(self.NAME)
+            self.everybody_told(api, 5)
+            self.assertEqual(code.row(self.NAME)["state"], "unconfirmed")
+            code.send_it(self.NAME)
+            self.everybody_told(api, 5)
+            self.assertEqual((code.row(self.NAME)["state"], len(api.uploads), len(api.campaigns)), ("created", 2, 1))
+
+    def test_an_upload_is_not_asked_for_when_it_makes_no_sense_any_more(self):
+        for order, state in ((LOST, "unconfirmed"), (TAKEN, "created")):
+            with self.subTest(state), self.night(order, *[BUSY] * 500, large=True) as (api, code):
+                code.cron(self.NAME)
+                self.later(api, 6 * 60)
+                self.assertEqual(code.row(self.NAME)["state"], "sending")
+                self.later(api, 10)
+                asked = api.creations
+                self.later(api, 60)
+                self.assertEqual((code.row(self.NAME)["state"], api.creations), (state, asked))
+
+    def everybody_told(self, api: KeyedApi, minutes: int, nights=()) -> list:
+        """What one timer says in that time."""
+        with self.process(api) as code:
+            for _ in range(minutes):
+                self.now += 60
+                code.timer(nights)
+            return code.told
+
+    def test_somebody_is_told_once_of_what_did_not_go_out(self):
+        for name, checks, orders, news in (
+            ("the key is revoked", [error(401, "unauthorized")] * 500, [], ["refused"]),
+            ("the check says no", [Answer(200, '{"valid": false}')], [], ["refused"]),
+            ("refused", [], [error(400, "invalid-template")], ["refused"]),
+            ("always busy", [], [BUSY] * 6, ["refused"]),
+            ("in doubt", [], [LOST], ["unconfirmed"]),
+            ("the check cannot be made", [BUSY] * 500, [], ["an hour", "refused"]),
+            ("it went out", [], [], []),
+        ):
+            with self.subTest(name), self.night(*orders) as (api, code):
+                api.checks = checks
+                code.cron(self.NAME)
+                told = code.told + self.everybody_told(api, 7 * 60)
+                self.assertEqual(told, [f"{self.NAME}: {what}" for what in news])
+                self.assertEqual(code.row(self.NAME)["state"], news[-1] if news else "created")
+
+    def test_a_check_that_can_never_be_made_ends_at_once(self):
+        for status, code_of_it in ((400, "invalid-request"), (401, "unauthorized"), (413, "request-too-large")):
+            with self.subTest(status), self.night() as (api, code):
+                api.checks = [error(status, code_of_it)]
+                code.cron(self.NAME)
+                self.assertEqual((code.row(self.NAME)["state"], len(code.told)), ("refused", 1))
+
+    def test_a_death_leaves_nobody_without_knowing(self):
+        with self.night(error(400, "invalid-template")) as (api, _), self.process(api, "answered") as dies:
+            self.assertRaises(Died, dies.cron, self.NAME)
+            self.assertEqual(self.everybody_told(api, 5), [f"{self.NAME}: refused"])
+
+    def test_a_night_with_no_row_is_told_and_only_the_cron_writes_it(self):
+        with self.night() as (api, code):
+            nights = [(self.NAME, self.now)]
+            self.assertEqual(self.everybody_told(api, 60, nights), [])
+            self.assertEqual(self.everybody_told(api, 1, nights), [f"{self.NAME}: no row"])
+            self.assertEqual(api.creations, 0)
+            self.at_once(api, lambda code: code.cron(self.NAME))  # it runs again, late, and twice
+            self.assertEqual((code.row(self.NAME)["state"], len(api.campaigns)), ("created", 1))
+
     def test_a_look_that_fails_is_no_answer(self):
         with self.night(Answer(sends=True)) as (api, code):
-            code.turn(self.NAME)
+            code.cron(self.NAME)
             api.blind = 3
             for _ in range(3):
                 self.now += 60
-                code.turn(self.NAME)
+                code.timer()
                 self.assertEqual(code.row(self.NAME)["state"], "sending")
             self.now += 60
-            code.turn(self.NAME)
+            code.timer()
             self.assertEqual((code.row(self.NAME)["state"], api.creations), ("created", 1))
 
     def test_the_campaign_of_another_row_is_not_this_one(self):
         with self.night(CREATED, Answer()) as (api, code):
-            code.turn("offers")
-            code.turn(self.NAME)
+            code.cron("offers")
+            code.cron(self.NAME)
             self.later(api)
             self.assertEqual((code.row(self.NAME)["state"], len(api.campaigns)), ("unconfirmed", 1))
 
     def test_too_many_people_are_no_campaign(self):
         with self.night() as (api, code):
-            code.turn(self.NAME, messages=101)
+            code.people = 101
+            code.cron(self.NAME)
             self.assertEqual((code.row(self.NAME)["state"], api.creations), ("refused", 0))
 
 

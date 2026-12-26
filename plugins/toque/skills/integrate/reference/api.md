@@ -1,6 +1,10 @@
 # The API in their code
 
-The rules, for whatever language they have. The paths and the fields are in `openapi.yaml`.
+The rules, for whatever language they have. The paths and the fields are in `openapi.yaml`. What to read:
+
+- **Always**: "The request", "What the code keeps", "What sends twice by itself", "The logs".
+- One SMS for each event: also "A single message", and "An example".
+- One request for many people: also "A campaign". Its end is for a list of over 200 KB.
 
 ## The request
 
@@ -41,8 +45,8 @@ The states:
 **When the process dies half way**, the row says `pending` and has a `first_try`. The next turn makes the same request
 with the same key, and toque answers how the first one ended, or sends it if it never arrived.
 
-**When the time or the tries are over**, it is `refused` if `unanswered` is 0, and `unconfirmed` if not. For a message
-that makes no sense after an hour, such as a code or a reminder, that hour is the time, in place of the 23.
+**When the time or the tries are over**, it ends. It is `refused` if `unanswered` is 0, and `unconfirmed` if not. For a
+message that makes no sense after an hour, such as a code or a reminder, that hour is the time, in place of the 23.
 
 **Somebody looks** at `refused`, `unconfirmed`, and what is `pending` for more than an hour. The code tells them where
 they look already: their error tracker, an email, a page of their own. For one that is `unconfirmed`, they look for its
@@ -99,7 +103,8 @@ To many people, it is not a loop of these: from 40 in progress they are refused.
 
 **It has no key against sending twice**, so its row takes that place. **The code never creates it again after a 504 or
 after no answer**: it looks for it, and if it is not there a person decides. It has a cost, and you tell them: a
-campaign of the night that a 504 stopped waits until somebody comes. It is cheaper than two.
+campaign of the night that a 504 stopped waits until somebody comes. It is cheaper than two. Only one from an upload is
+asked for again, at the end, as it cannot be two.
 
 | State | What it means |
 |---|---|
@@ -107,13 +112,15 @@ campaign of the night that a 504 stopped waits until somebody comes. It is cheap
 | `sending` | One process has it, and its request may be out |
 | `created` | It was created, at its `href` |
 | `refused` | Nothing was created, and the code does not try again |
-| `unconfirmed` | Nobody knows. It was looked for, and it was not there |
+| `unconfirmed` | Nobody knows, and the code does not ask again |
 
 The cron of the night, and then a timer each minute as the one of the messages, do this:
 
 1. **The row is written first**, `pending`, with a unique `name` such as `reminders 2026-12-26`. If it is there, nothing
-   is written, and its state says what comes next. One that is still `pending` when it makes no sense any more, as the
-   one of last night, is `refused`.
+   is written, and its state says what comes next. **Only the cron writes it**: a timer that did would write the one of
+   tomorrow at midnight, and it would go out then. The cron can run again, and has to when the database was down: the
+   row stops the second one. A row that is still `pending` when it makes no sense any more, as the one of last night, is
+   `refused`.
 2. The code makes the list, with a CSV library: `phone` and the columns of the template, one row for each phone, without
    those who said no. A column `Name` is `{{.Name}}` in the template: a capital, and only letters. Up to 204800 bytes it
    goes in the request.
@@ -121,16 +128,17 @@ The cron of the night, and then a timer each minute as the one of the messages, 
    200 to a campaign with errors too.** It goes on only if `valid` is `true`, `creditsMissing` is 0 (if not, only the
    first ones of the list would get it) and `totalMessages` is not over a maximum that the person gave: a query with an
    error can bring every customer. Ask them which `warnings` stop it: a `duplicate_phone` gets the message twice. If it
-   does not go on, it is `refused`, and somebody is told. If the check could not be made, it is made again in a minute.
+   does not go on, it is `refused`. With no answer, a 408, a 429 or a 5xx, the check is made again in a minute. With any
+   other, as the 401 of a key that was revoked, the campaign is `refused` at once.
 4. **One process takes the row**, with the first of these. **Who changes no row stops**: another one has it. So does
    who gets an error.
 
    ```sql
    UPDATE campaigns SET state = 'sending', asked_at = :now, next_try = :now + 600, tries = tries + 1,
-     messages = :messages, href = NULL
+     messages = :messages, upload_id = :upload, href = NULL
      WHERE name = :name AND state = 'pending' AND next_try <= :now;
    -- What a person does to send it, once they have looked:
-   UPDATE campaigns SET state = 'pending', next_try = :now, tries = 0
+   UPDATE campaigns SET state = 'pending', next_try = :now, tries = 0, upload_id = NULL
      WHERE name = :name AND state = 'unconfirmed';
    ```
 
@@ -149,15 +157,25 @@ The cron of the night, and then a timer each minute as the one of the messages, 
 
 A person who has corrected one that was `refused` puts it back in `pending` in the same way.
 
-**To look for it.** The timer takes each row in `sending` whose `next_try` has come: that minute after the request, or
-the 600 seconds of a process that died. It creates nothing, and never goes back to `pending`:
+**Somebody is told**, where they are told of the messages: of each one that is `refused` or `unconfirmed`, with its
+`answer`; of one that an hour after its time is still `pending` or `sending`; and of a night that an hour after its time
+has no row. The timer says it, from what it reads in the table, and notes in the row that it did: so it is said once,
+and also when the process that changed the row died after that. Without this, nobody knows that it did not go out. Of
+one that is still `pending` or `sending`, say also that the code goes on: nobody sends it in another way meanwhile.
 
-- With an `href`, `GET /v1/toque/sms/bulk/{bulkId}`. A 200, or a 503 `status-unavailable`: `created`. A 404:
-  `unconfirmed`.
-- With none, `GET /v1/toque/sms/bulk`: one with a `createdAt` from five minutes before `asked_at`, as two clocks do not
-  agree, that no other row has, and with the same `totalMessages` or with none yet. If it is there, `created`, with its
-  `href`. If it is not, `unconfirmed`.
-- With any other answer, or none, nothing is known yet: again in a minute.
+**To look for it.** The timer takes each row in `sending` whose `next_try` has come: that minute after the request, or
+the 600 seconds of a process that died. It creates nothing, and a row in `sending` never goes back to `pending` by
+itself. With an `href`, `GET /v1/toque/sms/bulk/{bulkId}`. With none, `GET /v1/toque/sms/bulk`, where it can be the one
+that no other row has, with a `createdAt` from five minutes before `asked_at` on, as two clocks do not agree, and with
+the same `totalMessages` or with none yet.
+
+| What the look finds | State |
+|---|---|
+| Its `href`: 200, or a 503 `status-unavailable` | `created` |
+| Its `href`: 404 | `unconfirmed` |
+| No `href`, and one in the list that can be this one | `created`, with that `href`. Tell somebody, with it: another system of the same account can have made that one, and then this one did not go out |
+| No `href`, and none in the list | `unconfirmed` |
+| Any other answer, or none | `sending`: nothing is known yet, and it looks again in a minute |
 
 Whoever gets an `unconfirmed` looks in https://toque.cc/dashboard/bulksms before they send it: what is not there now can
 have been late to show.
@@ -170,14 +188,28 @@ The code does not send to those again. Before the end, nobody does: the campaign
 **Over 204800 bytes**, the list is uploaded first: `POST /v1/toque/sms/bulk/uploads` answers an `uploadId` and an
 `uploadUrl`. The file is `PUT` there with no `Authorization`, and that address is a secret, which no log has. Then the
 check and the campaign take `user_data_upload_id` in place of `user_data_csv`. This check answers 202, and
-`GET /v1/toque/sms/bulk/check/{checkId}` says how it ended. The `uploadId` goes in the row with the change to `sending`:
-**an upload makes one campaign**, so that a row in `sending` that has one is not looked for. The same request, with the
-same template, is made again, for 24 hours from the upload. After them, it is looked for.
+`GET /v1/toque/sms/bulk/check/{checkId}` says how it ended. What the upload answers is read as what the check answers:
+it is made again in a minute, or the campaign is `refused`. The `uploadId` goes in the row as soon as the file is there,
+and a check that has to be made again takes the same one: an account can have only 3 files that wait for a campaign.
+
+**An upload makes one campaign**, however many times it is asked for. So a row in `sending` with an `upload_id` is not
+looked for: the timer makes the same request, with the same upload and the same template, until it has a 202. It never
+makes another upload, as what a repeat answers is only of the repeat: "nothing was created" can come after a request
+that did create it. This table takes the place of the one above:
+
+| With an upload, what came back | The first request | One that repeats it |
+|---|---|---|
+| 202 | `created` | `created` |
+| 408, 429, 503, 504, no answer, or any with no `type` | `sending`: the same request again, when `Retry-After` says or in a minute | `sending`: the same |
+| Any other | `refused` | `unconfirmed`, and never `refused`: an earlier one may have created it |
+
+It stops 23 hours after `asked_at`, as toque forgets an upload in 24, or when the campaign makes no sense any more, if
+that comes before. Then it is looked for, as the others.
 
 **In parts**, if the answer to an upload is `large-campaigns-unavailable`: files of up to 204800 bytes, each with the
-row of the headers. **The parts are fixed, and written, before the first one is created**: each has its row
-(`reminders 2026-12-26, part 1 of 3`) with its own list, which is not made again. With another query in the middle,
-somebody would be in two of them. One is created when the one before has ended.
+row of the headers. **The parts are fixed, and written in one transaction, before the first one is created**: each has
+its row (`reminders 2026-12-26, part 1 of 3`) with its own list, which is not made again. With another query in the
+middle, or half of the parts, somebody would be in two of them or in none. One is created when the one before has ended.
 
 ## An example
 
@@ -277,11 +309,11 @@ Look for each of these in their project. It sends twice, and nobody wrote that i
 
 | What there is | What it does | What to do |
 |---|---|---|
-| **A queue that runs a job again**: Sidekiq, 25 times if nobody says otherwise; Celery with `autoretry_for` or `acks_late`; BullMQ with `attempts`, or a job that it takes for stalled; Laravel with `tries`, or a `retry_after` shorter than the job; SQS, which can give a message twice | The job runs again, also when it had sent | The job gets the `event`, never makes the key, and does what the row says. With `sent`, `refused` or `unconfirmed` it ends well and does nothing. With `pending` it comes back at `next_try`, or a timer takes it. A campaign's job is not repeated by the queue |
+| **A queue that runs a job again**: Sidekiq, 25 times if nobody says otherwise; Celery with `autoretry_for` or `acks_late`; BullMQ with `attempts`, or a job that it takes for stalled; Laravel with `tries`, or a `retry_after` shorter than the job; SQS, which can give a message twice | The job runs again, also when it had sent | The job gets the `event`, never makes the key, and does what the row says. With `sent`, `refused` or `unconfirmed` it ends well and does nothing. With `pending` it comes back at `next_try`, or a timer takes it. The job of a campaign is a turn of its timer, so it can be repeated too |
 | **An HTTP client that repeats, because somebody asked it to**: `Retry` of `urllib3`, `axios-retry`, `go-retryablehttp`, a middleware of Guzzle, a `@retry` over the function, a proxy or a service mesh on the way out | It repeats what the table says not to | Turn it off for toque: the code follows the table |
 | **One that repeats and nobody asked**, when the connection is cut: see below | Two POST for one call. A message has its key. A campaign has nothing | The campaign goes on a new connection, with the options of below, and with the test |
 | **An event that comes twice**: a webhook, a double click, a page that is sent again | Two messages for one thing | The `event` is the thing, as `order 1042 shipped`, and not the ID of the request nor the time. What stops the second is the unique column, and not a look before the insert |
-| **The same cron in two machines**, or a Job of Kubernetes, which starts again 6 times if nobody says otherwise | Two campaigns | The row with the unique name of that night, before the request. `backoffLimit: 0` in the Job |
+| **The same cron in two machines**, or a Job of Kubernetes, which starts again 6 times if nobody says otherwise | Two campaigns | The row with the unique name of that night, before the request. With it, let the job start again: it is what writes the row when the database was down |
 | **A transaction that is repeated** or goes back | The request is made again, or nobody knows of it | The row inside, the request after the commit |
 
 **A POST that the client repeats by itself.** The server takes it, closes with no answer, and the client sends it again:
