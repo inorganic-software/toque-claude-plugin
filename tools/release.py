@@ -73,19 +73,25 @@ def _main(argv):
     check_cmd = sub.add_parser("check")
     check_cmd.add_argument("--base", required=True, help="git ref to compare with")
     sub.add_parser("notes")
+    sub.add_parser("version")
     args = parser.parse_args(argv)
-    root = Path(__file__).resolve().parent.parent
+    root = Path.cwd()
     try:
         if args.command == "notes":
             changelog = (root / CHANGELOG).read_text(encoding="utf-8")
             print(changelog_section(changelog, plugin_version(root)), end="")
             return 0
+        if args.command == "version":
+            print(plugin_version(root))
+            return 0
+        if _git("rev-parse", "--verify", "--quiet", f"{args.base}^{{commit}}").returncode != 0:
+            raise ReleaseError(f"the base ref {args.base} does not exist")
         shown = _git("show", f"{args.base}:{MANIFEST}")
         base_version = _version_of(shown.stdout) if shown.returncode == 0 else None
         diff = _git("diff", "--name-only", f"{args.base}...HEAD")
         if diff.returncode != 0:
             raise ReleaseError(f"git diff failed: {diff.stderr.strip()}")
-        check(root, base_version, diff.stdout.split())
+        check(root, base_version, diff.stdout.splitlines())
     except ReleaseError as error:
         print(f"error: {error}", file=sys.stderr)
         return 1

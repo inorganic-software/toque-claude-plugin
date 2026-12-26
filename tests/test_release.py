@@ -1,4 +1,6 @@
 import json
+import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -74,6 +76,63 @@ class PluginVersionTest(unittest.TestCase):
         tmp, root = make_root("0.3.4")
         self.addCleanup(tmp.cleanup)
         self.assertEqual(release.plugin_version(root), "0.3.4")
+
+
+SCRIPT = Path(__file__).resolve().parent.parent / "tools" / "release.py"
+
+
+class CommandTest(unittest.TestCase):
+    """Runs release.py in a temporary git repository."""
+
+    def setUp(self):
+        tmp, self.root = make_root("0.1.0")
+        self.addCleanup(tmp.cleanup)
+        self.git("init", "-q", "-b", "main")
+        self.commit("first")
+
+    def git(self, *args):
+        subprocess.run(
+            ["git", "-c", "user.name=t", "-c", "user.email=t@example.com", *args],
+            cwd=self.root, check=True, capture_output=True,
+        )
+
+    def commit(self, message):
+        self.git("add", "-A")
+        self.git("commit", "-q", "-m", message)
+
+    def run_script(self, *args):
+        return subprocess.run(
+            [sys.executable, str(SCRIPT), *args],
+            cwd=self.root, capture_output=True, text=True,
+        )
+
+    def test_version_prints_the_version(self):
+        result = self.run_script("version")
+        self.assertEqual(result.returncode, 0)
+        self.assertEqual(result.stdout.strip(), "0.1.0")
+
+    def test_a_base_ref_that_does_not_exist_fails(self):
+        result = self.run_script("check", "--base", "origin/nowhere")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("origin/nowhere", result.stderr)
+
+    def test_a_base_without_the_plugin_is_the_first_release(self):
+        (self.root / "plugins/toque").rename(self.root / "elsewhere")
+        self.commit("move the plugin away")
+        (self.root / "elsewhere").rename(self.root / "plugins/toque")
+        self.commit("add the plugin")
+        result = self.run_script("check", "--base", "HEAD~1")
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_a_file_name_with_a_space_is_one_path(self):
+        self.git("branch", "base")
+        (self.root / "docs").mkdir()
+        (self.root / "docs/a plugins").mkdir()
+        (self.root / "docs/a plugins/toque").mkdir()
+        (self.root / "docs/a plugins/toque/x.md").write_text("x")
+        self.commit("docs")
+        result = self.run_script("check", "--base", "base")
+        self.assertEqual(result.returncode, 0, result.stderr)
 
 
 if __name__ == "__main__":

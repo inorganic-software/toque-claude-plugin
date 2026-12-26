@@ -22,9 +22,6 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           fetch-depth: 0
-      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
-        with:
-          python-version: "3.9"
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: 22
@@ -32,7 +29,7 @@ jobs:
       - name: Tag the version
         id: tag
         run: |
-          version=$(python -c "import json; print(json.load(open('plugins/toque/.claude-plugin/plugin.json'))['version'])")
+          version=$(python3 tools/release.py version)
           tag="toque--v$version"
           echo "tag=$tag" >> "$GITHUB_OUTPUT"
           if git ls-remote --exit-code --tags origin "refs/tags/$tag" >/dev/null; then
@@ -48,5 +45,5 @@ jobs:
             echo "The release $TAG already exists."
             exit 0
           fi
-          python tools/release.py notes > "$RUNNER_TEMP/notes.md"
+          python3 tools/release.py notes > "$RUNNER_TEMP/notes.md"
           gh release create "$TAG" --verify-tag --title "toque ${TAG#toque--v}" --notes-file "$RUNNER_TEMP/notes.md"
