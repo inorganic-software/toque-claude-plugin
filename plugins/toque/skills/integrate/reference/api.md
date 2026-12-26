@@ -14,6 +14,8 @@ The rules, for whatever language they have. The paths and the fields are in `ope
 - The phone has nine digits and begins with 6 or 7: take `+34` and the spaces off before it is stored. What is not a
   Spanish mobile is not stored as a message: somebody corrects the data.
 - Leave `from` out: the messages leave from the number assigned to the service, and another one is refused.
+- The `type` of an error is an address that ends in its code. **An answer with no `type` is not the API's**: a proxy or
+  a gateway gave it, and it says nothing of what became of the request.
 - Wait 30 seconds or more for the answer. To stop waiting does not stop the send: it only leaves you without knowing.
 - It follows no redirect: some clients take `Authorization` to the new address. A 3xx is one more answer.
 - The HTTP client repeats nothing by itself: "What sends twice by itself", below.
@@ -54,6 +56,11 @@ phone, its time and the SHA-256 of its text (`contentSha256`) in `GET /v1/toque/
 https://toque.cc/dashboard/singlesms. If it is there as `sent` or `delivered`, it went out. If it is not there, or is
 `failed` for a timeout, **that does not prove that it was not sent**, and they decide.
 
+**It is said once, and it is not lost.** What was said goes in a table of its own, unique by what it is of (the `event`,
+or the `name` and the `due`) and by what is said (`refused`, `still pending`, `no row`...). Who can write that row
+tells, and who cannot says nothing. It is written in a transaction that ends when it was told: one that fails is said in
+the next turn, as here twice is better than never.
+
 **What a person sends again** is a new row, with a new key and an `event` of its own, such as
 `order 1042 shipped, again 1`. Only what a person does writes one of those. With the same `event` nothing would be
 written: the code that adds a row says when it added none.
@@ -69,8 +76,7 @@ ones were left in doubt.
 
 ## A single message
 
-`POST /v1/toque/sms/single`. The `type` of an error is an address that ends in its code. **An answer with no `type` is
-not the API's**: a proxy or a gateway gave it, and it says nothing of the message.
+`POST /v1/toque/sms/single`.
 
 | What came back | What it means | State | The same request again, with the same key? |
 |---|---|---|---|
@@ -116,11 +122,11 @@ asked for again, at the end, as it cannot be two.
 
 The cron of the night, and then a timer each minute as the one of the messages, do this:
 
-1. **The row is written first**, `pending`, with a unique `name` such as `reminders 2026-12-26`. If it is there, nothing
-   is written, and its state says what comes next. **Only the cron writes it**: a timer that did would write the one of
-   tomorrow at midnight, and it would go out then. The cron can run again, and has to when the database was down: the
-   row stops the second one. A row that is still `pending` when it makes no sense any more, as the one of last night, is
-   `refused`.
+1. **The row is written first**, `pending`, with a unique `name` such as `reminders 2026-12-26`, and its time, `due`. If
+   it is there, nothing is written, and its state says what comes next. **Only the cron writes it**: a timer that did
+   would write the one of tomorrow at midnight, and it would go out then. The cron can run again, and has to when the
+   database was down: the row stops the second one. A row that is still `pending` when it makes no sense any more, as
+   the one of last night, is `refused`.
 2. The code makes the list, with a CSV library: `phone` and the columns of the template, one row for each phone, without
    those who said no. A column `Name` is `{{.Name}}` in the template: a capital, and only letters. Up to 204800 bytes it
    goes in the request.
@@ -138,9 +144,11 @@ The cron of the night, and then a timer each minute as the one of the messages, 
      messages = :messages, upload_id = :upload, href = NULL
      WHERE name = :name AND state = 'pending' AND next_try <= :now;
    -- What a person does to send it, once they have looked:
-   UPDATE campaigns SET state = 'pending', next_try = :now, tries = 0, upload_id = NULL
+   UPDATE campaigns SET state = 'pending', due = :now, next_try = :now, tries = 0, upload_id = NULL
      WHERE name = :name AND state = 'unconfirmed';
    ```
+
+   The new `due` is what makes it another try: it is not too late for it, and if it fails too, that is said again.
 
 5. After the commit, `POST /v1/toque/sms/bulk`, once, on a new connection, and with a limit of time well under those 600
    seconds. What came back goes in its `answer`, for whoever looks, and changes the row only if it is still `sending`,
@@ -157,11 +165,12 @@ The cron of the night, and then a timer each minute as the one of the messages, 
 
 A person who has corrected one that was `refused` puts it back in `pending` in the same way.
 
-**Somebody is told**, where they are told of the messages: of each one that is `refused` or `unconfirmed`, with its
-`answer`; of one that an hour after its time is still `pending` or `sending`; and of a night that an hour after its time
-has no row. The timer says it, from what it reads in the table, and notes in the row that it did: so it is said once,
-and also when the process that changed the row died after that. Without this, nobody knows that it did not go out. Of
-one that is still `pending` or `sending`, say also that the code goes on: nobody sends it in another way meanwhile.
+**Somebody is told** of each one that is `refused` or `unconfirmed`, with its `answer`; of one that was only found in
+the list, with its `href`; of one that an hour after its `due` is still `pending` or `sending`; and of a night that an
+hour after its time has no row. The timer says it, from what it reads in the table and by the rule of the messages, so
+that it is said also when the process that changed the row died after that. Without this, nobody knows that it did not
+go out. Of one that is still `pending` or `sending`, say also that the code goes on: nobody sends it in another way
+meanwhile.
 
 **To look for it.** The timer takes each row in `sending` whose `next_try` has come: that minute after the request, or
 the 600 seconds of a process that died. It creates nothing, and a row in `sending` never goes back to `pending` by
@@ -173,7 +182,7 @@ the same `totalMessages` or with none yet.
 |---|---|
 | Its `href`: 200, or a 503 `status-unavailable` | `created` |
 | Its `href`: 404 | `unconfirmed` |
-| No `href`, and one in the list that can be this one | `created`, with that `href`. Tell somebody, with it: another system of the same account can have made that one, and then this one did not go out |
+| No `href`, and one in the list that can be this one | `created`, with that `href`, and `found in the list` in its `answer`. Another system of the same account can have made that one, and then this one did not go out: so somebody is told |
 | No `href`, and none in the list | `unconfirmed` |
 | Any other answer, or none | `sending`: nothing is known yet, and it looks again in a minute |
 

@@ -742,6 +742,9 @@ class TestIntegrate(unittest.TestCase):
                 with self.subTest(path.name, name=name):
                     self.assertIn(name, read(path))
 
+    def test_what_is_not_an_answer_of_the_api_is_said_for_every_table(self):
+        self.assertIn("**An answer with no `type` is not the API's**", part(self.API, "The request"))
+
     def test_the_error_types_that_it_names_are_the_ones_of_the_contract(self):
         contract = json.loads(read(PLUGINS.parent / "tests/contract.json"))
         text = part(self.API, "A single message") + part(self.API, "A campaign")
@@ -797,11 +800,14 @@ class TestIntegrate(unittest.TestCase):
                 "a check that has to be made again takes the same one",
                 "It stops 23 hours after `asked_at`",
                 "With any other, as the 401 of a key that was revoked, the campaign is `refused` at once",
-                "**Somebody is told**, where they are told of the messages: of each one that is `refused` or",
-                "of one that an hour after its time is still `pending` or `sending`",
+                "**It is said once, and it is not lost.**",
+                "a table of its own, unique by what it is of (the `event`, or the `name` and the `due`)",
+                "Who can write that row tells, and who cannot says nothing",
+                "in a transaction that ends when it was told",
+                "**Somebody is told** of each one that is `refused` or `unconfirmed`",
+                "of one that an hour after its `due` is still `pending` or `sending`",
                 "of a night that an hour after its time has no row",
-                "notes in the row that it did",
-                "with that `href`. Tell somebody",
+                "of one that was only found in the list",
                 "It is `refused` if `unanswered` is 0, and `unconfirmed` if not",
                 "HttpURLConnection", "`-Dsun.net.http.retryPost=false`", "`CURLOPT_FRESH_CONNECT`", "`net/http`",
                 "takes the request and closes",
@@ -1040,18 +1046,20 @@ class Campaigns:
 
     TABLE = """CREATE TABLE IF NOT EXISTS campaigns (name TEXT PRIMARY KEY, state TEXT DEFAULT 'pending', due REAL,
         next_try REAL DEFAULT 0, asked_at REAL, tries INTEGER DEFAULT 0, messages INTEGER, upload_id TEXT, href TEXT,
-        told TEXT DEFAULT '')"""
+        answer TEXT)"""
+    TOLD = "CREATE TABLE IF NOT EXISTS told (name TEXT, due REAL, what TEXT, UNIQUE (name, due, what))"
     SQL = "".join(text for language, text in blocks(TestIntegrate.API) if language == "sql")
     TAKE, SEND_IT = re.findall(r"^UPDATE campaigns [^;]*", SQL, re.M)
     STEPS = ("written", "checked", "taken", "asked", "answered")
     HOUR = 3600
 
-    def __init__(self, url: str, file: Path, clock, dies_at: str = "", large: bool = False):
+    def __init__(self, url: str, file: Path, clock, told: list, dies_at: str = "", large: bool = False):
         self.url, self.clock, self.dies_at, self.large = url + "/v1/toque/sms/bulk", clock, dies_at, large
-        self.people, self.most, self.told = 2, 100, []
+        self.people, self.most, self.told, self.mail_fails = 2, 100, told, 0
         self.db = sqlite3.connect(file, timeout=LIMIT, isolation_level=None)
         self.db.row_factory = sqlite3.Row
         self.db.execute(self.TABLE)
+        self.db.execute(self.TOLD)
 
     def step(self, name: str) -> None:
         if name == self.dies_at:
@@ -1108,21 +1116,29 @@ class Campaigns:
         for name, due in nights:
             there = self.db.execute("SELECT 1 FROM campaigns WHERE name = ?", (name,)).fetchone()
             if not there and self.clock() - due > self.HOUR:
-                self.told.append(f"{name}: no row")
-        self.tell()
-
-    def tell(self) -> None:
-        """From the row, so that a process that dies after it changed the row leaves nobody without knowing."""
+                self.tell(name, due, "no row")
         for row in self.db.execute("SELECT * FROM campaigns").fetchall():
             if row["state"] in ("refused", "unconfirmed"):
-                news = row["state"]
+                self.tell(row["name"], row["due"], row["state"])
+            elif row["state"] == "created" and row["answer"] == "found in the list":
+                self.tell(row["name"], row["due"], row["href"])
             elif row["state"] != "created" and self.clock() - row["due"] > self.HOUR:
-                news = "an hour"
-            else:
-                continue
-            told = "UPDATE campaigns SET told = ? WHERE name = ? AND told != ?"
-            if self.db.execute(told, (news, row["name"], news)).rowcount:
-                self.told.append(f"{row['name']}: {news}")
+                self.tell(row["name"], row["due"], "still " + row["state"])
+
+    def tell(self, name: str, due: float, what: str) -> None:
+        """Who can write its row tells it, and the row stays only if it was told."""
+        with contextlib.suppress(ConnectionError):
+            self.db.execute("BEGIN IMMEDIATE")
+            try:
+                if self.db.execute("INSERT OR IGNORE INTO told VALUES (?, ?, ?)", (name, due, what)).rowcount:
+                    if self.mail_fails:
+                        self.mail_fails -= 1
+                        raise ConnectionError("no mail")
+                    self.told.append(f"{name}: {what}")
+                self.db.execute("COMMIT")
+            except ConnectionError:
+                self.db.execute("ROLLBACK")
+                raise
 
     def create(self, name: str, upload) -> None:
         if self.large and not upload:
@@ -1174,9 +1190,8 @@ class Campaigns:
         answer = self.call(address)
         if answer and (answer[0] == 200 or answer[1] == "status-unavailable"):
             href = row["href"] or self.in_the_list(answer[3]["items"], row)
-            self.change(row["name"], "sending", state="created" if href else "unconfirmed", href=href)
-            if href and not row["href"]:
-                self.told.append(f"{row['name']}: {href}")
+            found = "found in the list" if href and not row["href"] else row["answer"]
+            self.change(row["name"], "sending", state="created" if href else "unconfirmed", href=href, answer=found)
         elif answer and answer[0] == 404:
             self.change(row["name"], "sending", state="unconfirmed")
         else:
@@ -1209,7 +1224,7 @@ class TestACampaignOfIntegrate(unittest.TestCase):
 
     @contextlib.contextmanager
     def night(self, *orders, large: bool = False):
-        self.file, self.large = self.folder / f"{len(list(self.folder.iterdir()))}.db", large
+        self.file, self.large, self.told = self.folder / f"{len(list(self.folder.iterdir()))}.db", large, []
         with KeyedApi(*orders) as api:
             api.clock = lambda: self.now
             with self.process(api) as code:
@@ -1217,7 +1232,7 @@ class TestACampaignOfIntegrate(unittest.TestCase):
 
     @contextlib.contextmanager
     def process(self, api: KeyedApi, dies_at: str = ""):
-        code = Campaigns(api.url, self.file, lambda: self.now, dies_at, self.large)
+        code = Campaigns(api.url, self.file, lambda: self.now, self.told, dies_at, self.large)
         try:
             yield code
         finally:
@@ -1361,7 +1376,7 @@ class TestACampaignOfIntegrate(unittest.TestCase):
                 self.assertEqual((code.row(self.NAME)["state"], api.creations), (state, 1))
                 # Another system can have made what is only in the list: somebody has to look at it.
                 found = f"{self.NAME}: /v1/toque/sms/bulk/{api.campaigns[0]['id']}" if api.campaigns else ""
-                self.assertEqual(found in code.told, name.startswith("No `href`, and one"))
+                self.assertEqual(found in self.told, name.startswith("No `href`, and one"))
 
     def test_each_answer_with_an_upload_leaves_its_state(self):
         for name, (orders, first, repeated) in UPLOAD_ROWS.items():
@@ -1391,7 +1406,7 @@ class TestACampaignOfIntegrate(unittest.TestCase):
                     with self.night(*orders, large=True) as (api, code):
                         if machines == 1:
                             code.cron(self.NAME)
-                            self.everybody_told(api, 40)
+                            self.minutes_go_by(api, 40)
                         else:
                             self.at_once(api, lambda code: code.cron(self.NAME), dies_at)
                             self.later(api)
@@ -1403,16 +1418,16 @@ class TestACampaignOfIntegrate(unittest.TestCase):
         with self.night(large=True) as (api, code):
             api.checks = [BUSY] * 20
             code.cron(self.NAME)
-            self.everybody_told(api, 30)
+            self.minutes_go_by(api, 30)
             self.assertEqual((code.row(self.NAME)["state"], len(api.uploads)), ("created", 1))
 
     def test_a_person_sends_a_large_one_with_the_list_of_now(self):
         with self.night(LOST, error(500, "internal-error"), large=True) as (api, code):
             code.cron(self.NAME)
-            self.everybody_told(api, 5)
+            self.minutes_go_by(api, 5)
             self.assertEqual(code.row(self.NAME)["state"], "unconfirmed")
             code.send_it(self.NAME)
-            self.everybody_told(api, 5)
+            self.minutes_go_by(api, 5)
             self.assertEqual((code.row(self.NAME)["state"], len(api.uploads), len(api.campaigns)), ("created", 2, 1))
 
     def test_an_upload_is_not_asked_for_when_it_makes_no_sense_any_more(self):
@@ -1426,13 +1441,12 @@ class TestACampaignOfIntegrate(unittest.TestCase):
                 self.later(api, 60)
                 self.assertEqual((code.row(self.NAME)["state"], api.creations), (state, asked))
 
-    def everybody_told(self, api: KeyedApi, minutes: int, nights=()) -> list:
-        """What one timer says in that time."""
+    def minutes_go_by(self, api: KeyedApi, minutes: int, nights=()) -> None:
+        """One timer alone, each minute. What it says goes in `told`."""
         with self.process(api) as code:
             for _ in range(minutes):
                 self.now += 60
                 code.timer(nights)
-            return code.told
 
     def test_somebody_is_told_once_of_what_did_not_go_out(self):
         for name, checks, orders, news in (
@@ -1441,14 +1455,14 @@ class TestACampaignOfIntegrate(unittest.TestCase):
             ("refused", [], [error(400, "invalid-template")], ["refused"]),
             ("always busy", [], [BUSY] * 6, ["refused"]),
             ("in doubt", [], [LOST], ["unconfirmed"]),
-            ("the check cannot be made", [BUSY] * 500, [], ["an hour", "refused"]),
+            ("the check cannot be made", [BUSY] * 500, [], ["still pending", "refused"]),
             ("it went out", [], [], []),
         ):
             with self.subTest(name), self.night(*orders) as (api, code):
                 api.checks = checks
                 code.cron(self.NAME)
-                told = code.told + self.everybody_told(api, 7 * 60)
-                self.assertEqual(told, [f"{self.NAME}: {what}" for what in news])
+                self.minutes_go_by(api, 7 * 60)
+                self.assertEqual(self.told, [f"{self.NAME}: {what}" for what in news])
                 self.assertEqual(code.row(self.NAME)["state"], news[-1] if news else "created")
 
     def test_a_check_that_can_never_be_made_ends_at_once(self):
@@ -1456,21 +1470,62 @@ class TestACampaignOfIntegrate(unittest.TestCase):
             with self.subTest(status), self.night() as (api, code):
                 api.checks = [error(status, code_of_it)]
                 code.cron(self.NAME)
-                self.assertEqual((code.row(self.NAME)["state"], len(code.told)), ("refused", 1))
+                self.assertEqual((code.row(self.NAME)["state"], len(self.told)), ("refused", 1))
 
     def test_a_death_leaves_nobody_without_knowing(self):
         with self.night(error(400, "invalid-template")) as (api, _), self.process(api, "answered") as dies:
             self.assertRaises(Died, dies.cron, self.NAME)
-            self.assertEqual(self.everybody_told(api, 5), [f"{self.NAME}: refused"])
+            self.minutes_go_by(api, 5)
+            self.assertEqual(self.told, [f"{self.NAME}: refused"])
 
     def test_a_night_with_no_row_is_told_and_only_the_cron_writes_it(self):
         with self.night() as (api, code):
             nights = [(self.NAME, self.now)]
-            self.assertEqual(self.everybody_told(api, 60, nights), [])
-            self.assertEqual(self.everybody_told(api, 1, nights), [f"{self.NAME}: no row"])
+            self.minutes_go_by(api, 60, nights)
+            self.assertEqual(self.told, [])
+            self.minutes_go_by(api, 60, nights)
+            self.assertEqual(self.told, [f"{self.NAME}: no row"])
             self.assertEqual(api.creations, 0)
             self.at_once(api, lambda code: code.cron(self.NAME))  # it runs again, late, and twice
             self.assertEqual((code.row(self.NAME)["state"], len(api.campaigns)), ("created", 1))
+
+    def test_each_failure_of_what_a_person_sends_again_is_told(self):
+        lost = [LOST, LOST]
+        for hours in (0, 5, 30):  # also when they come the next day: it is not too late, as a person sends it
+            with self.subTest(hours=hours), self.night(*lost) as (api, code):
+                code.cron(self.NAME)
+                self.minutes_go_by(api, 10)
+                self.assertEqual(self.told, [f"{self.NAME}: unconfirmed"])
+                self.now += hours * 3600
+                code.send_it(self.NAME)
+                self.minutes_go_by(api, 90)
+                self.assertEqual(self.told, [f"{self.NAME}: unconfirmed"] * 2)
+                self.assertEqual(api.creations, 2)
+
+    def test_one_that_still_goes_on_and_then_ends_in_doubt_is_told_twice(self):
+        with self.night(LOST, *[BUSY] * 500, large=True) as (api, code):
+            code.cron(self.NAME)
+            self.minutes_go_by(api, 8 * 60)
+            self.assertEqual(self.told, [f"{self.NAME}: still sending", f"{self.NAME}: unconfirmed"])
+
+    def test_two_timers_tell_it_once(self):
+        with self.night(LOST) as (api, code):
+            nights = [("another night", self.now)]
+            code.cron(self.NAME)
+            for _ in range(20):
+                self.now += 300
+                self.at_once(api, lambda code: code.timer(nights))
+            self.assertEqual(sorted(self.told), ["another night: no row", f"{self.NAME}: unconfirmed"])
+
+    def test_what_could_not_be_told_is_told_in_the_next_turn(self):
+        with self.night(error(400, "invalid-template")) as (api, code):
+            code.mail_fails = 2
+            code.cron(self.NAME)
+            code.timer()
+            self.assertEqual(self.told, [])
+            code.timer()
+            code.timer()
+            self.assertEqual(self.told, [f"{self.NAME}: refused"])
 
     def test_a_look_that_fails_is_no_answer(self):
         with self.night(Answer(sends=True)) as (api, code):
