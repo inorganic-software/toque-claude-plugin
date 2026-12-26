@@ -41,6 +41,7 @@ class Table(NamedTuple):
     sheet: str | None
     sheets: list[str]
     encoding: str | None = None  # of a text, when it is not UTF-8
+    hidden: frozenset[int] = frozenset()  # the numbers of the rows that the sheet hides, also with a filter
     partial: frozenset[int] = frozenset()  # the columns, from 0, where the sheet shows more than the value
 
 
@@ -532,7 +533,7 @@ def _table_of_sheet(book: _Workbook, wanted: str | None) -> Table:
     sheets: dict[str, str] = {}
     visible: list[str] = []
     for element in book.root(main).iter():
-        if _tag(element) == "workbookPr" and element.get("date1904") in ("1", "true"):
+        if _tag(element) == "workbookPr" and _is_on(element.get("date1904")):
             epoch = datetime(1904, 1, 1)
         if _tag(element) == "sheet":
             part = worksheets.get(next((value for key, value in element.items() if key.endswith("}id")), ""))
@@ -553,8 +554,15 @@ def _table_of_sheet(book: _Workbook, wanted: str | None) -> Table:
     formats = _cell_formats(book.root(parts["styles"])) if "styles" in parts else []
     cells = _Cells(shared, formats, epoch)
     table = _table(*_split_header(cells.rows(book.elements(sheets[name], "row"))), sheet=name, sheets=sheets)
-    first = table.rows[0][0]
-    return table._replace(partial=frozenset(column for column, last in cells.partial.items() if last >= first))
+    numbers = [number for number, _ in table.rows]
+    return table._replace(
+        hidden=frozenset(cells.hidden.intersection(numbers)),
+        partial=frozenset(column for column, last in cells.partial.items() if last >= numbers[0]),
+    )
+
+
+def _is_on(value: str | None) -> bool:
+    return value in ("1", "true")
 
 
 def _cell_formats(styles: ElementTree.Element) -> list[str]:
@@ -576,6 +584,7 @@ class _Cells:
         self._shared = shared
         self._formats = formats
         self._epoch = epoch
+        self.hidden: set[int] = set()
         self.partial: dict[int, int] = {}  # a column where the sheet shows more than the value, and its last such row
 
     def rows(self, elements: Iterable[ElementTree.Element]) -> Iterator[tuple[int, list[str]]]:
@@ -583,6 +592,8 @@ class _Cells:
         number = 0
         for row in elements:
             number = int(row.get("r", number + 1))
+            if _is_on(row.get("hidden")):
+                self.hidden.add(number)
             cells: list[str] = []
             column = -1
             for cell in row:
@@ -889,6 +900,11 @@ def _may_be_garbled(value: str) -> bool:
 
 def _value_notes(table: Table) -> list[str]:
     notes = []
+    if table.hidden:
+        notes.append(
+            f"{len(table.hidden)} of the rows {'is' if len(table.hidden) == 1 else 'are'} hidden in the sheet, by a "
+            "filter or by hand, and read too: the person has to say if they are for the campaign"
+        )
     garbled = [
         (number, column)
         for number, cells in table.rows for column, value in enumerate(cells) if _may_be_garbled(value)

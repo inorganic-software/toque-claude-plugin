@@ -388,6 +388,18 @@ class WorkbookTest(RecipientsTest):
         table = self.read("a.xlsx", workbook({"Hoja1": rows}))
         self.assertEqual((table.headers, table.rows), (["", "telefono"], [(7, ["", "600000001"])]))
 
+    def test_xlsx_hidden_rows(self):
+        rows = text_rows(["telefono", "nombre"], *[[f"60000000{n}", "Eva"] for n in range(1, 6)], ["", ""])
+        for n, on in ((3, "1"), (4, "0"), (5, "true"), (7, "1")):  # the last one has nothing
+            rows = rows.replace(f'<row r="{n}">', f'<row r="{n}" hidden="{on}">')
+        table = self.read("a.xlsx", workbook({"Hoja1": rows}))
+        self.assertEqual(table.hidden, frozenset({3, 5}))
+        self.assertEqual([number for number, _ in table.rows], [2, 3, 4, 5, 6])
+        self.assertEqual(self.read("a.csv", "telefono\n600000001\n").hidden, frozenset())
+        # A header can be hidden and is not a customer.
+        rows = text_rows(["telefono"], ["600000001"]).replace('<row r="1">', '<row r="1" hidden="1">')
+        self.assertEqual(self.read("a.xlsx", workbook({"Hoja1": rows})).hidden, frozenset())
+
     def test_xlsx_sheets(self):
         content = workbook(
             {
@@ -845,6 +857,20 @@ class InspectTest(RecipientsTest):
         self.assertIn('the sheet shows more than the value in "saldo"', self.notes(out))
         self.assert_no_secret(out)
         self.assertNotIn("8.264", out)
+
+    def test_inspect_says_that_there_are_hidden_rows(self):
+        rows = text_rows(["telefono", "nombre"], *[[f"60000000{n}", "Zulema"] for n in (1, 2, 3)])
+        for hidden, expected in (((2,), "1 of the rows is hidden"), ((2, 4), "2 of the rows are hidden")):
+            sheet = rows
+            for n in hidden:
+                sheet = sheet.replace(f'<row r="{n}">', f'<row r="{n}" hidden="1">')
+            _, out, _ = self.inspect(self.write("a.xlsx", workbook({"Hoja1": sheet})))
+            self.assertIn(expected, self.notes(out))
+            self.assertIn("read too", self.notes(out))
+            self.assertIn("Rows: 3", out)
+            self.assert_no_secret(out)
+        _, out, _ = self.inspect(self.write("a.xlsx", workbook({"Hoja1": rows})))
+        self.assertNotIn("hidden", out)
 
     def test_inspect_says_the_encoding_when_it_is_not_utf_8(self):
         text = "telefono;nombre\n600000001;Muñoz\n"
