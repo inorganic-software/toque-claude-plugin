@@ -29,13 +29,14 @@ upload=
 again=
 above=
 tmp=
-made=
 locked=
 locked_above=
+undo=
+cut=
 
 say() { printf '%s\n' "$*" 2>/dev/null; } # nobody may be there to read it
 die() {
-  printf 'Error: %s\n' "$*" >&2
+  [ -n "$cut" ] || printf 'Error: %s\n' "$*" >&2 # whoever cut it knows why
   exit 1
 }
 
@@ -44,22 +45,32 @@ usage() {
   exit 1
 }
 
+# mark STEP: add a line to sent.txt.
+mark() {
+  now=$(date -u +%Y-%m-%dT%H:%M:%SZ) && { printf '%s %s\n' "$now" "$1" >>"$dir/sent.txt"; } 2>/dev/null
+}
+
 unlock() {
-  [ -z "$locked" ] || rmdir "$dir/.lock"
-  [ -z "$locked_above" ] || rmdir "$above/.lock"
+  ( # a signal does not stop it half way
+    trap '' HUP INT TERM
+    [ -z "$locked" ] || rmdir "$dir/.lock"
+    [ -z "$locked_above" ] || rmdir "$above/.lock"
+  )
   locked=
   locked_above=
 }
 
 # shellcheck disable=SC2329 # the trap below runs it
 cleanup() {
-  # An empty sent.txt would close the folder, and nothing was sent.
-  [ -z "$made" ] || rm -f "$dir/sent.txt"
+  # Until toque starts nothing was sent, and the folder is left as open as it was.
+  case $undo in
+    remove) rm -f "$dir/sent.txt" ;;
+    fail) mark failed ;;
+  esac
   unlock
   [ -z "$tmp" ] || rm -rf "$tmp"
 }
 trap cleanup EXIT
-trap 'exit 1' HUP INT PIPE TERM
 
 while [ $# -gt 0 ]; do
   case $1 in
@@ -140,11 +151,6 @@ need() {
   [ "$size" -le "$2" ] || die "$dir/$1 has $size bytes, and toque takes $2 at most. Nothing was sent."
 }
 
-# mark STEP: add a line to sent.txt.
-mark() {
-  now=$(date -u +%Y-%m-%dT%H:%M:%SZ) && { printf '%s %s\n' "$now" "$1" >>"$dir/sent.txt"; } 2>/dev/null
-}
-
 [ -n "${TOQUE_API_KEY:-}" ] || die "TOQUE_API_KEY is not set, and toque needs it. Nothing was sent."
 command -v toque >/dev/null 2>&1 || die "toque is not installed, or it is not in the PATH. Nothing was sent."
 # An older toque says that no campaign was made also when it cannot know it. A `dev` is one that somebody built.
@@ -159,7 +165,11 @@ case ${real##*/} in
   [Pp][Aa][Rr][Tt]-*) above=${real%/*} ;;
 esac
 
-# From here to the mark, no other program changes the folder.
+# From here on a signal ends the program that is running, and this script only takes note of it. Before the send, it ends
+# when it knows what it has to undo; after it, it has to mark how the send ended.
+trap 'cut=1' HUP INT PIPE TERM
+
+# With the lock, no other program changes the folder until the mark is there.
 if [ -n "$above" ]; then
   lock "$above"
   locked_above=1
@@ -168,12 +178,12 @@ lock "$dir"
 locked=1
 need message.txt 5120
 [ -n "$upload" ] || need recipients.csv 16777216
-first=1
-! is_there "$dir/sent.txt" || first=
 for part in "$dir"/part-*; do
   [ ! -d "$part" ] ||
     die "$dir is split in parts, which have all the people of its list. Nothing was sent. Send each part, from $dir/part-1 on, and not the whole."
 done
+first=1
+! is_there "$dir/sent.txt" || first=
 if [ -z "$again" ]; then
   if [ -n "$above" ] && is_there "$above/sent.txt" && ! only "$above/sent.txt" failed; then
     refuse_closed "$above/sent.txt" "$above, which has the people of this part,"
@@ -189,28 +199,33 @@ if [ -n "$first" ]; then
   # With set -C only one run can make it.
   (set -C && : >"$dir/sent.txt") 2>/dev/null ||
     die "$dir/sent.txt could not be made now: another program may have begun to send this campaign. Nothing was sent."
-  made=1
+  undo=remove
 elif [ -n "$(marks "$dir/sent.txt" | tail -c 1)" ]; then
   { echo >>"$dir/sent.txt"; } 2>/dev/null
 fi
 mark sending ||
   die "$dir/sent.txt cannot be written, and without a mark in it the campaign could go out twice. Nothing was sent. Check its permissions and the space of the disk."
-made=
+undo=fail
+# So that a power cut does not lose the mark. Not every system has it, and some take no name.
+sync "$dir/sent.txt" 2>/dev/null || sync 2>/dev/null
 unlock
+[ -z "$cut" ] || exit 1
+undo=
 
 if [ -n "$upload" ]; then
   set -- --upload "$upload"
 else
   set -- --csv "$dir/recipients.csv"
 fi
-# What toque says is shown as it comes and kept, to know how it ended. From here on, a signal may end toque and not this
-# script, which has to mark that end. When nobody reads the output any more, not even toque ends.
-trap : HUP INT TERM
-trap '' PIPE
+# What toque says is shown as it comes and kept, to know how it ended. When nobody reads the output any more, tee goes
+# on, and so does toque.
 {
   toque sms send --template "$dir/message.txt" "$@"
   say $? >"$tmp/code"
-} 2>&1 | tee "$tmp/shown"
+} 2>&1 | (
+  trap '' PIPE
+  tee "$tmp/shown"
+)
 
 # by_upload: the list went in an upload, by --upload or by toque itself, which says so.
 by_upload() {

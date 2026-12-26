@@ -179,6 +179,20 @@ class TestSends(SendCase):
         )
         self.assert_clean()
 
+    @needs_posix
+    def test_the_mark_is_on_the_disk_before_it_sends(self):
+        synced = self.tmp / "synced"
+        self.toque(f"cat '{synced.as_posix()}'\n{SENDS}")
+        for does in ("exit 0", '[ $# -eq 0 ]', "exit 1"):  # some take no name of a file, and a failure stops nothing
+            with self.subTest(does):
+                self.write_tool("sync", f"cp '{self.campaign.as_posix()}/sent.txt' '{synced.as_posix()}'\n{does}")
+                result = self.send()
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertRegex(result.stdout, "^[0-9TZ:-]+ sending\n")
+                self.assertEqual(result.stderr, "")
+                (self.campaign / "sent.txt").unlink()
+                synced.unlink()
+
     def test_says_the_job_and_where_to_follow_it(self):
         result = self.send()
         self.assertEqual(self.steps(), ["sending", f"sent {JOB}"])
@@ -349,22 +363,37 @@ class TestSends(SendCase):
         self.assert_clean()
 
     @needs_posix
-    def test_a_signal_before_the_send_leaves_the_folder_open(self):
-        waiting = self.tmp / "waiting"
-        self.write_tool("date", f"touch '{waiting.as_posix()}'\nsleep 30")
-        for before in ([], ["sending", "failed"]):
-            with self.subTest(before):
-                if before:
-                    self.write_steps(*before)
-                process = self.start(self.campaign)
-                self.wait_for(waiting)
-                waiting.unlink()
-                os.killpg(process.pid, signal.SIGTERM)
-                process.communicate(timeout=20)
-                self.assertEqual(process.returncode, 1)
-                self.assertEqual(self.calls(), [])
-                self.assertEqual(self.steps() if before else (self.campaign / "sent.txt").exists(), before or False)
-                self.assert_clean()
+    def test_a_signal_before_the_send_leaves_the_folder_as_open_as_it_was(self):
+        # `date` is just before the mark, and the others are between the mark and toque.
+        waiting, go_on, mark = self.tmp / "waiting", self.tmp / "go-on", self.campaign / "sent.txt"
+        for tool in ("date", "sync", "rmdir"):
+            real = shutil.which(tool)
+            # Only the first call: the marks and the locks of the end need the tool too.
+            self.write_tool(tool, f"if [ -e '{waiting.as_posix()}' ]; then exec '{real}' \"$@\"; fi\n"
+                                  f": >'{waiting.as_posix()}'\n{until(go_on)}\nexec '{real}' \"$@\"")
+            for before, args in (([], []), (["sending", "failed"], []), (["sending", "not-confirmed"], ["--again"])):
+                for whole_group in (True, False):
+                    with self.subTest(tool, before=before, whole_group=whole_group):
+                        for file in (waiting, go_on, mark):
+                            file.unlink(missing_ok=True)
+                        if before:
+                            self.write_steps(*before)
+                        process = self.start(self.campaign, *args)
+                        self.wait_for(waiting)
+                        if whole_group:
+                            os.killpg(process.pid, signal.SIGTERM)
+                        else:
+                            process.send_signal(signal.SIGTERM)
+                        go_on.touch()
+                        process.communicate(timeout=LONG)
+                        self.assertEqual(process.returncode, 1)
+                        self.assertEqual(self.calls(), [])
+                        steps = self.steps() if mark.exists() else []
+                        self.assertIn(steps, (before, [*before, "sending", "failed"]))
+                        self.assert_clean()
+                        self.assertEqual(self.send().returncode, 1 if args else 0)
+                        self.log.unlink(missing_ok=True)
+            self.write_tool(tool, f'exec "{real}" "$@"')
 
     @needs_posix
     def test_a_signal_for_the_script_alone_does_not_lose_the_job(self):
@@ -427,7 +456,6 @@ class TestClosedFolders(SendCase):
                 self.assertIn("may be running", output)
         self.write_steps(*steps[:2], *steps[4:])
         self.assertNotIn("may be running", self.refuses())
-
 
     def test_again_sends_on_purpose(self):
         for steps in (["sending", f"sent {JOB}"], ["sending"], ["sending", "not-confirmed"], ["sending", "failed"], []):
@@ -566,7 +594,6 @@ class TestParts(SendCase):
         for name in ("PART-3", "Part-4"):
             self.assertIn(JOB, self.refuses(self.folder(f"campaigns/rebajas/{name}")))
 
-
     def test_a_part_is_sent_when_the_folder_above_was_refused(self):
         self.write_steps("sending", "failed")
         self.assertEqual(self.send(self.parts[0]).returncode, 0)
@@ -610,7 +637,6 @@ class TestLock(SendCase):
             self.assertIn("build again", output)
             self.assertNotIn("run this again", output)
             self.assertTrue((lock / "part-2").is_dir())
-
 
     def test_the_lock_is_not_kept_for_the_send(self):
         # Killed in the middle of it, the folder says that it may have been sent, and nothing else.
@@ -984,8 +1010,9 @@ class TestFakeApi(unittest.TestCase):
         connection.request("GET", "/v1/checkout/balance")
         self.assertEqual(connection.getresponse().status, 200)
         self.assertEqual(self.log.read_text(encoding="utf-8"), "GET /v1/checkout/balance\n")
-        with self.assertRaises(OSError):  # another address of this machine, which 0.0.0.0 would have
-            socket.create_connection(("127.0.0.2", port), timeout=2).close()
+        if sys.platform != "darwin":  # which has no other address of its own to try
+            with self.assertRaises(OSError):
+                socket.create_connection(("127.0.0.2", port), timeout=2).close()
         other = subprocess.run(
             [sys.executable, str(FAKE_API), "--port", "0", "--log", str(self.log), "--host", "0.0.0.0"],
             capture_output=True, timeout=20,
