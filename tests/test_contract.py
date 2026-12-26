@@ -678,6 +678,17 @@ class TestSkillsNameOnlyTheContract(unittest.TestCase):
         ("/v1/toque/sms/bulk/x/nothing", ["path `/v1/toque/sms/bulk/x/nothing`"]),
         ("/v1/toque/sms/bulk/messages", ["path `/v1/toque/sms/bulk/messages`"]),
         ("/v1/toque/sms/bulk/{id}/messages/more", ["path `/v1/toque/sms/bulk/{id}/messages/more`"]),
+        # where a paragraph ends: a backtick with no pair in one does not take the code of the next
+        ("a lone ` here\n\n`toque login`", ["command `toque login`"]),
+        ("a lone ` here\n## `toque login`", ["command `toque login`"]),
+        ("a lone ` here\n- `toque login`", ["command `toque login`"]),
+        ("a lone ` here\n* `toque login`", ["command `toque login`"]),
+        ("a lone ` here\n+ `toque login`", ["command `toque login`"]),
+        ("a lone ` here\n1. `toque login`", ["command `toque login`"]),
+        ("a lone ` here\n2) `toque login`", ["command `toque login`"]),
+        ("a lone ` here\n| `toque login` | x |", ["command `toque login`"]),
+        ("a lone ` here\n```\nls\n```\n`toque login`", ["command `toque login`"]),
+        ("a lone ` here\n~~~\nls\n~~~\n`toque login`", ["command `toque login`"]),
     ]
 
     def test_what_is_right_is_not_reported(self):
