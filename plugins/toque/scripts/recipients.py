@@ -43,7 +43,7 @@ class Table(NamedTuple):
     sheets: list[str]
     encoding: str | None = None  # of a text, when it is not UTF-8
     hidden: frozenset[int] = frozenset()  # the numbers of the rows that the sheet hides, also with a filter
-    partial: frozenset[int] = frozenset()  # the columns, from 0, where the sheet shows more than the value
+    partial: frozenset[int] = frozenset()  # the columns, from 0, that the sheet shows with more, or in another way
 
 
 def read_table(path: Path, sheet: str | None = None) -> Table:
@@ -97,7 +97,7 @@ def normalize_phone(raw: str) -> str | None:
     """The nine digits of a Spanish mobile, or None when it is not one."""
     # First the decimals of a number: without its dot, 60000000.0 or 71234.5678 would be the phone of someone else.
     whole = re.sub(r"^\s*(\+?[0-9]+)\.0+\s*$", r"\1", raw)
-    if re.fullmatch(r"\s*[0-9]+\.[0-9]+\s*", whole):
+    if re.fullmatch(r"\s*-?[0-9]+\.[0-9]+\s*", whole):
         return None
     match = re.fullmatch(r"(?:\+34|0034|34)?([67][0-9]{8})", _PHONE_FILLING.sub("", whole))
     return match[1] if match else None
@@ -478,9 +478,12 @@ _BUILT_IN_FORMATS = {
     "10": "0.00%",
     **dict.fromkeys(("11", "48"), "0.00E+00"),
     **dict.fromkeys(("12", "13"), "# ?/?"),
-    **dict.fromkeys(("14", "15", "16", "17"), "d"),
+    "14": "dd/mm/yyyy",
+    "15": "d-mmm-yy",
+    "16": "d-mmm",
+    "17": "mmm-yy",
     **dict.fromkeys(("18", "19", "20", "21", "45", "47"), "h"),
-    "22": "d h",
+    "22": "dd/mm/yyyy h:mm",
     "46": "[h]",
 }
 
@@ -607,7 +610,7 @@ class _Cells:
         self._formats = formats
         self._epoch = epoch
         self.hidden: set[int] = set()
-        self.partial: dict[int, int] = {}  # a column where the sheet shows more than the value, and its last such row
+        self.partial: dict[int, int] = {}  # a column that the sheet shows in another way, and its last such row
 
     def rows(self, elements: Iterable[ElementTree.Element]) -> Iterator[tuple[int, list[str]]]:
         # A cell or a row may not say where it is: then it is after the one before.
@@ -631,7 +634,7 @@ class _Cells:
             yield number, cells
 
     def _read(self, cell: ElementTree.Element, place: str) -> tuple[str, bool]:
-        """The value of a cell, and whether the sheet shows more than it."""
+        """The value of a cell, and whether the sheet shows it with more, or in another way."""
         children = {_tag(child): child for child in cell}
         type_ = cell.get("t", "n")
         code = self._formats[int(cell.get("s", 0))] if self._formats else "General"
@@ -655,9 +658,9 @@ class _Cells:
         if type_ == "e":
             return "", False  # nobody wants "#N/A" in a message
         if type_ == "d":
-            return _date_text(datetime.fromisoformat(stored.rstrip("Z")), with_time=True), False
-        moment = _moment_text(float(stored), code, self._epoch)
-        return _shown_number(stored, code) if moment is None else (moment, False)
+            moment = datetime.fromisoformat(stored.rstrip("Z"))
+            return _date_text(moment, with_time=True), not _has_date_in_figures(code)
+        return _shown_moment(float(stored), code, self._epoch) or _shown_number(stored, code)
 
 
 def _column_index(reference: str) -> int:
@@ -743,9 +746,11 @@ def _shown_number(stored: str, code: str) -> tuple[str, bool]:
     number = Decimal(f"{float(stored):.15g}")
     if not number.is_finite():
         raise ValueError("a number without an end")
-    plain = f"{number:f}".replace(".", ",")
-    if normalize_phone(plain):
-        return plain, False
+    digits = f"{number:f}"
+    if number > 0 and normalize_phone(digits):
+        return digits, False
+    # Without a format, a sheet has room for 11 characters: 3,333333333. A whole number is never cut here.
+    plain = _placed(number, "0." + "#" * (10 - len(digits.lstrip("-").partition(".")[0])))
 
     sections = _format_sections(code)
     section, more = sections[0], False
@@ -783,25 +788,42 @@ def _placed(number: Decimal, places: str) -> str:
     return ("-" if rounded < 0 else "") + whole + ("," + decimals if decimals else "") + "%" * percent
 
 
-def _moment_text(serial: float, code: str, epoch: datetime) -> str | None:
-    """A number of days as the date, the time or the hours that its format shows, or None when it shows a number."""
+def _shown_moment(serial: float, code: str, epoch: datetime) -> tuple[str, bool] | None:
+    """A number of days as a date, a time or hours, and whether the sheet shows it in another way.
+
+    None when its format is the one of a number.
+    """
     elapsed = re.search(r"\[[hms]+\]", code, re.IGNORECASE)
-    # Without its texts, its colours and what follows a backslash, a letter of the format is a part of the date.
-    code = re.sub(r'"[^"]*"|\\.|_.|\*.|\[[^\]]*\]', "", code).split(";")[0].lower()
-    has_time = "h" in code or "s" in code
-    has_date = "d" in code or "y" in code or ("m" in code and not has_time)
+    letters = _date_letters(code)
+    has_time = "h" in letters or "s" in letters
+    has_date = "d" in letters or "y" in letters or ("m" in letters and not has_time)
     if serial < 0 or not (elapsed or has_time or has_date):
         return None
     if has_date and not elapsed and serial == 0:
-        return ""  # a date that nobody wrote
+        return "", False  # a date that nobody wrote
     seconds = round(serial * 86400)
     if has_date and not elapsed and serial >= 1:  # less than a day is a time, whatever its format
         try:
-            return _date_text(epoch + timedelta(seconds=seconds), with_time=has_time)
+            text = _date_text(epoch + timedelta(seconds=seconds), with_time=has_time)
+            return text, not _has_date_in_figures(code)
         except OverflowError:
             return None
     minutes = seconds // 60 if elapsed else seconds % 86400 // 60
-    return f"{minutes // 60:02d}:{minutes % 60:02d}"
+    return f"{minutes // 60:02d}:{minutes % 60:02d}", False
+
+
+@lru_cache(maxsize=None)
+def _date_letters(code: str) -> str:
+    """The format of a positive number without its texts, its colours and what follows a backslash, in lower case."""
+    return re.sub(r'"[^"]*"|\\.|_.|\*.|\[[^\]]*\]', "", code).split(";")[0].lower()
+
+
+@lru_cache(maxsize=None)
+def _has_date_in_figures(code: str) -> bool:
+    """Whether a format shows the day, the month and the year in figures, and not `15-ene` or `viernes`."""
+    letters = re.sub(r"am/pm|a/p|h+[^a-z]*m+|m+[^a-z]*s+", "", _date_letters(code))  # an `m` can be the minutes
+    day, month = re.search(r"(?<!d)dd?(?!d)", letters), re.search(r"(?<!m)mm?(?!m)", letters)
+    return bool(day and month) and "y" in letters and "ddd" not in letters
 
 
 def _date_text(moment: datetime, with_time: bool) -> str:
@@ -961,8 +983,8 @@ def _value_notes(table: Table, phone: int | None) -> list[str]:
     partial = sorted(table.partial - {phone})
     if partial:
         notes.append(
-            f"the sheet shows more than the value in {_columns_text(table.headers, partial)}, such as a currency or a "
-            "unit: write it in the message"
+            f"the sheet shows {_columns_text(table.headers, partial)} in another way, such as with a currency, a unit "
+            "or the name of a month: here a number is alone and a date is dd/mm/yyyy, so write the rest in the message"
         )
     return notes
 

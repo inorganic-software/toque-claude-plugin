@@ -88,13 +88,15 @@ def workbook(sheets, shared="", date1904=False, hidden=(), charts=(), number_for
 
 def with_entity(content):
     """The same workbook, where the first sheet has a value that is an entity."""
-    parts = {}
-    with zipfile.ZipFile(io.BytesIO(content)) as archive:
-        for name in archive.namelist():
-            parts[name] = archive.read(name).decode("utf-8")
+    parts = unzipped(content)
     sheet = "xl/worksheets/sheet1.xml"
     parts[sheet] = '<!DOCTYPE x [<!ENTITY a "Zulema">]>' + parts[sheet].replace("Zulema", "&a;")
     return zipped(parts)
+
+
+def unzipped(content):
+    with zipfile.ZipFile(io.BytesIO(content)) as archive:
+        return {name: archive.read(name).decode("utf-8") for name in archive.namelist()}
 
 
 def zipped(parts):
@@ -317,6 +319,15 @@ class WorkbookTest(RecipientsTest):
             ("0.30000000000000004", "General", "0,3", False),
             ("1234.5", "General", "1234,5", False),
             ("1234567", "General", "1234567", False),
+            ("3.3333333333333335", "General", "3,333333333", False),
+            ("-3.3333333333333335", "General", "-3,333333333", False),
+            ("0.66666666666666663", "General", "0,666666667", False),
+            ("1234.5678901234", "General", "1234,56789", False),
+            ("1234567.8912345", "General", "1234567,891", False),
+            ("12345678901.5", "General", "12345678902", False),
+            ("9.99999999999", "General", "10", False),
+            ("123456789012345", "General", "123456789012345", False),
+            ("3.3333333333333335", "@", "3,333333333", False),
             ("1234.5", "#,##0.00", "1.234,50", False),
             ("1234567.891", "#,##0", "1.234.568", False),
             ("12", "0.00", "12,00", False),
@@ -326,6 +337,8 @@ class WorkbookTest(RecipientsTest):
             ("0.5", "0", "1", False),
             ("-12.5", "0.00", "-12,50", False),
             ("-0.001", "0.00", "0,00", False),
+            ("-73915.4408", "0.00", "-73915,44", False),
+            ("-600000001", "#,##0", "-600.000.001", False),
             ("-12.5", r"#,##0.00;[Red]\-#,##0.00", "-12,50", False),
             ("-12.5", "#,##0.00;[Red]#,##0.00", "-12,50", True),
             ("-12.5", "#,##0.00_);(#,##0.00)", "-12,50", True),
@@ -356,6 +369,35 @@ class WorkbookTest(RecipientsTest):
         for stored, code, shown, more in cases:
             with self.subTest(f"{stored} as {code}"):
                 self.assertEqual(self.number(stored, code), (shown, more))
+
+    def test_a_date_that_the_sheet_shows_in_another_way(self):
+        for code, another in (
+            ("dd/mm/yyyy", False), ("d/m/yy", False), ("yyyy-mm-dd", False), (r"dd\/mm\/yyyy\ hh:mm", False),
+            ("d/m/yyyy h:mm:ss AM/PM", False), ("[$-C0A]dd/mm/yyyy;@", False),
+            ("mmmm yyyy", True), ("d-mmm", True), ("yyyy", True), ("dd/mm", True), ("mm/yyyy", True),
+            ("d-mmm-yy", True), ("dd hh:mm", True), ("dd/yyyy hh:mm", True), ("dddd, dd/mm/yyyy", True),
+            ('d "de" mmmm "de" yyyy', True),
+        ):
+            with self.subTest(code):
+                self.assertEqual(self.number("46402", code), ("15/01/2027", another))
+        for code, another in (("dd/mm/yyyy", False), ("mmmm yyyy", True)):
+            with self.subTest(f"{code}, stored as a text"):
+                rows = text_rows(["cita"]) + f'<row r="2"><c r="A2" s="{OTHER}" t="d"><v>2027-01-15</v></c></row>'
+                table = self.read("a.xlsx", workbook({"Hoja1": rows}, number_format=code))
+                self.assertEqual((table.rows, table.partial), ([(2, ["15/01/2027"])], {0} if another else frozenset()))
+        for code in ("hh:mm", "h:mm AM/PM", "[h]:mm"):
+            with self.subTest(code):
+                self.assertEqual(self.number("0.39583333333333331", code), ("09:30", False))
+
+    def test_the_dates_that_excel_does_not_write_down(self):
+        rows = text_rows(["cita"]) + f'<row r="2"><c r="A2" s="{DATE}"><v>46402</v></c></row>'
+        parts = unzipped(workbook({"Hoja1": rows}))
+        built_in = parts["xl/styles.xml"]
+        for number, another in ((14, False), (22, False), (15, True), (16, True), (17, True)):
+            with self.subTest(number):
+                parts["xl/styles.xml"] = built_in.replace('<xf numFmtId="14"/>', f'<xf numFmtId="{number}"/>')
+                table = self.read("a.xlsx", zipped(parts))
+                self.assertEqual((table.rows, table.partial), ([(2, ["15/01/2027"])], {0} if another else frozenset()))
 
     def test_a_format_that_excel_does_not_write_down(self):
         self.assertEqual(self.cells(f'<c r="A2" s="{PERCENT}"><v>0.25</v></c>')[0], "25%")
@@ -734,6 +776,7 @@ class PhonesTest(unittest.TestCase):
             "60000000.0",
             "6000000010",
             "71234.5678",
+            "-73915.4408",
             "600000001.5",
             "6,00E+08",
             "",
@@ -896,7 +939,7 @@ class InspectTest(RecipientsTest):
             '<row r="3"><c r="A3"><v>600000002</v></c><c r="C3"><v>3</v></c></row>'
         )
         _, out, _ = self.inspect(self.write("a.xlsx", workbook({"Hoja1": rows})))
-        self.assertIn('the sheet shows more than the value in "saldo"', self.notes(out))
+        self.assertIn('the sheet shows "saldo" in another way', self.notes(out))
         self.assert_no_secret(out)
         self.assertNotIn("8.264", out)
         # The spaces between the digits of a phone are of no use to anyone.
@@ -905,7 +948,14 @@ class InspectTest(RecipientsTest):
             for n, phone in ((2, 600000001), (3, 600000002), (4, 910000001))
         )
         _, out, _ = self.inspect(self.write("a.xlsx", workbook({"Hoja1": rows}, number_format=r"000\ 00\ 00\ 00")))
-        self.assertNotIn("the sheet shows more", out)
+        self.assertNotIn("in another way", out)
+        rows = text_rows(["telefono", "cita"]) + (
+            f'<row r="2"><c r="A2"><v>600000001</v></c><c r="B2" s="{OTHER}"><v>46402</v></c></row>'
+        )
+        _, out, _ = self.inspect(self.write("a.xlsx", workbook({"Hoja1": rows}, number_format="mmmm yyyy")))
+        self.assertIn('the sheet shows "cita" in another way', self.notes(out))
+        self.assertIn("dd/mm/yyyy", self.notes(out))
+        self.assertNotIn("2027", out)
 
     def test_inspect_says_that_there_are_hidden_rows(self):
         rows = text_rows(["telefono", "nombre"], *[[f"60000000{n}", "Zulema"] for n in (1, 2, 3)])
@@ -932,7 +982,7 @@ class InspectTest(RecipientsTest):
         code, out, err = self.inspect(self.write("a.xlsx", workbook({"Hoja1": rows})))
         self.assertEqual((code, err), (0, ""))
         for warning in (
-            "which one is the customers'", "hidden", "accents", "the sheet shows more", "column 8 has values",
+            "which one is the customers'", "hidden", "accents", "in another way", "column 8 has values",
             '"nota" is the header', "the name of another column",
         ):
             self.assertIn(warning, self.notes(out))
@@ -1070,7 +1120,7 @@ class InspectTest(RecipientsTest):
         for header in (
             "tel", "Tel.", "TELÉFONO", "Móvil 1", "phone_number", "MobilePhone", "Teléfono celular", "Tlf", "Telf.",
             "tfno", "Tlfno.", "TFO", "Cel", "WhatsApp", "telefono_movil", "TelefonoMovil", "clienteMovil", "móvil1",
-            "teléfonos", "Telephone",
+            "teléfonos", "Telephone", "celular", "mobile",
         ):
             with self.subTest(header):
                 self.assertEqual(self.phones(["pedido", header], *rows)[1], header)
