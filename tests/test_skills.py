@@ -399,6 +399,40 @@ class StoreTheKey:
                 self.assertRegex(read(self.home / "mode"), r"[\s;]echo[\s;]")
                 self.assertEqual(set(self.files()), {"mode"})
 
+    def test_a_copy_with_no_first_line_asks_for_nothing(self):
+        # Those lines run in the open shell, and a key that they read would stay in it. The quote closes the last one.
+        for stored in (False, True):
+            with self.subTest(stored=stored):
+                if stored:
+                    self.store(self.KEY)
+                before = self.files()
+                terminal = self.open()
+                terminal.wait_for_the_shell()
+                terminal.write(self.lines.split("\n", 1)[1] + "'\n")
+                terminal.write('printf "<%s>" "$key" >seen\n')  # a question would take it for the key
+                seen = self.home / "seen"
+                wait_until(lambda: seen.exists() and seen.stat().st_size, "the prompt after the lines", LIMIT)
+                self.assertNotRegex(self.end(terminal).encode(), REFUSED)
+                self.assertEqual(read(seen), "<>")
+                seen.unlink()
+                self.assertEqual(self.files(), before)
+
+    def test_with_nobody_to_answer_it_ends_and_changes_nothing(self):
+        self.store(self.KEY)
+        before = self.files()
+        for what, stdin, prepare in (
+            ("empty", subprocess.DEVNULL, None),
+            ("closed", None, lambda: os.close(0)),
+        ):  # fmt: skip
+            with self.subTest(stdin=what):
+                result = subprocess.run(
+                    [shutil.which(self.shell), *self.no_files[:-1], "-c", self.lines], env=self.env, cwd=self.home,
+                    stdin=stdin, preexec_fn=prepare, capture_output=True, start_new_session=True, timeout=LIMIT,
+                )  # fmt: skip
+                self.assertNotIn(b"Stored", result.stdout)
+                self.assertNotRegex(result.stdout, REFUSED)
+                self.assertEqual(self.files(), before)
+
     def test_when_the_disk_is_full_the_old_key_stays(self):
         self.store(self.KEY)
         before = self.files()

@@ -82,7 +82,7 @@ for f in ~/.{bash_profile,bash_login,profile}; do [ -r "$f" ] && break; done
 set -- ~/.bashrc "$f"
 [ "$zsh" ] && set -- "${zdir:-$HOME}/.zshrc"
 [ "$fish" ] && set -- "$fish/config.fish" && line=${line/ . / source }
-ask="Paste the API key once, then Enter. Nothing shows. Ctrl-C stops: "
+ask="${zsh+Paste the API key, then Enter. Nothing shows. Ctrl-C stops: }"
 LC_ALL=C; valid="^[[:space:]]*([A-Za-z0-9._-]{100,})[[:space:]]*$"
 until read -rsp "${ask:?}" key || break; echo
   [[ ${#key} -le 1000 && $key =~ $valid ]]; do
