@@ -547,6 +547,13 @@ class TestParts(SendCase):
                     self.assertFalse((part / "sent.txt").exists())
         self.assertEqual(self.send(part, "--again").returncode, 0)
 
+    def test_a_part_is_one_in_any_case(self):
+        # A disk that ignores the case gives the same folder for PART-1.
+        self.write_steps("sending", f"sent {JOB}")
+        for name in ("PART-3", "Part-4"):
+            self.assertIn(JOB, self.refuses(self.folder(f"campaigns/rebajas/{name}")))
+
+
     def test_a_part_is_sent_when_the_folder_above_was_refused(self):
         self.write_steps("sending", "failed")
         self.assertEqual(self.send(self.parts[0]).returncode, 0)

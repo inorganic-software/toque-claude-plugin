@@ -177,9 +177,9 @@ printf '%s\n' "$version" |
   die "This toque is ${version:-of an unknown version}, and to send it has to be 0.6.1 or later. Nothing was sent. Run /toque:setup to update it."
 real=$(cd -- "$dir" 2>/dev/null && pwd -P) && [ -r "$dir" ] ||
   die "$dir is not a folder that can be read. Nothing was sent."
-# The people of a part are also in the list of the folder above it.
+# The people of a part are also in the list of the folder above it. For some disks, PART-1 is part-1.
 case ${real##*/} in
-  part-*) above=${real%/*} ;;
+  [Pp][Aa][Rr][Tt]-*) above=${real%/*} ;;
 esac
 
 # From here to the mark, no other program changes the folder.
