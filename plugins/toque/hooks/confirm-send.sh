@@ -15,15 +15,41 @@ ask() {
   exit 0
 }
 
-# The event in one line: JSON's escapes and the shell's quotes turned into spaces, and without the fields that are not
-# the command. `send --help` sends nothing.
+# The event as text that the patterns below can read. The first sed takes JSON away:
+# - a backslash becomes a line end, which JSON cannot have inside a string, so that what is left are JSON's own escapes;
+# - a line end becomes `;`, as it ends a command, except after a backslash, a backtick or a comma;
+# - the fields that are not the command go away, and the quotes around the others become `;`.
+# The shell's quotes become spaces, and `...` becomes $(...).
+# The second sed takes away what sends nothing, `send --help` and the options of a filter such as `| cut -d, -f1`, and
+# gives two lines: one with each $(...) as one word, and one with it as a command of its own.
+# shellcheck disable=SC2016 # the $ and the ` are for sed
 text=$(
   tr '\n' ' ' |
-    sed -E \
-      -e 's/\\\\/ /g; s/\\[nrt]/ /g; s/\\"/ /g; s/\\u00(26|3[bB])/;/g' \
-      -e 's/"(cwd|description|transcript_path)"[[:space:]]*:[[:space:]]*"[^"]*"//g' |
-    tr "\"'\`" '   ' |
-    sed -E 's/[[:space:]](send|single)[[:space:]]+(--help|-h)([[:space:]]|$)/ help /g'
+    sed -E '
+      s/\\\\/\
+/g
+      s/\\"/ /g
+      s/\\r//g
+      s/(\n|`)[[:space:]]*\\n/ /g
+      s/,[[:space:]]*\\n/, /g
+      s/`([^`]*)`/\$(\1)/g
+      s/\\n/;/g
+      s/\\t/ /g
+      s/\\u00(26|3[bB])/;/g
+      s/"(cwd|description|transcript_path)"[[:space:]]*:[[:space:]]*"[^"]*"//g
+      s/"/;/g
+    ' |
+    tr "\n'\`" '   ' |
+    sed -E '
+      s/[[:space:]](send|single)[[:space:]]+(--help|-h)([[:space:];&|)])/ help\3/g
+      s/\|[[:space:]]*(awk|cut|grep|tr)([[:space:]]+-[^[:space:];&|]*)+/|/g
+      h
+      s/\$\(/;/g
+      x
+      s/\$\([^()]*\)/$x/g
+      s/\$\([^()]*\)/$x/g
+      G
+    '
 )
 
 # Most commands end here. No text at all means that a tool above failed.
@@ -41,18 +67,63 @@ has() {
 
 has 'send-campaign\.sh' && ask
 
-# The CLI, by its name or in a variable. A subcommand in a variable may be a send.
-if has -i 'toque|\$\{?[a-z_][a-z0-9_]*\}?[[:space:]]+sms[[:space:]]'; then
-  has -i '(^|[^a-z/_-])sms[[:space:]]+(\$|([^;&|]*[[:space:]])?(send|single)([[:space:];&|)]|$))' && ask
+# The text starts and ends with JSON's braces, so no pattern needs ^ or $.
+
+# `sms` as a word, the options that may follow it, each with its value, and the end of a word.
+sms='[^a-z/_-]sms'
+options='([[:space:]]+-[^[:space:]=]+(=[[:space:]]*|[[:space:]]+)[^[:space:];&|]+)*'
+word_end='[[:space:];&|)]'
+
+# The CLI by its name, or in a variable: $BIN sms send.
+if has -i 'toque' || has -i '\$\{?[a-z_][a-z0-9_]*\}?[[:space:]]+sms[[:space:]]'; then
+  # toque sms send, toque sms -k x send, ['toque', 'sms', 'send']
+  has -i "$sms"'[[:space:]]([^;&|]*[[:space:]])?(send|single)'"$word_end" && ask
+  # The subcommand in a variable: toque sms -k "$KEY" "$step"
+  has -i "$sms$options"'[[:space:]]+\$' && ask
+  # The subcommand in another place: T="toque sms"; $T send
+  has -i "$sms$options"'[[:space:])]*[;&|]' && has -i '[^a-z0-9._/-](send|single)'"$word_end" && ask
 fi
 
-# The API, in a URL or next to an HTTP client: the path alone may be a search. Its start may be in a variable.
-if has -i '(://|\$)[^[:space:]]*/sms/|(^|[[:space:];&|(/])(curl|wget|xh|https?|iwr|irm|invoke-webrequest|invoke-restmethod)(\.exe)?[[:space:]]|fetch\(|requests|httpx|urllib|axios|https?\.(client|request)|\.post'; then
-  has -i '/sms/single([^/a-z0-9._-]|$)' && ask
-  # A GET of this one lists the campaigns, so it takes a POST, a body or the field that every campaign has.
-  if has -i '/sms/bulk([^/a-z0-9._-]|$)'; then
-    has -i 'post|sms_template_file' && ask
-    has '[[:space:]](-d|-F|-T|--data|--form|--json|--upload-file|-[a-zA-Z]{1,4}[dFT][[:space:]])' && ask
+# A path alone may be a search, as in grep -rn "/sms/single" src: it counts next to a sign of a call.
+calls_an_api() {
+  # https://api.toque.cc/v1/toque/sms, $API/sms
+  has -i '(://|\$)[^[:space:]]*/sms[^a-z0-9_-]' ||
+    # curl api.toque.cc/v1/toque/sms/single
+    has -i '[[:space:];&|(/](curl|wget|xh|https?)(\.exe)?[[:space:]]' ||
+    # irm api.toque.cc/v1/toque/sms/single -Method Post
+    has -i '[[:space:];&|(/](iwr|irm|invoke-webrequest|invoke-restmethod)[[:space:]]' ||
+    # fetch(API + '/sms/single', ...)
+    has -i 'fetch\(|axios|https?\.(client|request)' ||
+    # requests.request('POST', API + '/sms/single')
+    has -i 'requests|httpx|urllib|\.post'
+}
+
+# A GET of the bulk path lists the campaigns, so that path counts next to a sign of a body.
+has_a_body() {
+  # -X POST, requests.post, wget --post-file
+  has -i 'post' ||
+    # http -f URL sms_template_file@m.txt
+    has 'sms_template_file' ||
+    # curl --data @b, and with the value against the option: curl -d@b
+    has '[[:space:]](-d|-F|--data|--form|--json|--upload-file)' ||
+    # curl -T b, and after other letters: curl -sF a=@b
+    has '[[:space:]]-[a-zA-Z]{0,4}[dFT][[:space:]]'
+}
+
+# The end of a path: what follows is not more of it, as in /bulk/check or /bulk/$ID/cancel, but for a last slash.
+path_end='([^/a-z0-9._-]|/[^/a-z0-9._{$<-])'
+
+if calls_an_api; then
+  # curl -d @b "$API/sms/single"
+  has -i '/sms/single'"$path_end" && ask
+  # curl -F a=@b "$API/sms/bulk"
+  has -i '/sms/bulk'"$path_end" && has_a_body && ask
+  # curl -d @b "$API/sms/$kind"
+  has -i '/sms/[{$]' && has_a_body && ask
+  # The address up to /sms in one place and the rest in another: BASE=https://.../sms; curl -d @b "$BASE/single"
+  if has -i '/sms/?[^/a-z0-9._-]'; then
+    has -i '[^a-z0-9._-]single'"$path_end" && ask
+    has -i '[^a-z0-9._-]bulk'"$path_end" && has_a_body && ask
   fi
 fi
 

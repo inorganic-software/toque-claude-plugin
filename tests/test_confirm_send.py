@@ -39,6 +39,24 @@ ASKS = [
     "Start-Process toque -ArgumentList 'sms','send','-t','a'",
     "toque `\n  sms `\n  send -t a",
     "toque sms send --help\ntoque sms send -t a -d b",
+    "toque sms \\\nsend -t a -d b",
+    "toque sms \\\r\nsend -t a -d b",
+    "toque\tsms\tsend -t a -d b",
+    "python3 - <<'E'\nrun(['toque', 'sms', '-k', key,\n     'send', '-t', 'a'])\nE",
+    # `toque sms` in one place and its subcommand in another.
+    'T="toque sms"; $T send -t a -d b',
+    'CMD="toque sms"; $CMD single --to 600000001 -m hi',
+    'CMD=(toque sms); "${CMD[@]}" send -t a -d b',
+    "CMD=(\n  toque\n  sms\n  send\n  -t a\n  -d b\n)\n\"${CMD[@]}\"",
+    "echo send -t a -d b | xargs toque sms",
+    "toque sms --api-key \"$(cat key.txt | tr -d '\\n')\" send -t a -d b",
+    'toque sms --api-key "$(pass show "$(cat name)" | head -1)" send -t a -d b',
+    "toque sms --api-key `cat key.txt | head -1` send -t a -d b",
+    'toque sms -k "$KEY" "$step" -t a -d b',
+    'toque sms --api-key="$KEY" "$step" -t a -d b',
+    'toque sms \\\n"$step" -t a -d b',
+    'toque sms `\n$step -t a -d b',
+    'ID=$(toque sms send -t a -d b | tail -1)',
     # The API with its address in parts, or from another client.
     'API=https://api.toque.cc/v1/toque; curl -d @b.json "$API/sms/single"',
     "http -f https://api.toque.cc/v1/toque/sms/bulk sms_template_file@m.txt user_data_csv@r.csv",
@@ -46,6 +64,29 @@ ASKS = [
     "node -e \"https.request({host: 'api.toque.cc', path: '/v1/toque/sms/single', method: 'POST'})\"",
     "php -r '$c = curl_init(\"https://api.toque.cc/v1/toque/sms/single\"); curl_exec($c);'",
     '$http.PostAsync("https://api.toque.cc/v1/toque/sms/bulk", $form)',
+    'curl -X POST https://api.toque.cc/v1/toque/sms/single/ -H "X: y" -d \'{"to":"600000001"}\'',
+    "curl -X POST https://api.toque.cc/v1/toque/sms/bulk/ -F sms_template_file=@m.txt -F user_data_csv=@r.csv",
+    # The address up to /sms in one place and the rest in another.
+    'BASE=https://api.toque.cc/v1/toque/sms; curl -X POST "$BASE/single" -d @b.json',
+    'BASE=https://api.toque.cc/v1/toque/sms; curl -X POST "$BASE/bulk" -F sms_template_file=@m.txt -F user_data_csv=@r.csv',
+    "BASE=https://api.toque.cc/v1/toque/sms\nfor f in a b; do\n"
+    '  curl -X POST "$BASE/bulk" \\\n    -F sms_template_file=@m.txt \\\n    -F "user_data_csv=@$f.csv"\ndone',
+    "python3 - <<'E'\nimport requests\nBASE = \"https://api.toque.cc/v1/toque/sms\"\n"
+    'requests.post(f"{BASE}/single", json=body)\nE',
+    "python3 - <<'E'\nimport requests\nBASE = \"https://api.toque.cc/v1/toque/sms/\"\n"
+    'requests.post(BASE + "single", json=body)\nE',
+    'for kind in single; do curl -d @b.json "https://api.toque.cc/v1/toque/sms/$kind"; done',
+    'curl -d @b.json "https://api.toque.cc/v1/toque/sms/$1"',
+    # Each way to give curl a body.
+    "curl -d@b.json https://api.toque.cc/v1/toque/sms/bulk",
+    "curl -Fa=@b https://api.toque.cc/v1/toque/sms/bulk",
+    "curl -fsSF a=@b https://api.toque.cc/v1/toque/sms/bulk",
+    "curl -sSd @b.json https://api.toque.cc/v1/toque/sms/bulk",
+    "curl -T b.json https://api.toque.cc/v1/toque/sms/bulk",
+    "curl --data @b.json https://api.toque.cc/v1/toque/sms/bulk",
+    "curl --form a=@b https://api.toque.cc/v1/toque/sms/bulk",
+    "curl --json @b.json https://api.toque.cc/v1/toque/sms/bulk",
+    "curl --upload-file b.json https://api.toque.cc/v1/toque/sms/bulk",
 ]
 
 PASSES = [
@@ -69,6 +110,48 @@ PASSES = [
     "Invoke-RestMethod -Method Get https://api.toque.cc/v1/toque/sms/bulk?limit=1 -Headers $headers",
     "npm test -- src/sms/single.test.ts && curl -s localhost:3000/health",
     "git commit -m \"$(cat <<'EOF'\nfeat: one sms for each send\nEOF\n)\"",
+    "toque sms list | grep send",
+    'toque sms check -t m.txt -d r.csv\necho "Ready to send"',
+    "toque sms send --help; toque sms single --help",
+    "toque sms send --help|head",
+    "toque sms --help | grep send",
+    "$T check -t a -d b",
+    'T="toque sms"; $T check -t a -d b',
+    'toque sms -k "$KEY" list --limit 1',
+    'toque sms --api-key="$KEY" list --limit 1',
+    'toque sms -k "$(cat $FILE)" status --id "$ID"',
+    'curl -F a=@b "$BASE/bulk/check"',
+    'BASE=https://api.toque.cc/v1/toque/sms; curl -F a=@b "$BASE/bulk/check"',
+    'BASE=https://api.toque.cc/v1/toque/sms; curl "$BASE/bulk?limit=1"',
+    'curl -X POST "https://api.toque.cc/v1/toque/sms/bulk/$ID/cancel"',
+    "curl -s https://api.toque.cc/v1/toque/sms/bulk?limit=1 | cut -d, -f1",
+    "curl -s https://api.toque.cc/v1/toque/sms/bulk?limit=1 | awk -F, '{print $1}'",
+    "curl -s https://api.toque.cc/v1/toque/sms/bulk?limit=1 | tr -d '\"'",
+    "curl -s https://api.toque.cc/v1/toque/sms/bulk?limit=1 | grep -F running",
+    "Invoke-RestMethod https://api.toque.cc/v1/toque/sms/bulk?limit=1 -TimeoutSec 5",
+]
+
+# Clients that take an address without its scheme, and those of a language, with the address in a variable.
+CLIENTS = [
+    "curl -d @b.json api.toque.cc/v1/toque/sms/single",
+    "curl.exe -d @b.json api.toque.cc/v1/toque/sms/single",
+    "wget --post-file b.json api.toque.cc/v1/toque/sms/single",
+    "http api.toque.cc/v1/toque/sms/single to=600000001",
+    "https api.toque.cc/v1/toque/sms/single to=600000001",
+    "xh api.toque.cc/v1/toque/sms/single to=600000001",
+    'xhs "$API/sms/single" to=600000001',
+    "irm api.toque.cc/v1/toque/sms/single -Method Post",
+    "iwr api.toque.cc/v1/toque/sms/single -Method Post",
+    "Invoke-RestMethod api.toque.cc/v1/toque/sms/single -Method Post",
+    "Invoke-WebRequest api.toque.cc/v1/toque/sms/single -Method Post",
+    "node -e \"fetch(process.env.API + '/sms/single', options)\"",
+    "node -e \"axios(process.env.API + '/sms/single', options)\"",
+    "node -e \"https.request(process.env.API + '/sms/single', options)\"",
+    "python3 -c \"requests.request('POST', API + '/sms/single')\"",
+    "python3 -c \"httpx.request('POST', API + '/sms/single')\"",
+    "python3 -c \"urllib.request.urlopen(API + '/sms/single', body)\"",
+    "python3 -c \"http.client.HTTPSConnection(HOST).request('POST', '/v1/toque/sms/single', body)\"",
+    "python3 -c \"session.post(API + '/sms/single', json=body)\"",
 ]
 
 
@@ -76,11 +159,11 @@ class ConfirmSendTest(unittest.TestCase):
     def hook(self, command, description="Run it", env=None, **fields):
         """What the hook answers to a command: its `hookSpecificOutput`, or None when it lets the command go on."""
         event = {
-            **fields,
             "permission_mode": "default",
             "tool_name": "Bash",
             "tool_input": {"command": command, "description": description},
             "cwd": "/home/me/toque/send",
+            **fields,
         }
         # As Claude Code writes it: no spaces between the fields, and the letters as they are.
         stdin = json.dumps(event, ensure_ascii=False, separators=(",", ":"))
@@ -103,13 +186,22 @@ class ConfirmSendTest(unittest.TestCase):
             with self.subTest(command=command):
                 self.assertIsNone(self.hook(command))
 
+    def test_asks_whatever_the_client(self):
+        for command in CLIENTS:
+            with self.subTest(command=command):
+                self.assert_asks(self.hook(command))
+
     def test_only_the_command_counts(self):
-        answer = self.hook(
-            "toque sms check -t a -d b",
-            description="Check the campaign's SMS before the send",
-            transcript_path="/home/me/toque sms send/1.jsonl",
-        )
-        self.assertIsNone(answer)
+        for field in ["description", "cwd", "transcript_path"]:
+            with self.subTest(field=field):
+                self.assertIsNone(self.hook("toque version", **{field: "/home/me/toque sms send me/1"}))
+
+    def test_reads_json_with_spaces_and_escaped_signs(self):
+        for command, asks in [("toque sms send& wait", True), ("toque sms send; wait", True), ("toque version", False)]:
+            with self.subTest(command=command):
+                event = {"tool_input": {"command": command, "description": "Check the toque sms before the send"}}
+                stdin = json.dumps(event, indent=2).replace("&", "\\u0026").replace(";", "\\u003b")
+                self.assertEqual(bool(run_sh(HOOKS / "confirm-send.sh", stdin=stdin).stdout), asks)
 
     def test_asks_in_any_locale_and_with_any_byte(self):
         for locale in ["C", "en_US.UTF-8"]:
@@ -122,13 +214,16 @@ class ConfirmSendTest(unittest.TestCase):
     def test_a_long_command_is_answered_in_time(self):
         hooks = json.loads((HOOKS / "hooks.json").read_text(encoding="utf-8"))
         timeout = hooks["hooks"]["PreToolUse"][0]["hooks"][0]["timeout"]
-        long = 'echo "one more sms; of a | file" >> toque.csv\n' * 10_000
-        send = "toque sms send -t a -d b"
-        for command, asks in [(long + send, True), (send + "\n" + long, True), (long, False)]:
-            start = time.monotonic()
-            answer = self.hook(command)
-            self.assertLess(time.monotonic() - start, timeout)
-            self.assertEqual(answer is not None, asks)
+        send = "\ntoque sms send -t a -d b\n"
+        lines = 'echo "one more sms; of a | file" >> toque.csv\n' * 10_000
+        one_line = "echo toque" + " one more sms of a file" * 20_000
+        for name, long in [("lines", lines), ("one line", one_line)]:
+            for command, asks in [(long + send, True), (send + long, True), (long, False)]:
+                with self.subTest(long=name, start=command[:20], asks=asks):
+                    start = time.monotonic()
+                    answer = self.hook(command)
+                    self.assertLess(time.monotonic() - start, timeout)
+                    self.assertEqual(answer is not None, asks)
 
     @unittest.skipIf(os.name == "nt", "Git's sh.exe puts its own tools first in the PATH")
     def test_asks_when_a_tool_fails(self):
