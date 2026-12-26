@@ -134,7 +134,8 @@ say_again() {
 
 # lock FOLDER: take its .lock, as build and split do, so that none of them works in it at the same time.
 lock() {
-  mkdir "$1/.lock" 2>/dev/null && return
+  # A signal does not stop it when the folder is made and nobody knows it.
+  (trap '' HUP INT TERM && mkdir "$1/.lock" 2>/dev/null) && return
   is_there "$1/.lock" ||
     die "$1 cannot be written, and without a mark in it the campaign could go out twice. Nothing was sent. Check the folder's permissions and the space of the disk."
   # What a build or a split was moving is in there.

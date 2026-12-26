@@ -350,13 +350,15 @@ class TestSends(SendCase):
 
     @needs_posix
     def test_a_signal_before_the_send_leaves_the_folder_as_open_as_it_was(self):
-        # `date` is just before the mark, and the others are between the mark and toque.
+        # `mkdir` takes the lock, `date` is just before the mark, and the others are between the mark and toque.
         waiting, go_on, mark = self.tmp / "waiting", self.tmp / "go-on", self.campaign / "sent.txt"
-        for tool in ("date", "sync", "rmdir"):
+        for tool in ("mkdir", "date", "sync", "rmdir"):
             real = shutil.which(tool)
-            # Only the first call: the marks and the locks of the end need the tool too.
+            # Only the first call: the marks and the locks of the end need the tool too. The signal comes to `mkdir`
+            # when its folder is made, and to the others before they do anything.
+            early, late = ("", f"'{real}' \"$@\"\n") if tool == "mkdir" else (f"exec '{real}' \"$@\"", "")
             self.write_tool(tool, f"if [ -e '{waiting.as_posix()}' ]; then exec '{real}' \"$@\"; fi\n"
-                                  f": >'{waiting.as_posix()}'\n{until(go_on)}\nexec '{real}' \"$@\"")
+                                  f"{late}: >'{waiting.as_posix()}'\n{until(go_on)}\n{early}")
             for before, args in (([], []), (["sending", "failed"], []), (["sending", "not-confirmed"], ["--again"])):
                 for whole_group in (True, False):
                     with self.subTest(tool, before=before, whole_group=whole_group):
