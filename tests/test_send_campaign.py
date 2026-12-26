@@ -1040,6 +1040,25 @@ class TestFakeApi(unittest.TestCase):
         self.assertEqual(len(self.ask(cuts, "GET", "/v1/toque/sms/bulk")[1]["items"]), 1)
         self.assertEqual(self.log.read_text(encoding="utf-8").count("POST /v1/toque/sms/bulk\n"), 2)
 
+    def test_a_message_has_its_key_also_when_its_answer_was_cut(self):
+        api = self.serve("cut-once")
+        message = json.dumps({"phoneNumber": "600000001", "message": "Hola"}).encode()
+
+        def send(key: str):
+            connection = http.client.HTTPConnection("127.0.0.1", api.server_port, timeout=LONG)
+            self.addCleanup(connection.close)
+            connection.request("POST", "/v1/toque/sms/single", message, {"X-Idempotency-Key": key} if key else {})
+            return json.loads(connection.getresponse().read())["messageId"]
+
+        with self.assertRaises(http.client.RemoteDisconnected):
+            send("one")
+        first = send("one")  # it was taken, and the answer says so
+        self.assertEqual((send("one"), len(api.messages)), (first, 1))
+        self.assertNotEqual(send("two"), first)
+        self.assertNotEqual(send(""), send(""))
+        self.assertEqual(len(api.messages), 4)
+        self.assertEqual(api.keys, ["one", "one", "one", "two", "", ""])
+
     def test_it_runs_as_a_program_and_only_for_this_machine(self):
         process = subprocess.Popen(
             [sys.executable, str(FAKE_API), "--port", "0", "--log", str(self.log)], stdout=subprocess.PIPE

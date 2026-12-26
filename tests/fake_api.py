@@ -1,9 +1,10 @@
 """A stand-in for the API of toque.cc, for tests: it sends nothing, and it answers on 127.0.0.1 only.
 
-    python3 tests/fake_api.py --port 8080 --log requests.log [--send ok|cut|refuse]
+    python3 tests/fake_api.py --port 8080 --log requests.log [--send ok|cut|cut-once|refuse]
 
 The log has a line for each request, `<METHOD> <path>`, written before the answer. `--send` is what becomes of a request
-that sends, a campaign or a single message: it is taken, it is taken and the answer never arrives, or it is refused.
+that sends, a campaign or a single message: it is taken, it is taken and the answer never arrives (always, or only the
+first time), or it is refused. A single message with the `X-Idempotency-Key` of another one is that one.
 The answers have the fields that https://api.toque.cc/openapi.yaml requires. The campaigns and the messages are the ones
 of this run, and a campaign has ended as soon as it is created. Of the errors of a check, it knows `invalid_phone` and
 `message_too_long`.
@@ -37,6 +38,8 @@ class FakeApi(http.server.ThreadingHTTPServer):
         self.lock = threading.Lock()
         self.campaigns: list[dict] = []  # as the API describes each one, the newest first
         self.messages: list[dict] = []
+        self.keys: list[str] = []  # of each request of a single message, in order
+        self.by_key: dict[str, dict] = {}
 
 
 class _Handler(http.server.BaseHTTPRequestHandler):
@@ -73,7 +76,9 @@ class _Handler(http.server.BaseHTTPRequestHandler):
                 status, answer = self._result(request, body)
             except (AttributeError, LookupError, TypeError, ValueError):
                 status, answer = _error(400, "invalid-request", "Invalid Request", "the request cannot be read")
-        if self.server.send == "cut" and request in (f"POST {BULK}", f"POST {SINGLE}"):
+        if self.server.send in ("cut", "cut-once") and request in (f"POST {BULK}", f"POST {SINGLE}"):
+            if self.server.send == "cut-once":
+                self.server.send = "ok"
             return  # the connection is closed with nothing in it
         data = json.dumps(answer).encode()
         self.send_response(status)
@@ -117,7 +122,14 @@ class _Handler(http.server.BaseHTTPRequestHandler):
             if self.server.send == "refuse":
                 return _error(400, "invalid-request", "Invalid Request", "the message is refused, as --send says")
             message = _message(len(messages) + 1, json.loads(body)["phoneNumber"])
-            messages.insert(0, message)
+            key = self.headers.get("X-Idempotency-Key") or ""
+            self.server.keys.append(key)
+            if key in self.server.by_key:
+                message = self.server.by_key[key]
+            else:
+                messages.insert(0, message)
+            if key:
+                self.server.by_key[key] = message
             return 200, {
                 "success": True, "messageId": message["messageId"], "creditsRemaining": self._credits_left(),
             }  # fmt: skip
@@ -221,7 +233,8 @@ def main():
     parser = argparse.ArgumentParser(description="A stand-in for the API of toque.cc, for tests, on 127.0.0.1.")
     parser.add_argument("--port", metavar="N", type=int, required=True, help="the port, or 0 for a free one")
     parser.add_argument("--log", metavar="FILE", required=True, help="the file for the requests, one in each line")
-    parser.add_argument("--send", choices=("ok", "cut", "refuse"), default="ok", help="what becomes of a send")
+    ways = ("ok", "cut", "cut-once", "refuse")
+    parser.add_argument("--send", choices=ways, default="ok", help="what becomes of a send")
     args = parser.parse_args()
     with FakeApi(args.port, args.log, args.send) as api:
         print(f"Listening on http://127.0.0.1:{api.server_port}", flush=True)
