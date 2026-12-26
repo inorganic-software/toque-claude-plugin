@@ -1,12 +1,18 @@
 import contextlib
+import csv
+import errno
 import importlib.util
 import io
 import json
+import os
+import re
+import stat
 import subprocess
 import sys
 import tempfile
 import unittest
 import zipfile
+from datetime import date
 from pathlib import Path
 from unittest import mock
 from xml.sax.saxutils import escape, quoteattr
@@ -139,6 +145,33 @@ class RecipientsTest(unittest.TestCase):
         with self.assertRaises(recipients.SourceError) as caught:
             self.read(name, content, sheet)
         return str(caught.exception)
+
+    def run_script(self, *args):
+        """Run the script as a user does, from another folder."""
+        with tempfile.TemporaryDirectory() as elsewhere:
+            result = subprocess.run(
+                [sys.executable, "-I", str(SCRIPT), *map(str, args)], cwd=elsewhere, capture_output=True, timeout=60
+            )
+        return result.returncode, result.stdout.decode("utf-8"), result.stderr.decode("utf-8")
+
+    def run_here(self, *args):
+        """Run the script in this process, where a test can change what it calls."""
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            code = recipients.main([str(arg) for arg in args])
+        return code, out.getvalue(), err.getvalue()
+
+    def assert_no_secret(self, *outputs):
+        for output in outputs:
+            for secret in SECRETS:
+                self.assertNotIn(secret.lower(), output.lower())
+
+    def assert_only_the_owner_reads(self, folder, *files):
+        if os.name == "nt":
+            return
+        self.assertEqual(stat.S_IMODE(folder.stat().st_mode), 0o700)
+        for file in files:
+            self.assertEqual(stat.S_IMODE((folder / file).stat().st_mode), 0o600, file)
 
 
 class DelimitedTest(RecipientsTest):
@@ -807,18 +840,7 @@ def delimited(separator):
 
 class InspectTest(RecipientsTest):
     def inspect(self, path, *options):
-        """Run the script as a user does, from another folder."""
-        with tempfile.TemporaryDirectory() as elsewhere:
-            result = subprocess.run(
-                [sys.executable, "-I", str(SCRIPT), "inspect", str(path), *options], cwd=elsewhere, capture_output=True,
-                timeout=60,
-            )
-        return result.returncode, result.stdout.decode("utf-8"), result.stderr.decode("utf-8")
-
-    def assert_no_secret(self, *outputs):
-        for output in outputs:
-            for secret in SECRETS:
-                self.assertNotIn(secret.lower(), output.lower())
+        return self.run_script("inspect", path, *options)
 
     def line(self, output, header):
         """The one line of the output about a column."""
@@ -1132,13 +1154,582 @@ class InspectTest(RecipientsTest):
 
     def test_an_error_nobody_expected_says_no_value(self):
         path = self.write("a.csv", "telefono\n600000001\n")
-        out, err = io.StringIO(), io.StringIO()
         with mock.patch.object(recipients, "read_table", side_effect=ValueError("Zulema\n600000001")):
-            with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
-                code = recipients.main(["inspect", str(path)])
-        self.assertEqual((code, out.getvalue()), (1, ""))
-        self.assertRegex(err.getvalue(), r"\Aerror: [^\n]*ValueError[^\n]* line [1-9][0-9]*\n\Z")
-        self.assert_no_secret(err.getvalue())
+            for options in (["inspect", path], ["build", path, "--phone", "telefono", "--out", self.dir]):
+                code, out, err = self.run_here(*options)
+                self.assertEqual((code, out), (1, ""))
+                self.assertRegex(err, r"\Aerror: [^\n]*ValueError[^\n]* line [1-9][0-9]*\n\Z")
+                self.assert_no_secret(err)
+
+
+class InitTest(RecipientsTest):
+    def init(self, name, root="toque-campaigns"):
+        return self.run_script("init", name, "--root", self.dir / root)
+
+    def test_init_keeps_the_data_out_of_git(self):
+        def git(*args):
+            identity = ["-c", "user.name=t", "-c", "user.email=t@example.com"]
+            result = subprocess.run(["git", *identity, *args], cwd=self.dir, capture_output=True, check=True)
+            return result.stdout.decode("utf-8")
+
+        git("init", "-q")
+        self.write("seen.txt", "x")
+        code, out, err = self.init("Rebajas")
+        self.assertEqual((code, err), (0, ""))
+        folder = Path(out.rstrip("\r\n"))
+        self.assertTrue(folder.is_dir())
+        (folder / "clientes.csv").write_text("x", encoding="utf-8")
+        self.assertEqual(git("status", "--porcelain").splitlines(), ["?? seen.txt"])
+        self.assertEqual((folder.parent / ".gitignore").read_bytes(), b"*\n")
+        self.assert_only_the_owner_reads(folder)
+        self.assert_only_the_owner_reads(folder.parent, ".gitignore")
+
+    def test_the_name_of_the_folder(self):
+        for name, expected in {
+            "Rebajas de Enero ¡2027!": "rebajas-de-enero-2027",
+            "  CAMPAÑA -- cañón_Úrsula ": "campana-canon-ursula",
+            "50% dto.": "50-dto",
+        }.items():
+            with self.subTest(name):
+                before = date.today()
+                code, out, _ = self.init(name)
+                self.assertEqual((code, len(out.splitlines())), (0, 1))
+                folder = Path(out.rstrip("\r\n"))
+                self.assertEqual(folder.parent, self.dir / "toque-campaigns")
+                self.assertIn(folder.name, {f"{day:%Y-%m-%d}-{expected}" for day in (before, date.today())})
+
+    def test_a_name_with_nothing_to_use_makes_nothing(self):
+        for name in ("¡!", "", "日本"):
+            with self.subTest(name):
+                code, out, err = self.init(name)
+                self.assertEqual((code, out), (1, ""))
+                self.assertIn("letters or digits", err)
+                self.assertEqual(list(self.dir.iterdir()), [])
+
+    def test_a_campaign_that_is_there_is_not_taken_for_a_new_one(self):
+        _, out, _ = self.init("Rebajas")
+        code, again, err = self.init("¡rebajas!")
+        self.assertEqual((code, again), (1, ""))
+        self.assertIn(Path(out.rstrip("\r\n")).name, err)
+        self.assertIn("already", err)
+
+    def test_init_takes_no_folder_with_other_things(self):
+        for name, files in {
+            "a project": {"index.html": "x"},
+            "a project with rules of its own": {".gitignore": "node_modules\n"},
+            "rules that let a list in": {".gitignore": "*\n!*.csv\n"},
+        }.items():
+            with self.subTest(name):
+                root = self.dir / name
+                root.mkdir()
+                for file, content in files.items():
+                    (root / file).write_text(content, encoding="utf-8")
+                code, out, err = self.init("rebajas", name)
+                self.assertEqual((code, out), (1, ""))
+                self.assertIn("--root", err)
+                self.assertEqual({path.name: path.read_text(encoding="utf-8") for path in root.iterdir()}, files)
+
+    def test_init_takes_a_folder_that_git_leaves_out(self):
+        (self.dir / "empty").mkdir()
+        (self.dir / "ignored").mkdir()
+        rules = "# customers' data\n*\n!.gitignore\n"
+        (self.dir / "ignored/.gitignore").write_text(rules, encoding="utf-8")
+        for root in ("empty", "ignored"):
+            self.assertEqual(self.init("rebajas", root)[0], 0)
+            self.assertEqual(self.init("otra", root)[0], 0)
+        self.assertEqual((self.dir / "ignored/.gitignore").read_text(encoding="utf-8"), rules)
+
+
+def files_in(folder):
+    """The content of every file of a folder, by its path in it."""
+    return {
+        path.relative_to(folder).as_posix(): path.read_bytes() for path in folder.rglob("*") if not path.is_dir()
+    }
+
+
+class CampaignTest(RecipientsTest):
+    """With the folder of a campaign, in `self.out`."""
+
+    def setUp(self):
+        super().setUp()
+        self.out = self.dir / "campaña de enero"
+        self.out.mkdir()
+
+    def build(self, name, content, *options):
+        """Run `build`, that has to go well, and return what it says."""
+        code, out, err = self.run_script("build", self.write(name, content), "--out", self.out, *options)
+        self.assertEqual((code, err), (0, ""))
+        return out
+
+    def refuses(self, *args):
+        """The error of a command that must change nothing."""
+        before = files_in(self.dir)
+        code, out, err = self.run_script(*args)
+        self.assertEqual((code, out), (1, ""))
+        self.assertRegex(err, r"\Aerror: [^\r\n]+\r?\n\Z")
+        self.assertEqual(files_in(self.dir), before)
+        return err
+
+    def refuses_to_build(self, name, content, *options):
+        return self.refuses("build", self.write(name, content), "--out", self.out, *options)
+
+    def table(self, name="recipients.csv", folder=None):
+        """The rows of a CSV of the campaign, the headers first."""
+        text = ((folder or self.out) / name).read_bytes().decode("utf-8")
+        return list(csv.reader(io.StringIO(text, newline=""), strict=True))
+
+
+class BuildTest(CampaignTest):
+    def test_build_writes_what_the_api_reads(self):
+        text = (
+            "nombre;Teléfono móvil;ciudad;importe (€);fecha entrega\r\n"
+            'Muñoz;+34 600 00 00 01;Madrid;"12,50";15/01/2027\r\n'
+            '"Ana ""la Rubia""";600000002;Sevilla;3;16/01/2027\r\n'
+        )
+        columns = ("--phone", "Teléfono móvil", "--column", "importe (€)=importe", "--column", "nombre",
+                   "--column", "fecha entrega")
+        out = self.build("clientes marzo.csv", text.encode("cp1252"), *columns)
+        self.assertEqual(
+            (self.out / "recipients.csv").read_bytes().decode("utf-8"),
+            'phone,importe,nombre,fecha entrega\n600000001,"12,50",Muñoz,15/01/2027\n'
+            '600000002,3,"Ana ""la Rubia""",16/01/2027\n',
+        )
+        self.assertEqual((self.out / "rejected.csv").read_bytes(), b"row,reason\n")
+        for name in ("{{.Phone}}", "{{.Importe}}", "{{.Nombre}}", "{{.FechaEntrega}}"):
+            self.assertIn(name, out)
+        self.assertNotIn("ciudad", out)
+        self.assertIn("Encoding: Windows-1252", out)
+
+    def test_only_the_owner_reads_the_list(self):
+        _, out, _ = self.run_script("init", "enero", "--root", self.dir / "campaigns")
+        folder = Path(out.rstrip("\r\n"))
+        self.run_script("build", self.write("a.csv", "tel\n600000001\n"), "--phone", "tel", "--out", folder)
+        self.assert_only_the_owner_reads(folder, "recipients.csv", "rejected.csv")
+
+    def test_build_refuses_a_second_phone_column(self):
+        text = "movil;phone_number;Tel;PHONE\n600000001;600000002;600000003;600000004\n"
+        for option in ("phone_number", "Tel=Phone", "PHONE", "Tel=phone-number", "movil=Phone Number"):
+            with self.subTest(option):
+                err = self.refuses_to_build("a.csv", text, "--phone", "movil", "--column", option)
+                self.assertIn("for the phone", err)
+                self.assertIn("=", err.split("--column")[1])
+        self.build("a.csv", text, "--phone", "phone_number", "--column", "movil", "--column", "PHONE=otro")
+        self.assertEqual(self.table(), [["phone", "movil", "otro"], ["600000002", "600000001", "600000004"]])
+
+    def test_build_refuses_names_that_collide_or_cannot_be_used(self):
+        text = "movil;fecha entrega;fecha_entrega;importe (€);nota;nota\n600000001;a;b;c;d;e\n"
+        for options, advice in (
+            (["fecha entrega", "fecha_entrega"], "{{.FechaEntrega}}"),
+            (["fecha entrega", "importe (€)=Fecha-Entrega"], "{{.FechaEntrega}}"),
+            (["fecha entrega", "fecha entrega"], "{{.FechaEntrega}}"),
+            (["importe (€)"], '--column "importe (€)=importe"'),
+            (["importe (€)=2 importe"], "no message can use"),
+            (["importe (€)="], "no message can use"),
+            (["nota"], '"nota" is the header of columns 5 and 6'),
+            (["nota=otra"], '"nota" is the header of columns 5 and 6'),
+            (["Nota"], '"fecha entrega"'),  # the ones that there are
+            (["=nota"], 'no column ""'),
+            ([""], 'no column ""'),
+        ):
+            with self.subTest(options):
+                columns = [part for option in options for part in ("--column", option)]
+                self.assertIn(advice, self.refuses_to_build("a.csv", text, "--phone", "movil", *columns))
+        self.assertIn('no column "Movil"', self.refuses_to_build("a.csv", text, "--phone", "Movil"))
+        self.assertIn("columns 5 and 6", self.refuses_to_build("a.csv", text, "--phone", "nota"))
+        self.build("a.csv", text, "--phone", "movil", "--column", "fecha entrega", "--column", "fecha_entrega=otra")
+        self.assertEqual(self.table()[0], ["phone", "fecha entrega", "otra"])
+
+    def test_a_column_with_no_header_is_not_chosen_by_nothing(self):
+        content = workbook({"Hoja1": text_rows(["movil", "nombre", ""], ["600000001", "Eva", "x"])})
+        for option in ("", "=nota"):
+            self.assertIn('no column ""', self.refuses_to_build("a.xlsx", content, "--phone", "movil",
+                                                                "--column", option))
+
+    def test_the_name_of_a_column_is_after_the_last_equals(self):
+        text = "movil;a=b;a;total = 1\n600000001;x;y;z\n"
+        columns = ("--phone", "movil", "--column", "a=b=uno", "--column", " a = dos ", "--column", "total  = 1=tres")
+        self.build("a.csv", text, *columns)
+        self.assertEqual(self.table(), [["phone", "uno", "dos", "tres"], ["600000001", "x", "y", "z"]])
+        # `a=b` is a column, so it is not `a` with the name `b`.
+        self.assertIn('"a=b"', self.refuses_to_build("a.csv", text, "--phone", "movil", "--column", "a=b"))
+
+    def test_a_name_with_something_hidden_is_found(self):
+        content = workbook({"Hoja 1": text_rows(["Tele\u0301fono  mo\u0301vil", "u\u0301ltima\ncompra"],
+                                                ["600000001", "x"])})
+        self.build("a.xlsx", content, "--phone", " Teléfono móvil", "--column", "última  compra", "--sheet", "Hoja  1")
+        self.assertEqual(self.table()[0], ["phone", "última compra"])
+
+    def test_build_rejects_and_counts(self):
+        phones = ["600000001", "", "no tiene", "+34 600 00 00 01", "6,00E+08", "3.46E+10", "910000001", "0034600000001",
+                  "600000002"]
+        rows = "".join(f"{phone};Zulema\n" for phone in phones)
+        out = self.build("a.csv", "movil;nombre\n" + rows, "--phone", "movil", "--column", "nombre")
+        self.assertEqual([row[0] for row in self.table()], ["phone", *["600000001"] * 3, "600000002"])
+        self.assertEqual(
+            self.table("rejected.csv"),
+            [["row", "reason"], ["3", "empty"], ["4", "not_a_spanish_mobile"], ["6", "rounded_by_a_spreadsheet"],
+             ["7", "rounded_by_a_spreadsheet"], ["8", "not_a_spanish_mobile"]],
+        )
+        self.assertIn("4 accepted + 5 rejected + 0 skipped = 9 ", out)
+        self.assertIn("empty: 1, row 3", out)
+        self.assertIn("not_a_spanish_mobile: 2, rows 4 and 8", out)
+        self.assertIn("rounded_by_a_spreadsheet: 2, rows 6 and 7", out)
+        self.assertRegex(out, "2 of the accepted rows .* rows 5 and 9")  # the repeated ones
+        self.assert_no_secret(out)
+
+    def test_all_rejected_is_an_error(self):
+        self.build("a.csv", "movil\n600000001\n", "--phone", "movil")
+        err = self.refuses_to_build("b.csv", "movil;nombre\n910000001;Eva\n;Ana\n", "--phone", "movil")
+        self.assertIn("not_a_spanish_mobile: 1, row 2", err)
+        self.assertIn("empty: 1, row 3", err)
+
+    def test_a_phone_that_a_spreadsheet_may_have_rounded_is_said(self):
+        # A file with `6,12E+08` that was opened and saved as a workbook has a number, and so may a JSON.
+        people = '[{"movil": 6.12e8}, {"movil": 34612000000}, {"movil": 612000001}]'
+        out = self.build("a.json", people, "--phone", "movil")
+        self.assertRegex(out, "2 of the accepted phones may have been rounded .* rows 1 and 2")
+        self.assertNotIn("rounded", self.build("a.json", '[{"movil": 612000001}]', "--phone", "movil"))
+
+    def test_build_says_where_a_column_is_empty(self):
+        rows = "".join(f"60000000{n};;Madrid;x\n" for n in range(9)) + (
+            "600000009;\xa0;Madrid;x\n600000010;;;x\n600000011;Eva;Madrid;x\n910000001;;;x\n"
+        )
+        out = self.build("a.csv", "movil;nombre;ciudad;zona\n" + rows, "--phone", "movil",
+                         "--column", "nombre", "--column", "ciudad=localidad", "--column", "zona")
+        lines = {line.split('"')[1]: line for line in out.splitlines() if line.startswith('- "')}
+        self.assertIn("empty in 11 of the 12 accepted rows: rows 2, 3, 4, 5, 6, 7, 8, 9, 10, 11 and 1 more",
+                      lines["nombre"])
+        self.assertIn("empty in 1 of the 12 accepted rows: row 12", lines["ciudad"])
+        self.assertIn("{{.Localidad}}", lines["ciudad"])
+        self.assertIn("empty in none", lines["zona"])
+
+    def test_build_and_the_hidden_rows(self):
+        rows = text_rows(["movil"], ["600000001"], ["600000002"], ["910000001"], ["600000003"], ["910000002"])
+        for n in (3, 4):
+            rows = rows.replace(f'<row r="{n}">', f'<row r="{n}" hidden="1">')
+        content = workbook({"Hoja1": rows})
+        out = self.build("a.xlsx", content, "--phone", "movil")
+        self.assertEqual(self.table(), [["phone"], ["600000001"], ["600000002"], ["600000003"]])
+        self.assertIn("3 accepted + 2 rejected + 0 skipped = 5 ", out)
+        self.assertIn("2 of the rows are hidden", out)
+        self.assertIn("--skip-hidden", out)
+        out = self.build("a.xlsx", content, "--phone", "movil", "--skip-hidden")
+        self.assertEqual(self.table(), [["phone"], ["600000001"], ["600000003"]])
+        self.assertEqual(self.table("rejected.csv"), [["row", "reason"], ["6", "not_a_spanish_mobile"]])
+        self.assertIn("2 accepted + 1 rejected + 2 skipped = 5 ", out)
+        self.assertNotIn("are hidden", out)
+        everything = workbook({"Hoja1": text_rows(["movil"], ["600000001"]).replace(
+            '<row r="2">', '<row r="2" hidden="1">')})
+        self.assertIn("1 skipped", self.refuses_to_build("b.xlsx", everything, "--phone", "movil", "--skip-hidden"))
+
+    def test_build_says_what_it_read_in_one_of_two_ways(self):
+        rows = text_rows(["movil", "nombre", "saldo", "nota"], ["600000001", "MuÃ±oz"], ["600000002", "Eva"]) + (
+            f'<row r="4"><c r="A4"><v>600000003</v></c><c r="C4" s="{MONEY}"><v>8264.19</v></c>'
+            f'<c r="D4" s="{MONEY}"><v>8264.19</v></c></row>'
+        )
+        content = workbook({"Hoja1": rows, "Bajas": ONE_SHEET["Hoja1"]})
+        out = self.build("a.xlsx", content, "--phone", "movil", "--column", "saldo=importe", "--column", "nombre")
+        self.assertIn('Sheet: "Hoja1" (the others: "Bajas")', out)
+        self.assertIn('1 value, in "nombre", may have broken accents, in row 2', out)
+        self.assertIn('the sheet shows "saldo" in another way', out)
+        self.assertNotIn('"nota"', out)  # nobody asked for it
+        out = self.build("a.xlsx", content, "--phone", "movil")
+        self.assertNotIn("accents", out)
+        self.assertNotIn("in another way", out)
+
+    def test_a_line_break_is_the_same_in_every_python(self):
+        people = [{"movil": "600000001", "nota": "uno\r\ndos\rtres\ncuatro"}]
+        self.build("a.json", json.dumps(people), "--phone", "movil", "--column", "nota")
+        self.assertEqual(
+            (self.out / "recipients.csv").read_bytes(), b'phone,nota\n600000001,"uno\ndos\ntres\ncuatro"\n'
+        )
+
+    def test_a_character_that_no_file_can_have_is_refused(self):
+        for text in ("Zulema \ud83d", "Zulema\0"):
+            people = [{"movil": "600000001", "nombre": "Eva"}, {"movil": "600000002", "nombre": text}]
+            options = ("--phone", "movil", "--column", "nombre")
+            err = self.refuses_to_build("a.json", json.dumps(people), *options)
+            self.assertIn("row 2 ", err)
+            self.assert_no_secret(err)
+        self.build("a.json", json.dumps(people), "--phone", "movil")  # it is not in a column that is taken
+
+    def test_build_again_replaces_the_list_whole(self):
+        self.build("a.csv", "movil\n600000001\n600000002\nx\n", "--phone", "movil")
+        out = self.build("b.csv", "tel;nombre\n600000003;Eva\n", "--phone", "tel", "--column", "nombre")
+        self.assertEqual(self.table(), [["phone", "nombre"], ["600000003", "Eva"]])
+        self.assertEqual(self.table("rejected.csv"), [["row", "reason"]])
+        self.assertEqual(sorted(files_in(self.out)), ["recipients.csv", "rejected.csv"])
+        self.assertNotIn("part-", out)
+        (self.out / "part-1.txt").write_text("notes of the person", encoding="utf-8")
+        self.assertNotIn("part-", self.build("b.csv", "tel\n600000003\n", "--phone", "tel"))
+        (self.out / "part-1").mkdir()
+        out = self.build("b.csv", "tel;nombre\n600000003;Eva\n", "--phone", "tel", "--column", "nombre")
+        self.assertRegex(out, "part-.*earlier list.*split")
+
+    def test_build_does_not_touch_a_campaign_that_was_sent(self):
+        self.build("a.csv", "movil\n600000001\n", "--phone", "movil")
+        for sent in ("sent.txt", "part-2/sent.txt"):
+            with self.subTest(sent):
+                mark = self.out / sent
+                mark.parent.mkdir(exist_ok=True)
+                mark.write_text("2027-01-15T09:30:00Z sending\n", encoding="utf-8")
+                self.assertIn("sent.txt", self.refuses_to_build("b.csv", "movil\n600000002\n", "--phone", "movil"))
+                mark.unlink()
+        # The one of a test, in a folder of its own, is not the campaign's.
+        (self.out / "test-1").mkdir()
+        (self.out / "test-1/sent.txt").write_text("x", encoding="utf-8")
+        self.build("b.csv", "movil\n600000002\n", "--phone", "movil")
+
+    def test_build_does_not_replace_the_file_that_it_reads(self):
+        for name in ("recipients.csv", "rejected.csv"):
+            source = self.out / name
+            source.write_text("movil\n600000001\n", encoding="utf-8")
+            err = self.refuses("build", source, "--phone", "movil", "--out", self.out)
+            self.assertIn(name, err)
+            self.assertIn("another name", err)
+
+    def test_a_failure_half_way_leaves_the_list_that_there_was(self):
+        self.build("a.csv", "movil\n600000001\n", "--phone", "movil")
+        source = self.write("b.csv", "movil\n600000002\nx\n")
+        replace = os.replace
+
+        def no_space(descriptor, mode):
+            os.close(descriptor)
+            raise OSError(errno.ENOSPC, "No space left on device")
+
+        def open_in_excel(file, place):
+            if place.name == "recipients.csv":
+                raise PermissionError(errno.EACCES, "Permission denied", file, None, place)
+            replace(file, place)
+
+        for name, failing, reason in (
+            ("fdopen", no_space, "No space left on device"), ("replace", open_in_excel, "recipients.csv")
+        ):
+            with self.subTest(name), mock.patch.object(recipients.os, name, failing):
+                code, out, err = self.run_here("build", source, "--phone", "movil", "--out", self.out)
+            self.assertEqual((code, out), (1, ""))
+            self.assertIn(reason, err)
+            self.assertNotIn("bug", err)
+            self.assertEqual(self.table(), [["phone"], ["600000001"]])
+            self.assertEqual(sorted(files_in(self.out)), ["recipients.csv", "rejected.csv"])
+
+    def test_the_new_list_is_not_there_without_its_rejected_rows(self):
+        self.build("a.csv", "movil\n600000001\n", "--phone", "movil")
+        source = self.write("b.csv", "movil\n600000002\nx\n")
+        before = files_in(self.dir)
+        replace = os.replace
+
+        def open_in_excel(file, place):
+            if place.name == "rejected.csv":
+                raise PermissionError(errno.EACCES, "Permission denied", file, None, place)
+            replace(file, place)
+
+        with mock.patch.object(recipients.os, "replace", open_in_excel):
+            code, _, err = self.run_here("build", source, "--phone", "movil", "--out", self.out)
+        self.assertEqual(code, 1)
+        self.assertIn("rejected.csv", err)
+        self.assertEqual(files_in(self.dir), before)
+
+    def test_build_makes_no_folder(self):
+        # With an error in its path, the data would be out of the folder that git leaves out.
+        source = self.write("a.csv", "movil\n600000001\n")
+        err = self.refuses("build", source, "--phone", "movil", "--out", self.dir / "2027-01-15-enero")
+        self.assertIn("init", err)
+        self.assertFalse((self.dir / "2027-01-15-enero").exists())
+        self.assertIn("init", self.refuses("build", source, "--phone", "movil", "--out", source))
+
+
+class SplitTest(CampaignTest):
+    MESSAGE = "Hola {{.Nombre}},\r\nte esperamos en la tienda.\n".encode("utf-8")
+
+    def list_of(self, rows, longest=0):
+        """Build a list with this many rows. A name has a line break, and up to `longest` characters more."""
+        (self.out / "message.txt").write_bytes(self.MESSAGE)
+        people = [{"movil": str(600000001 + n), "nombre": f'Zulema {n}\n"{"x" * (n * 7 % (longest + 1))}", ñ'}
+                  for n in range(rows)]
+        self.build("a.json", json.dumps(people), "--phone", "movil", "--column", "nombre")
+
+    def split(self, *options):
+        code, out, err = self.run_script("split", self.out, *options)
+        self.assertEqual((code, err), (0, ""))
+        return out
+
+    def refuses_to_split(self, *options):
+        return self.refuses("split", self.out, *options)
+
+    def parts(self):
+        """The parts in the order that they are sent."""
+        folders = [path for path in self.out.iterdir() if path.name.startswith("part-")]
+        return sorted(folders, key=lambda path: int(path.name.split("-")[1]))
+
+    def test_split_loses_and_repeats_nobody(self):
+        self.list_of(20_000, longest=60)
+        whole = self.table()
+        out = self.split()
+        parts = self.parts()
+        self.assertEqual([part.name for part in parts], [f"part-{n}" for n in range(1, len(parts) + 1)])
+        size = (self.out / "recipients.csv").stat().st_size
+        self.assertEqual(len(parts), size // 204_800 + 1)
+        rows = []
+        for part in parts:
+            self.assertEqual(sorted(files_in(part)), ["message.txt", "recipients.csv"])
+            self.assertLessEqual((part / "recipients.csv").stat().st_size, 204_800)
+            self.assertEqual((part / "message.txt").read_bytes(), self.MESSAGE)
+            header, *people = self.table(folder=part)
+            self.assertEqual(header, ["phone", "nombre"])
+            self.assertIn(f"- {part.name}: {len(people)} rows", out)
+            rows += people
+            self.assert_only_the_owner_reads(part, "recipients.csv", "message.txt")
+        self.assertEqual(rows, whole[1:])
+        self.assertEqual(len(rows), 20_000)
+        self.assertIn("= 20000 ", out)
+        self.assertEqual(self.table(), whole)
+
+    def test_a_part_is_as_big_as_it_can_be(self):
+        self.list_of(3)
+        header, *rows = [recipients._csv_bytes([row]) for row in self.table()]
+        two = len(header) + len(rows[0]) + len(rows[1])
+        self.split("--max-bytes", two)
+        self.assertEqual([len(self.table(folder=part)) - 1 for part in self.parts()], [2, 1])
+        self.split("--max-bytes", two - 1)
+        self.assertEqual([len(self.table(folder=part)) - 1 for part in self.parts()], [1, 1, 1])
+
+    def test_a_list_that_fits_in_one_is_not_split(self):
+        self.list_of(3)
+        size = (self.out / "recipients.csv").stat().st_size
+        before = files_in(self.out)
+        self.assertIn("nothing to split", self.split("--max-bytes", size))
+        self.assertEqual(files_in(self.out), before)
+        self.split("--max-bytes", size - 1)
+        self.assertEqual(len(self.parts()), 2)
+
+    def test_split_again_leaves_no_part_of_the_earlier_list(self):
+        self.list_of(100)
+        self.split("--max-bytes", 200)
+        many = len(self.parts())
+        self.assertGreater(many, 10)
+        self.list_of(10)
+        out = self.split("--max-bytes", 200)
+        self.assertLess(len(self.parts()), many)
+        self.assertEqual([row for part in self.parts() for row in self.table(folder=part)[1:]], self.table()[1:])
+        self.assertIn(f"{many} folders of an earlier split", out)
+        self.list_of(3)
+        out = self.split()
+        self.assertIn("nothing to split", out)
+        self.assertIn("of an earlier split", out)
+        self.assertEqual(self.parts(), [])
+
+    def test_split_does_not_touch_a_campaign_that_was_sent(self):
+        self.list_of(10)
+        self.split("--max-bytes", 200)
+        for sent in ("part-2/sent.txt", "sent.txt"):
+            with self.subTest(sent):
+                (self.out / sent).write_text("x", encoding="utf-8")
+                self.assertIn("sent.txt", self.refuses_to_split("--max-bytes", 200))
+                self.assertIn("sent.txt", self.refuses_to_split())
+                (self.out / sent).unlink()
+
+    def test_split_removes_only_what_a_split_makes(self):
+        self.list_of(10)
+        for name in ("part-1/notas.txt", "part-old/recipients.csv", "part-0/recipients.csv", "part-1"):
+            with self.subTest(name):
+                self.split("--max-bytes", 200)
+                if name == "part-1":
+                    for file in (self.out / name).iterdir():
+                        file.unlink()
+                    (self.out / name).rmdir()
+                path = self.out / name
+                path.parent.mkdir(exist_ok=True)
+                path.write_text("x", encoding="utf-8")
+                for options in ((), ("--max-bytes", 200)):
+                    self.assertIn(path.relative_to(self.out).parts[0], self.refuses_to_split(*options))
+                path.unlink()
+                if not any(path.parent.iterdir()):
+                    path.parent.rmdir()
+
+    @unittest.skipIf(os.name == "nt", "a link needs permissions in Windows")
+    def test_split_removes_nothing_through_a_link(self):
+        self.list_of(10)
+        other = self.dir / "other"
+        other.mkdir()
+        (other / "recipients.csv").write_text("x", encoding="utf-8")
+        (self.out / "part-1").symlink_to(other)
+        self.assertIn("part-1", self.refuses_to_split("--max-bytes", 200))
+        self.assertTrue((other / "recipients.csv").exists())
+
+    def test_split_refuses_what_it_cannot_cut(self):
+        self.list_of(10)
+        self.split("--max-bytes", 200)
+        err = self.refuses_to_split("--max-bytes", 30)
+        self.assertIn("row 1 of recipients.csv", err)
+        self.assert_no_secret(err)
+        (self.out / "message.txt").unlink()
+        self.assertIn('"message.txt"', self.refuses_to_split("--max-bytes", 200))
+        self.list_of(1)
+        for name, content in {
+            "saved by a Spanish Excel": "phone;nombre\n600000001;Zulema\n600000002;Eva\n".encode("cp1252"),
+            "in another encoding": "phone,nombre\n600000001,Muñoz Zulema\n".encode("cp1252"),
+            "with a BOM": "phone,nombre\n600000001,Zulema\n".encode("utf-8-sig"),
+            "another list": b"nombre,phone\nZulema,600000001\n",
+            "a row with less": b"phone,nombre\n600000001,Zulema\n600000002\n",
+            "a quote that is not closed": b'phone,nombre\n600000001,"Zulema\n600000002,Eva\n',
+            "no rows": b"phone,nombre_y_apellidos_de_la_persona\n",
+            "a line with nothing": b"\nphone,nombre\n600000001,Zulema\n",
+        }.items():
+            with self.subTest(name):
+                (self.out / "recipients.csv").write_bytes(content)
+                err = self.refuses_to_split("--max-bytes", len(content) - 1)
+                self.assertIn("run build again", err)
+                self.assert_no_secret(err)
+        (self.out / "recipients.csv").unlink()
+        self.assertIn('"recipients.csv"', self.refuses_to_split())
+        self.assertIn("no folder", self.refuses("split", self.dir / "nada"))
+
+    def test_a_failure_half_way_leaves_no_part(self):
+        self.list_of(10)
+        replace = os.replace
+
+        def no_space(file, place):
+            if place.parent.name == "part-2" and place.name == "message.txt":
+                raise OSError(errno.ENOSPC, "No space left on device", file, None, place)
+            replace(file, place)
+
+        before = files_in(self.out)
+        with mock.patch.object(recipients.os, "replace", no_space):
+            code, out, err = self.run_here("split", self.out, "--max-bytes", 200)
+        self.assertEqual((code, out), (1, ""))
+        self.assertIn("No space left on device", err)
+        self.assertEqual(self.parts(), [])
+        self.assertEqual(files_in(self.out), before)
+
+
+class NoValueTest(CampaignTest):
+    def test_no_command_prints_a_value(self):
+        columns = ("--phone", "Teléfono móvil", "--column", "nombre", "--column", "importe (€)=importe",
+                   "--column", "vacía")
+        (self.out / "message.txt").write_text("Hola {{.Nombre}}", encoding="utf-8")
+        for name, content in {
+            "a.csv": delimited(";").encode("cp1252"),
+            "a.tsv": delimited("\t").encode("utf-16"),
+            "a.xlsx": workbook({"Hoja1": text_rows(HEADERS, *ROWS), "Bajas": ""}),
+        }.items():
+            with self.subTest(name):
+                out = self.build(name, content, *columns)
+                self.assertIn("3 accepted + 1 rejected", out)
+                self.assert_no_secret(out, (self.out / "rejected.csv").read_bytes().decode("utf-8"))
+                self.assertIn("quintanilla", (self.out / "recipients.csv").read_text(encoding="utf-8").lower())
+                code, out, err = self.run_script("split", self.out, "--max-bytes", 80)
+                self.assertEqual((code, err), (0, ""))
+                self.assertIn("part-2", out)
+                self.assert_no_secret(out)
+                for options in (["--phone", "nombre"], ["--phone", "nota"], [*columns, "--column", "nota"]):
+                    self.assert_no_secret(self.refuses_to_build(name, content, *options))
+                self.assert_no_secret(self.refuses("split", self.out, "--max-bytes", 40))
+
+    def test_no_command_prints_a_value_of_a_file_it_refuses(self):
+        for name, (file, content, _) in REFUSED.items():
+            with self.subTest(name):
+                self.assert_no_secret(self.refuses_to_build(file, content, "--phone", "telefono"))
 
 
 if __name__ == "__main__":

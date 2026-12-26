@@ -1,4 +1,4 @@
-"""Reads a customers' file (CSV, Excel or JSON) and says its shape: its columns and counts, never a value.
+"""Reads a customers' file (CSV, Excel or JSON), says its columns and counts, and makes a campaign's files from it.
 
 Claude runs this and reads what it prints, so a value of the file in the output, in an error or in a traceback would
 put a customer's data in a conversation. An error names a column, a row or a cell, and nothing else of the file.
@@ -10,15 +10,17 @@ import codecs
 import csv
 import io
 import json
+import os
 import posixpath
 import re
 import shlex
 import sys
+import tempfile
 import unicodedata
 import zipfile
 import zlib
 from collections import Counter
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta
 from decimal import ROUND_HALF_UP, Context, Decimal
 from functools import lru_cache
 from pathlib import Path
@@ -30,6 +32,8 @@ MAX_BYTES = 200_000_000
 # Cells in memory, rows by columns: 100,000 recipients with 200 columns. One value in the last column of a sheet makes
 # every row 16,384 cells long.
 MAX_CELLS = 20_000_000
+# What the API takes of a `recipients.csv` that goes in a request.
+MAX_REQUEST_BYTES = 204_800
 
 
 class SourceError(Exception):
@@ -831,7 +835,291 @@ def _date_text(moment: datetime, with_time: bool) -> str:
     return f"{moment:%d/%m/%Y %H:%M}" if with_time and (moment.hour or moment.minute) else f"{moment:%d/%m/%Y}"
 
 
-# --- Commands ---
+# --- The columns and the rows that are sent ---
+
+# A column with one of these names in a message is taken by the API for the phone.
+_PHONE_NAMES = ("Phone", "PhoneNumber")
+# `6,00E+08`: the digits that a spreadsheet leaves out are nowhere in the file.
+_ROUNDED = re.compile(r"\s*\+?[0-9]+(?:[.,][0-9]+)?E\+?[0-9]+\s*", re.IGNORECASE)
+# A zero, that a CSV cannot have, and half a character, that is what is left of an emoji when a text is cut.
+_NOT_TEXT = re.compile("[\0\ud800-\udfff]")
+
+
+class Column(NamedTuple):
+    """A column of `recipients.csv`."""
+
+    source: int  # its place in the table, from 0
+    name: str
+
+
+def _chosen_columns(headers: list[str], phone: str, options: Iterable[str]) -> list[Column]:
+    """The columns that were asked for, with the phone as the first one.
+
+    An option is a header, or a header, a `=` and another name for it. Each one needs a name that a message can use
+    and that no other has, or the message would have the value of another column.
+    """
+    phone = _one_line(phone)
+    columns = [Column(_find_column(headers, phone), "phone")]
+    names: dict[str, str] = {}
+    for option in options:
+        header = name = _one_line(option)
+        if header not in headers and "=" in header:
+            header, name = (part.strip() for part in header.rsplit("=", 1))
+        source = _find_column(headers, header)
+        used = template_name(name)
+        if used is None:
+            raise SourceError(
+                f'no message can use the name "{name}": give the column another, as with '
+                + _column_option(header, _suggested_name(name or header, source))
+            )
+        if used in _PHONE_NAMES:
+            raise SourceError(
+                f'the API can take the name "{name}" for the phone, which is "{phone}": leave the column out, or give '
+                f"it another name, as with {_column_option(header, 'NAME')}"
+            )
+        if used in names:
+            raise SourceError(
+                f'"{names[used]}" and "{name}" are the same name in a message, {{{{.{used}}}}}: give one of them '
+                f"another, as with {_column_option(header, 'NAME')}"
+            )
+        names[used] = name
+        columns.append(Column(source, name))
+    return columns
+
+
+def _find_column(headers: list[str], header: str) -> int:
+    times = headers.count(header) if header else 0
+    if not times:
+        raise SourceError(f'there is no column "{header}": the file has {_quoted(filter(None, headers))}')
+    if times > 1:
+        raise SourceError(_same_header_text(headers, header))
+    return headers.index(header)
+
+
+class Selection(NamedTuple):
+    """What is done with each row of a table: accepted, rejected or skipped. The numbers are the source's."""
+
+    accepted: list[tuple[int, list[str]]]  # the phone, and the value of each other column
+    rejected: list[tuple[int, str]]  # with the reason
+    skipped: list[int]
+
+
+def _select_rows(table: Table, columns: list[Column], skip_hidden: bool) -> Selection:
+    selection = Selection([], [], [])
+    for number, cells in table.rows:
+        phone, *values = (cells[column.source] for column in columns)
+        mobile = normalize_phone(phone)
+        if skip_hidden and number in table.hidden:
+            selection.skipped.append(number)
+        elif mobile:
+            # The API reads a line break of Windows as `\n`, and not every version of `csv` puts quotes around a `\r`.
+            values = [value.replace("\r\n", "\n").replace("\r", "\n") for value in values]
+            selection.accepted.append((number, [mobile, *values]))
+        else:
+            selection.rejected.append((number, _rejection(phone)))
+    odd = [number for number, values in selection.accepted if any(map(_NOT_TEXT.search, values))]
+    if odd:
+        raise SourceError(
+            f"{_rows_text(odd)} cannot be written, for a character that is not text: correct it in the file"
+        )
+    return selection
+
+
+def _rejection(phone: str) -> str:
+    if not phone.strip():
+        return "empty"
+    return "rounded_by_a_spreadsheet" if _ROUNDED.fullmatch(phone) else "not_a_spanish_mobile"
+
+
+def _rejected_lines(selection: Selection) -> list[str]:
+    """Each reason, with how many rows have it and which."""
+    rows: dict[str, list[int]] = {}
+    for number, reason in selection.rejected:
+        rows.setdefault(reason, []).append(number)
+    return [f"{reason}: {len(numbers)}, {_rows_text(numbers)}" for reason, numbers in sorted(rows.items())]
+
+
+def _accepted_phone_notes(selection: Selection) -> list[str]:
+    seen: set[str] = set()
+    repeated, round_ones = [], []
+    for number, (phone, *_) in selection.accepted:
+        if phone in seen:
+            repeated.append(number)
+        seen.add(phone)
+        # `6,12E+08` is a number again in a file that was saved after it: it is good, and maybe of someone else.
+        if phone.endswith("000000"):
+            round_ones.append(number)
+    notes = []
+    if repeated:
+        notes.append(
+            f"{len(repeated)} of the accepted rows {'has' if len(repeated) == 1 else 'have'} the phone of an earlier "
+            f"one, which gets a message for each: {_rows_text(repeated)}"
+        )
+    if round_ones:
+        notes.append(
+            f"{len(round_ones)} of the accepted phones may have been rounded by a spreadsheet, and be of someone else: "
+            f"look at {_rows_text(round_ones)}"
+        )
+    return notes
+
+
+def _describe_build(table: Table, columns: list[Column], selection: Selection) -> list[str]:
+    accepted, rejected, skipped = selection
+    taken = table._replace(
+        headers=[table.headers[column.source] for column in columns],
+        rows=accepted,
+        hidden=table.hidden.difference(skipped),
+        partial=frozenset(place for place, column in enumerate(columns) if column.source in table.partial),
+    )
+    lines = [
+        *_source_lines(table),
+        f"Rows: {len(accepted)} accepted + {len(rejected)} rejected + {len(skipped)} skipped = {len(table.rows)} in "
+        "the file, without the headers",
+        *_to_check([*_accepted_phone_notes(selection), *_value_notes(taken, 0)]),
+    ]
+    if rejected:
+        lines += ["", "Rejected:", *(f"- {line}" for line in _rejected_lines(selection))]
+    lines += ["", "Columns of recipients.csv:"]
+    for place, (column, header) in enumerate(zip(columns, taken.headers)):
+        line = f'- "{header}"' + (f' as "{column.name}"' if column.name != header else "")
+        line += f": {{{{.{template_name(column.name)}}}}}"
+        if place:
+            empty = [number for number, values in accepted if not values[place].strip()]
+            line += "; empty in "
+            line += f"{len(empty)} of the {len(accepted)} accepted rows: {_rows_text(empty)}" if empty else "none"
+        lines.append(line)
+    return lines
+
+
+# --- The folder of a campaign ---
+
+_RECIPIENTS, _REJECTED, _MESSAGE = "recipients.csv", "rejected.csv", "message.txt"
+_SENT = "sent.txt"  # the script that sends makes it before it starts
+
+
+def _csv_bytes(rows: Iterable[Iterable[object]]) -> bytes:
+    text = io.StringIO()
+    csv.writer(text, lineterminator="\n").writerows(rows)
+    return text.getvalue().encode("utf-8")
+
+
+def _need_folder(folder: Path) -> None:
+    """It is not made here: with an error in its path, the data would be where git does not leave it out."""
+    if not folder.is_dir():
+        raise SourceError(f'there is no folder "{_one_line(str(folder))}": make the one of a campaign with init')
+
+
+def _named_as_parts(folder: Path) -> list[Path]:
+    """What has the name of a part, whoever made it, and can be a file."""
+    return [folder / name for name in sorted(os.listdir(folder)) if name.startswith("part-")]
+
+
+def _refuse_a_sent_campaign(folder: Path) -> None:
+    """The list of a campaign that was sent is what says who has the message: another one cannot take its place."""
+    for place in (folder, *filter(Path.is_dir, _named_as_parts(folder))):
+        if _SENT in os.listdir(place):
+            raise SourceError(
+                f'"{_one_line(str(place))}" has a {_SENT}: it was sent, or somebody tried to, so its lists stay as '
+                "they are. Make another campaign with init"
+            )
+
+
+def _write_files(folder: Path, files: dict[str, bytes]) -> None:
+    """Write each file beside its place, and put them there, in order, only when all of them are whole."""
+    beside: list[tuple[str, Path]] = []
+    try:
+        for name, data in files.items():
+            descriptor, temporary = tempfile.mkstemp(prefix=f".{name}.", dir=folder)  # only its owner can read it
+            beside.append((temporary, folder / name))
+            with os.fdopen(descriptor, "wb") as file:
+                file.write(data)
+        while beside:
+            os.replace(*beside[0])
+            del beside[0]
+    finally:
+        for temporary, _ in beside:
+            os.unlink(temporary)
+
+
+def _earlier_parts(folder: Path) -> list[Path]:
+    """The folders that an earlier split made. With anything else in one of them, none can be removed."""
+    parts = _named_as_parts(folder)
+    for part in parts:
+        is_folder = part.is_dir() and not part.is_symlink()
+        made_here = is_folder and re.fullmatch("part-[1-9][0-9]*", part.name)
+        if not made_here or not {_RECIPIENTS, _MESSAGE}.issuperset(os.listdir(part)):
+            raise SourceError(
+                f'"{_one_line(str(part))}" is not as a split leaves it, so it is not removed: take it out of the '
+                "campaign's folder"
+            )
+    return parts
+
+
+def _remove_parts(parts: Iterable[Path]) -> None:
+    for part in parts:
+        for name in (_RECIPIENTS, _MESSAGE):
+            (part / name).unlink(missing_ok=True)
+        part.rmdir()
+
+
+def _write_parts(folder: Path, parts: list[bytes], message: bytes) -> None:
+    """A folder for each part, or none: with some of them missing, nobody would know who had no message."""
+    made: list[Path] = []
+    try:
+        for number, part in enumerate(parts, 1):
+            place = folder / f"part-{number}"
+            place.mkdir(mode=0o700)
+            made.append(place)
+            _write_files(place, {_MESSAGE: message, _RECIPIENTS: part})
+    except BaseException:
+        _remove_parts(made)
+        raise
+
+
+def _cut(data: bytes, max_bytes: int) -> tuple[list[bytes], list[int]]:
+    """The files that a `recipients.csv` is cut into, each with its header, and how many rows each one has."""
+    try:
+        rows = list(csv.reader(io.StringIO(data.decode("utf-8"), newline=""), strict=True))
+    except (UnicodeDecodeError, csv.Error):
+        rows = []
+    if len(rows) < 2 or rows[0][:1] != ["phone"] or any(len(row) != len(rows[0]) for row in rows):
+        raise SourceError(f"{_RECIPIENTS} is not as build writes it: run build again")
+    header, *lines = (_csv_bytes([row]) for row in rows)
+    parts: list[bytearray] = []
+    counts: list[int] = []
+    for number, line in enumerate(lines, 1):
+        if len(header) + len(line) > max_bytes:
+            raise SourceError(
+                f"row {number} of {_RECIPIENTS}, without counting the headers, does not fit in {max_bytes} bytes: "
+                "shorten its values in the source, or leave out the columns that the message does not use"
+            )
+        if not parts or len(parts[-1]) + len(line) > max_bytes:
+            parts.append(bytearray(header))
+            counts.append(0)
+        parts[-1] += line
+        counts[-1] += 1
+    return [bytes(part) for part in parts], counts
+
+
+def _make_root(root: Path) -> None:
+    """The folder of all the campaigns, which git leaves out whole. One with other things is not made into it."""
+    root.mkdir(mode=0o700, exist_ok=True)
+    ignore = root / ".gitignore"
+    if ignore.exists():
+        lines = _read_bytes(ignore).decode("utf-8", "replace").splitlines()
+        rules = {line.strip() for line in lines if line.strip() and not line.startswith("#")}
+        if "*" in rules and rules <= {"*", "!.gitignore"}:
+            return
+    elif not any(root.iterdir()):
+        _write_files(root, {ignore.name: b"*\n"})
+        return
+    raise SourceError(
+        f'"{_one_line(str(root))}" has other things, and git does not leave them out: give a folder only for campaigns '
+        "with --root, or put in this one a .gitignore with only a *"
+    )
+
+
+# --- What inspect says ---
 
 
 def _suggested_name(header: str, column: int) -> str:
@@ -855,22 +1143,12 @@ def _describe(table: Table) -> list[str]:
     phone = _phone_column(table.headers, candidates)
     free_names = _free_names(table.headers)
 
-    lines = []
-    if table.sheet is not None:
-        others = [name for name in table.sheets if name != table.sheet]
-        lines.append(f'Sheet: "{table.sheet}"' + (f" (the others: {_quoted(others)})" if others else ""))
-    if table.encoding:
-        lines.append(f"Encoding: {table.encoding}")
-    lines.append(f"Rows: {len(table.rows)}, without the headers")
-
-    notes = [
+    lines = [*_source_lines(table), f"Rows: {len(table.rows)}, without the headers"]
+    lines += _to_check([
         *_phone_notes(table.headers, mobiles, candidates, phone),
         *_value_notes(table, phone),
         *_header_notes(table.headers, values, free_names),
-    ]
-    if notes:
-        lines += ["", "To check first:", *(f"- {note}" for note in notes)]
-
+    ])
     lines += ["", "Columns:"]
     for column, header in enumerate(table.headers):
         filled = len(values[column])
@@ -885,6 +1163,21 @@ def _describe(table: Table) -> list[str]:
     return lines
 
 
+def _source_lines(table: Table) -> list[str]:
+    """Which sheet was read and in which encoding: nobody may have said them."""
+    lines = []
+    if table.sheet is not None:
+        others = [name for name in table.sheets if name != table.sheet]
+        lines.append(f'Sheet: "{table.sheet}"' + (f" (the others: {_quoted(others)})" if others else ""))
+    if table.encoding:
+        lines.append(f"Encoding: {table.encoding}")
+    return lines
+
+
+def _to_check(notes: list[str]) -> list[str]:
+    return ["", "To check first:", *(f"- {note}" for note in notes)] if notes else []
+
+
 # At the start of a word, so that `automóvil` is not one, and the short ones whole: `cel` is not `celda`.
 _PHONE_WORD = re.compile(
     r"(?<![a-z])(?:telefono|movil|(?:tele|cell)?phone|mobile|celular|whats ?app"
@@ -892,10 +1185,12 @@ _PHONE_WORD = re.compile(
 )
 
 
+def _without_accents(text: str) -> str:
+    return "".join(char for char in unicodedata.normalize("NFD", text) if not unicodedata.combining(char))
+
+
 def _names_a_phone(header: str) -> bool:
-    letters = unicodedata.normalize("NFD", header)
-    plain = "".join(char for char in letters if not unicodedata.combining(char))
-    words = re.sub(r"(?<=[a-z])(?=[A-Z])", " ", plain)  # TelefonoMovil
+    words = re.sub(r"(?<=[a-z])(?=[A-Z])", " ", _without_accents(header))  # TelefonoMovil
     return _PHONE_WORD.search(words.lower()) is not None
 
 
@@ -967,7 +1262,8 @@ def _value_notes(table: Table, phone: int | None) -> list[str]:
     if table.hidden:
         notes.append(
             f"{len(table.hidden)} of the rows {'is' if len(table.hidden) == 1 else 'are'} hidden in the sheet, by a "
-            "filter or by hand, and read too: the person has to say if they are for the campaign"
+            "filter or by hand, and read too: the person has to say if they are for the campaign, and build "
+            "--skip-hidden leaves them out"
         )
     garbled = [
         (number, column)
@@ -994,10 +1290,10 @@ def _header_notes(headers: list[str], values: list[list[str]], free_names: dict[
         f"column {column + 1} has values and no header: give it one in the file to use it"
         for column, header in enumerate(headers) if not header and values[column]
     ]
-    for header, times in Counter(header for header in headers if header).items():
-        if times > 1:
-            columns = _listed(column for column, other in enumerate(headers, 1) if other == header)
-            notes.append(f'"{header}" is the header of columns {columns}: give each one its own in the file')
+    notes += [
+        _same_header_text(headers, header)
+        for header, times in Counter(header for header in headers if header).items() if times > 1
+    ]
     for column, free_name in free_names.items():
         name = template_name(headers[column])
         if name:
@@ -1006,6 +1302,11 @@ def _header_notes(headers: list[str], values: list[list[str]], free_names: dict[
                 f"its own with {_column_option(headers[column], free_name)}"
             )
     return notes
+
+
+def _same_header_text(headers: list[str], header: str) -> str:
+    columns = _listed(column for column, other in enumerate(headers, 1) if other == header)
+    return f'"{header}" is the header of columns {columns}: give each one its own in the file'
 
 
 def _free_names(headers: list[str]) -> dict[int, str]:
@@ -1044,6 +1345,128 @@ def _describe_header(header: str, column: int, free_names: dict[int, str]) -> st
     return f'"{header}": no message can use this name, so give it another with {option}'
 
 
+# --- Commands ---
+
+
+def _run_init(args: argparse.Namespace) -> list[str]:
+    name = "-".join(re.findall("[a-z0-9]+", _without_accents(args.name).lower()))
+    if not name:
+        raise SourceError("the name of a campaign needs letters or digits, as in rebajas-enero")
+    _make_root(args.root)
+    folder = args.root / f"{date.today():%Y-%m-%d}-{name}"
+    try:
+        folder.mkdir(mode=0o700)
+    except FileExistsError:
+        raise SourceError(
+            f'there is a campaign "{_one_line(str(folder))}" already: go on in its folder, or choose another name'
+        ) from None
+    return [folder.as_posix()]
+
+
+def _run_inspect(args: argparse.Namespace) -> list[str]:
+    return [f"File: {_one_line(args.file.name)}", *_describe(read_table(args.file, args.sheet))]
+
+
+def _run_build(args: argparse.Namespace) -> list[str]:
+    _need_folder(args.out)
+    table = read_table(args.file, args.sheet)
+    for name in (_RECIPIENTS, _REJECTED):
+        if (args.out / name).exists() and args.file.samefile(args.out / name):
+            raise SourceError(f"the file is the {name} that would be written: give it another name")
+    columns = _chosen_columns(table.headers, args.phone, args.column)
+    selection = _select_rows(table, columns, args.skip_hidden)
+    if not selection.accepted:
+        raise SourceError(
+            f'no row is accepted, so nothing is written. With "{table.headers[columns[0].source]}" as the phone, '
+            f"{len(selection.rejected)} rejected and {len(selection.skipped)} skipped. "
+            + "; ".join(_rejected_lines(selection))
+        )
+
+    _refuse_a_sent_campaign(args.out)
+    _write_files(args.out, {
+        # The list goes last: with an error before it, there is still the earlier one, whole.
+        _REJECTED: _csv_bytes([("row", "reason"), *selection.rejected]),
+        _RECIPIENTS: _csv_bytes([[column.name for column in columns], *(values for _, values in selection.accepted)]),
+    })
+    lines = [f"File: {_one_line(args.file.name)}", *_describe_build(table, columns, selection)]
+    if any(map(Path.is_dir, _named_as_parts(args.out))):
+        lines += ["", "The part-* folders are of an earlier list: run split again, which removes them, before a send"]
+    return lines
+
+
+def _run_split(args: argparse.Namespace) -> list[str]:
+    _need_folder(args.folder)
+    _refuse_a_sent_campaign(args.folder)
+    earlier = _earlier_parts(args.folder)
+    data = _read_bytes(args.folder / _RECIPIENTS)
+    fits = len(data) <= args.max_bytes
+    if not fits:
+        parts, counts = _cut(data, args.max_bytes)
+        message = _read_bytes(args.folder / _MESSAGE)
+
+    # Until here nothing has changed, so that an error leaves the parts that there were.
+    _remove_parts(earlier)
+    lines = [f"Removed: {len(earlier)} folder{'s' * (len(earlier) > 1)} of an earlier split"] if earlier else []
+    if fits:
+        return [*lines, f"{_RECIPIENTS} has {len(data)} bytes and fits in {args.max_bytes}: nothing to split"]
+    _write_parts(args.folder, parts, message)
+    return [
+        *lines,
+        f"{_RECIPIENTS} has {len(data)} bytes, over {args.max_bytes}. Its parts, each with its headers and a copy of "
+        f"{_MESSAGE}:",
+        *(
+            f"- part-{number}: {count} row{'s' * (count > 1)}, {len(part)} bytes"
+            for number, (part, count) in enumerate(zip(parts, counts), 1)
+        ),
+        f"Rows: {' + '.join(map(str, counts))} = {sum(counts)} in {_RECIPIENTS}",
+        f"With another list or another {_MESSAGE}, run split again",
+    ]
+
+
+def _parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="recipients.py", description="Reads a customers' file, and makes a campaign's, without showing its data."
+    )
+    commands = parser.add_subparsers(dest="command", required=True)
+
+    init = commands.add_parser("init", help="make the folder of a new campaign, that git leaves out, and say its path")
+    init.add_argument("name", metavar="NAME", help="the name of the campaign")
+    init.add_argument(
+        "--root", metavar="DIR", type=Path, default=Path("toque-campaigns"),
+        help="the folder of all the campaigns (by default, %(default)s)",
+    )
+    init.set_defaults(run=_run_init)
+
+    inspect = commands.add_parser("inspect", help="say the columns of a file, and no value of it")
+    _add_source(inspect)
+    inspect.set_defaults(run=_run_inspect)
+
+    build = commands.add_parser("build", help="write the recipients.csv of a campaign, and its rejected.csv")
+    _add_source(build)
+    build.add_argument("--phone", metavar="COLUMN", required=True, help="the column of the phones")
+    build.add_argument(
+        "--column", metavar="COLUMN[=NAME]", action="append", default=[],
+        help="a column that the message uses, and another name for it; once for each",
+    )
+    build.add_argument("--out", metavar="DIR", type=Path, required=True, help="the folder of the campaign")
+    build.add_argument("--skip-hidden", action="store_true", help="leave out the rows that the sheet hides")
+    build.set_defaults(run=_run_build)
+
+    split = commands.add_parser("split", help="cut a recipients.csv that is too large, into part-1, part-2...")
+    split.add_argument("folder", metavar="DIR", type=Path, help="the folder of the campaign")
+    split.add_argument(
+        "--max-bytes", metavar="N", type=int, default=MAX_REQUEST_BYTES,
+        help="the most that a part can have (by default, %(default)s)",
+    )
+    split.set_defaults(run=_run_split)
+    return parser
+
+
+def _add_source(command: argparse.ArgumentParser) -> None:
+    command.add_argument("file", metavar="FILE", type=Path, help="a CSV, .xlsx or JSON file")
+    command.add_argument("--sheet", metavar="NAME", help="the sheet of the workbook, when it is not the first")
+
+
 def _own_line(error: Exception) -> int:
     """The last line of this file that an error went through."""
     line, trace = 0, error.__traceback__
@@ -1055,18 +1478,20 @@ def _own_line(error: Exception) -> int:
 
 
 def main(argv: list[str]) -> int:
-    parser = argparse.ArgumentParser(
-        prog="recipients.py", description="Reads a customers' file without showing its data."
-    )
-    commands = parser.add_subparsers(dest="command", required=True)
-    inspect = commands.add_parser("inspect", help="say the columns of a file, and no value of it")
-    inspect.add_argument("file", metavar="FILE", type=Path, help="a CSV, .xlsx or JSON file")
-    inspect.add_argument("--sheet", metavar="NAME", help="the sheet of the workbook, when it is not the first")
-    args = parser.parse_args(argv)
+    args = _parser().parse_args(argv)
     try:
-        lines = [f"File: {_one_line(args.file.name)}", *_describe(read_table(args.file, args.sheet))]
+        lines = args.run(args)
     except SourceError as error:
         print(f"error: {error}", file=sys.stderr)
+        return 1
+    except OSError as error:  # a customers' file has its own errors, in _read_bytes
+        path = error.filename2 or error.filename
+        name = f'"{_one_line(str(path))}"' if path else "a file of the campaign"
+        print(
+            f"error: {name} cannot be used ({error.strerror}): check the folder, its permissions and its space, and "
+            "close its files in other programs",
+            file=sys.stderr,
+        )
         return 1
     except Exception as error:  # its text and its traceback may have a customer's data
         print(f"error: recipients.py has a bug: {type(error).__name__} at its line {_own_line(error)}", file=sys.stderr)
