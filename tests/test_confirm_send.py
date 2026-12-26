@@ -44,6 +44,7 @@ ASKS = [
     "toque\tsms\tsend -t a -d b",
     "python3 - <<'E'\nrun(['toque', 'sms', '-k', key,\n     'send', '-t', 'a'])\nE",
     # `toque sms` in one place and its subcommand in another.
+    "python3 - <<'E'\nfor step in ('check', 'send'):\n    run(['toque', 'sms', step, '-t', 'a'])\nE",
     'T="toque sms"; $T send -t a -d b',
     'CMD="toque sms"; $CMD single --to 600000001 -m hi',
     'CMD=(toque sms); "${CMD[@]}" send -t a -d b',
