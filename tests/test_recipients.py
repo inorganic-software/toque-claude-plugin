@@ -30,18 +30,19 @@ OFFICE_NS = "http://schemas.openxmlformats.org/officeDocument/2006/relationships
 PACKAGE_NS = "http://schemas.openxmlformats.org/package/2006/relationships"
 
 # The number formats of the cells: `s="1"` in a cell is the second one.
-GENERAL, DATE, DATE_TIME, TIME, MONEY, HOURS = range(6)
-STYLES = f"""<styleSheet xmlns="{MAIN_NS}">
-<numFmts>
-  <numFmt numFmtId="164" formatCode="dd\\/mm\\/yyyy\\ hh:mm;@"/>
-  <numFmt numFmtId="165" formatCode="#,##0.00\\ &quot;de saldo&quot;;[Red]\\-#,##0.00"/>
-  <numFmt numFmtId="166" formatCode="[h]:mm"/>
-</numFmts>
-<cellStyleXfs><xf numFmtId="22"/></cellStyleXfs>
-<cellXfs>
-  <xf numFmtId="0"/><xf numFmtId="14"/><xf numFmtId="164"/><xf numFmtId="20"/><xf numFmtId="165"/><xf numFmtId="166"/>
-</cellXfs>
-</styleSheet>"""
+GENERAL, DATE, DATE_TIME, TIME, MONEY, HOURS, PERCENT, OTHER = range(8)
+MONEY_CODE = r'#,##0.00\ "de saldo";[Red]\-#,##0.00\ "de saldo"'
+
+
+def styles(other):
+    """The styles of a workbook. `other` is the code of the last format."""
+    codes = [r"dd\/mm\/yyyy\ hh:mm;@", MONEY_CODE, "[h]:mm", other]
+    formats = "".join(f'<numFmt numFmtId="{n}" formatCode={quoteattr(code)}/>' for n, code in enumerate(codes, 164))
+    cells = "".join(f'<xf numFmtId="{n}"/>' for n in (0, 14, 164, 20, 165, 166, 9, 167))
+    return (
+        f'<styleSheet xmlns="{MAIN_NS}"><numFmts>{formats}</numFmts>'
+        f'<cellStyleXfs><xf numFmtId="22"/></cellStyleXfs><cellXfs>{cells}</cellXfs></styleSheet>'
+    )
 
 
 def rels(*targets):
@@ -52,7 +53,7 @@ def rels(*targets):
     return f'<Relationships xmlns="{PACKAGE_NS}">{items}</Relationships>'
 
 
-def workbook(sheets, shared="", date1904=False, hidden=(), charts=()):
+def workbook(sheets, shared="", date1904=False, hidden=(), charts=(), number_format="General"):
     """The bytes of an .xlsx. `sheets` has the rows of each sheet, as XML, and `shared` the shared strings.
 
     `hidden` and `charts` name the sheets that are not seen and the ones that are a chart.
@@ -76,7 +77,7 @@ def workbook(sheets, shared="", date1904=False, hidden=(), charts=()):
             ("rId99", "styles", "styles.xml"),
         ),
         "xl/sharedStrings.xml": f'<sst xmlns="{MAIN_NS}">{shared}</sst>',
-        "xl/styles.xml": STYLES,
+        "xl/styles.xml": styles(number_format),
     }
     for n, rows in enumerate(sheets.values(), 1):
         parts[f"xl/worksheets/sheet{n}.xml"] = (
@@ -226,8 +227,8 @@ class WorkbookTest(RecipientsTest):
         cases = [
             ("a number stored with an exponent", '<c r="A2"><v>6.00000001E8</v></c>', "600000001"),
             ("a number with .0", '<c r="A2"><v>600000001.0</v></c>', "600000001"),
-            ("a number with decimals", f'<c r="A2" s="{MONEY}"><v>12.5</v></c>', "12.5"),
-            ("1.1 as a spreadsheet stores it", '<c r="A2"><v>1.1000000000000001</v></c>', "1.1"),
+            ("a number with decimals", '<c r="A2"><v>12.5</v></c>', "12,5"),
+            ("1.1 as a spreadsheet stores it", '<c r="A2"><v>1.1000000000000001</v></c>', "1,1"),
             ("a yes", '<c r="A2" t="b"><v>1</v></c>', "TRUE"),
             ("a no", '<c r="A2" t="b"><v>0</v></c>', "FALSE"),
             ("a formula", '<c r="A2" t="str"><f>B2&amp;C2</f><v>Ana</v></c>', "Ana"),
@@ -235,6 +236,10 @@ class WorkbookTest(RecipientsTest):
             ("midnight is not a time", f'<c r="A2" s="{DATE_TIME}"><v>46402</v></c>', "15/01/2027"),
             ("a time a moment short", f'<c r="A2" s="{DATE_TIME}"><v>46402.00347222222</v></c>', "15/01/2027 00:05"),
             ("a time that the format hides", f'<c r="A2" s="{DATE}"><v>46402.5</v></c>', "15/01/2027"),
+            ("a date that is not there", f'<c r="A2" s="{DATE}"><v>0</v></c>', ""),
+            ("a date and time that is not there", f'<c r="A2" s="{DATE_TIME}"><v>0</v></c>', ""),
+            ("the time of midnight", f'<c r="A2" s="{TIME}"><v>0</v></c>', "00:00"),
+            ("no hours", f'<c r="A2" s="{HOURS}"><v>0</v></c>', "00:00"),
             ("a time alone", f'<c r="A2" s="{TIME}"><v>0.39583333333333331</v></c>', "09:30"),
             ("a time with the format of a date", f'<c r="A2" s="{DATE_TIME}"><v>0.39583333333333331</v></c>', "09:30"),
             ("the time of a date", f'<c r="A2" s="{TIME}"><v>46402.395833333336</v></c>', "09:30"),
@@ -248,6 +253,85 @@ class WorkbookTest(RecipientsTest):
             with self.subTest(name):
                 # A second value, so that no case is an empty row.
                 self.assertEqual(self.cells(cell + '<c r="H2"><v>1</v></c>')[0], expected)
+
+    def number(self, stored, code):
+        """A number with this format, and whether the sheet shows more than what is read."""
+        rows = text_rows(["telefono", "importe"]) + (
+            f'<row r="2"><c r="A2"><v>1</v></c><c r="B2" s="{OTHER}"><v>{stored}</v></c></row>'
+        )
+        table = self.read("a.xlsx", workbook({"Hoja1": rows}, number_format=code))
+        return table.rows[0][1][1], table.partial == {1}
+
+    def test_a_number_is_read_as_the_sheet_shows_it(self):
+        accounting = r'_-* #,##0.00\ "€"_-;\-* #,##0.00\ "€"_-;_-* "-"??\ "€"_-;_-@_-'
+        cases = [
+            # stored, format, what is read, whether the sheet shows more
+            ("8001", "00000", "08001", False),
+            ("0.25", "0%", "25%", False),
+            ("0.12345", "0.0%", "12,3%", False),
+            ("40.329299999999996", '#,##0.00 "€"', "40,33", True),
+            ("40.329299999999996", "#,##0.00", "40,33", False),
+            ("0.30000000000000004", "General", "0,3", False),
+            ("1234.5", "General", "1234,5", False),
+            ("1234567", "General", "1234567", False),
+            ("1234.5", "#,##0.00", "1.234,50", False),
+            ("1234567.891", "#,##0", "1.234.568", False),
+            ("12", "0.00", "12,00", False),
+            ("12.5", "0.0#", "12,5", False),
+            ("12", "0.##", "12", False),
+            ("2.675", "0.00", "2,68", False),
+            ("0.5", "0", "1", False),
+            ("-12.5", "0.00", "-12,50", False),
+            ("-0.001", "0.00", "0,00", False),
+            ("-12.5", r"#,##0.00;[Red]\-#,##0.00", "-12,50", False),
+            ("-12.5", "#,##0.00;[Red]#,##0.00", "-12,50", True),
+            ("-12.5", "#,##0.00_);(#,##0.00)", "-12,50", True),
+            ("1234.5", accounting, "1.234,50", True),
+            ("-1234.5", accounting, "-1.234,50", True),
+            ("0", accounting, "0,00", True),
+            ("1234.5", "#,##0.00 [$€-C0A]", "1.234,50", True),
+            ("1234.5", "[$-C0A]#,##0.00", "1.234,50", False),
+            ("3", '0" uds"', "3", True),
+            ("3", 'General" uds"', "3", True),
+            ("1500000", '0.0,,"M"', "1,5", True),
+            ("0.5", "# ?/?", "0,5", True),
+            ("1234567", "0.00E+00", "1234567", True),
+            ("5551234", "[<=9999999]###-####;(###) ###-####", "5551234", True),
+            ("5551234", "[<1000]0;0.00", "5551234", True),
+            ("12345", r"00\-000", "12345", True),
+            ("12345", r"#\ ##0", "12345", True),
+            ("1", '"si";"si";"no"', "1", True),
+            ("0", "#", "0", True),
+            ("3", "@", "3", False),
+            ("12345678901234567", "0", "12345678901234600", False),
+            ("1E-7", "General", "0,0000001", False),
+            ("600000001", "#,##0", "600000001", False),
+            ("600000001", "0.00E+00", "600000001", False),
+            ("600000001", r"000\ 000\ 000", "600000001", False),
+            ("34600000001", "0.00", "34600000001", False),
+        ]
+        for stored, code, shown, more in cases:
+            with self.subTest(f"{stored} as {code}"):
+                self.assertEqual(self.number(stored, code), (shown, more))
+
+    def test_a_format_that_excel_does_not_write_down(self):
+        self.assertEqual(self.cells(f'<c r="A2" s="{PERCENT}"><v>0.25</v></c>')[0], "25%")
+
+    def test_a_text_with_more_in_its_format(self):
+        for code, more in (
+            ('"Sr. "@', True), ("0;-0;0;", True), ("@", False), ("0.00;-0.00;0;_-@_-", False), ("0.00", False)
+        ):
+            with self.subTest(code):
+                rows = text_rows(["telefono", "nombre"]) + (
+                    f'<row r="2"><c r="B2" s="{OTHER}" t="inlineStr"><is><t>Eva</t></is></c></row>'
+                )
+                table = self.read("a.xlsx", workbook({"Hoja1": rows}, number_format=code))
+                self.assertEqual((table.rows, table.partial), ([(2, ["", "Eva"])], {1} if more else frozenset()))
+
+    def test_the_format_of_a_header_says_nothing_of_its_column(self):
+        rows = f'<row r="1"><c r="A1" s="{OTHER}"><v>2024</v></c></row><row r="2"><c r="A2"><v>3</v></c></row>'
+        table = self.read("a.xlsx", workbook({"Hoja1": rows}, number_format='"Ventas "0'))
+        self.assertEqual((table.headers, table.partial), (["2024"], frozenset()))
 
     def test_a_formula_that_gives_nothing_is_a_value(self):
         self.assertEqual(self.cells('<c r="A2" t="str"><f>""</f><v></v></c><c r="B2"><v>1</v></c>')[:2], ["", "1"])
@@ -339,6 +423,11 @@ REFUSED = {
     "a date without an end": (
         "a.xlsx",
         workbook({"Hoja1": text_rows(["telefono"]) + '<row r="2"><c r="A2" s="1"><v>1e999</v></c></row>'}),
+        "Excel",
+    ),
+    "a number without an end": (
+        "a.xlsx",
+        workbook({"Hoja1": text_rows(["telefono"]) + '<row r="2"><c r="A2"><v>1e999</v></c></row>'}),
         "Excel",
     ),
     "a text that is not there": (
@@ -462,6 +551,11 @@ class JsonTest(RecipientsTest):
             self.assertIn('"direccion"', message)
             self.assertNotIn("Vía", message)
 
+    def test_a_number_of_json_is_as_it_is_written(self):
+        content = '[{"a": 12.50, "b": 0.30000000000000004, "c": 6.0E8, "d": 12345678901234567890, "e": 3.0}]'
+        values = ["12.50", "0.3", "600000000", "12345678901234567890", "3"]
+        self.assertEqual(self.read("a.json", content).rows, [(1, values)])
+
     def test_a_csv_with_brackets_in_its_header_is_no_json(self):
         self.assertEqual(self.read("a.csv", "[telefono],[nombre]\n600000001,Ana\n").headers, ["[telefono]", "[nombre]"])
 
@@ -469,9 +563,9 @@ class JsonTest(RecipientsTest):
 class HeadersTest(RecipientsTest):
     def test_a_header_that_is_a_value_is_refused(self):
         for value in (
-            "15/01/1980", "15-1-80", "1980-01-15", "1980-01-15T09:30:00", "15/01/1980 9:30", "15.01.1980", "15-ene-1980",
-            "15 de enero de 1980", "8264,19", "8.264,19", "8264.19", "8264 €", "12 euros", "€ 12", "25 %", "123456",
-            "91000000", "91 000 00", "910000001", "12345678Z", "X1234567L", "zulema@example.com", "6,00E+08",
+            "15/01/1980", "15-1-80", "1980-01-15", "1980-01-15T09:30:00", "15/01/1980 9:30", "15.01.1980",
+            "15-ene-1980", "15 de enero de 1980", "8264,19", "8.264,19", "8264.19", "8264 €", "12 euros", "€ 12", "25 %",
+            "123456", "91000000", "91 000 00", "910000001", "12345678Z", "X1234567L", "zulema@example.com", "6,00E+08",
         ):
             with self.subTest(value):
                 message = self.refused("a.csv", f'nombre;"{value}"\nEva;x\n')
@@ -480,8 +574,8 @@ class HeadersTest(RecipientsTest):
 
     def test_a_header_with_numbers_is_not_a_value(self):
         for header in (
-            "2024", "28013", "1", "curso 2024-2025", "2024-2025", "2024/25", "01/2027", "enero 2027", "ventas 15/01/2027",
-            "saldo a 15 de enero", "importe (€)", "%", "zona 12", "movil 2",
+            "2024", "28013", "1", "curso 2024-2025", "2024-2025", "2024/25", "01/2027", "enero 2027",
+            "ventas 15/01/2027", "saldo a 15 de enero", "importe (€)", "%", "zona 12", "movil 2",
         ):
             with self.subTest(header):
                 self.assertEqual(self.read("a.csv", f'nombre;"{header}"\nEva;x\n').headers, ["nombre", header])
@@ -684,12 +778,22 @@ class InspectTest(RecipientsTest):
 
     def test_the_phone_is_the_column_with_most_mobiles_among_its_values(self):
         landlines = [["91000000" + str(n), ""] for n in range(8)]
-        mobiles = [["600000001", "600000001"], ["600000002", "600000002"], ["600000003", "600000003"], ["600000004", ""]]
+        mobiles = [[f"60000000{n}", f"60000000{n}"] for n in (1, 2, 3)] + [["600000004", ""]]
         out, marked = self.phones(["Teléfono", "Móvil"], *landlines, *mobiles)
         self.assertEqual(marked, "Móvil")
         # The other one is named as a phone too, so the person has to know what is in it.
         self.assertIn("4 of its 12 values are Spanish mobiles", self.line(out, "Teléfono"))
         self.assertIn('"Teléfono"', self.notes(out))
+
+    def test_inspect_says_where_the_sheet_shows_more(self):
+        rows = text_rows(["telefono", "saldo", "zona"]) + (
+            f'<row r="2"><c r="A2"><v>600000001</v></c><c r="B2" s="{MONEY}"><v>8264.19</v></c></row>'
+            '<row r="3"><c r="A3"><v>600000002</v></c><c r="C3"><v>3</v></c></row>'
+        )
+        _, out, _ = self.inspect(self.write("a.xlsx", workbook({"Hoja1": rows})))
+        self.assertIn('the sheet shows more than the value in "saldo"', self.notes(out))
+        self.assert_no_secret(out)
+        self.assertNotIn("8.264", out)
 
     def test_two_columns_named_as_a_phone_need_an_answer(self):
         rows = [["600000001", "600000009"], ["", "600000009"], ["600000003", "600000009"]]

@@ -19,7 +19,8 @@ import zipfile
 import zlib
 from collections import Counter
 from datetime import datetime, timedelta
-from decimal import Decimal
+from decimal import ROUND_HALF_UP, Context, Decimal
+from functools import lru_cache
 from pathlib import Path
 from typing import Iterable, Iterator, NamedTuple
 from xml.etree import ElementTree
@@ -39,6 +40,7 @@ class Table(NamedTuple):
     rows: list[tuple[int, list[str]]]  # the row's number in the source, and a value for each header
     sheet: str | None
     sheets: list[str]
+    partial: frozenset[int] = frozenset()  # the columns, from 0, where the sheet shows more than the value
 
 
 def read_table(path: Path, sheet: str | None = None) -> Table:
@@ -181,8 +183,8 @@ def _table(
     used = sum(bool(header) or any(cells[column].strip() for _, cells in rows) for column, header in enumerate(headers))
     if used > 1 and named * 2 < used:
         raise SourceError(
-            f"the first row looks like a title: it has a value in {named} of the {used} columns. Leave the names of the "
-            "columns in the first row, and nothing above them"
+            f"the first row looks like a title: it has a value in {named} of the {used} columns. Leave the names of "
+            "the columns in the first row, and nothing above them"
         )
     for column, header in enumerate(headers):
         # A first row with a phone that is missing or wrong is a customer too.
@@ -297,8 +299,8 @@ _JSON_LINES = (".jsonl", ".ndjson")
 def _number_text(stored: str) -> str:
     """A number as it is stored, without a trailing `.0` nor an exponent."""
     if not re.fullmatch(r"-?[0-9]+|-?[0-9.]{1,16}", stored):
-        # A spreadsheet stores 1.1 as 1.1000000000000001: `repr` gives the short form of the same number.
-        stored = format(Decimal(repr(float(stored))), "f")
+        # Many programs write 0.3 as 0.30000000000000004: 15 digits are the ones that count.
+        stored = format(Decimal(f"{float(stored):.15g}"), "f")
     return re.sub(r"\.0+$", "", stored)
 
 
@@ -359,8 +361,8 @@ def _read_json(text: str, suffix: str) -> tuple[list[str], list[tuple[int, list[
     # The keys of these are printed as the names of the columns, and here they may be the names of the customers.
     if len(objects) == 1 and _count_mobiles([value for value in objects[0].values() if isinstance(value, str)]) > 1:
         raise SourceError(
-            "the JSON has one object, with mobiles in more than one key: it needs an object for each customer, with the "
-            "names of the columns as keys"
+            "the JSON has one object, with mobiles in more than one key: it needs an object for each customer, with "
+            "the names of the columns as keys"
         )
     uses = Counter(key for item in objects for key in item)
     if len(objects) > 1 and uses and max(uses.values()) == 1:
@@ -383,8 +385,18 @@ def _read_json(text: str, suffix: str) -> tuple[list[str], list[tuple[int, list[
 
 # --- Excel: a zip of XML files ---
 
-# Its formats by number, when the styles do not say them: dates, times and hours.
+# Its formats by number, when the styles do not say them, in the form that a Spanish Excel gives them.
 _BUILT_IN_FORMATS = {
+    "1": "0",
+    "2": "0.00",
+    **dict.fromkeys(("3", "37", "38", "41"), "#,##0"),
+    **dict.fromkeys(("4", "39", "40", "43"), "#,##0.00"),
+    **dict.fromkeys(("5", "6", "42"), '#,##0 "€"'),
+    **dict.fromkeys(("7", "8", "44"), '#,##0.00 "€"'),
+    "9": "0%",
+    "10": "0.00%",
+    **dict.fromkeys(("11", "48"), "0.00E+00"),
+    **dict.fromkeys(("12", "13"), "# ?/?"),
     **dict.fromkeys(("14", "15", "16", "17"), "d"),
     **dict.fromkeys(("18", "19", "20", "21", "45", "47"), "h"),
     "22": "d h",
@@ -474,8 +486,10 @@ def _table_of_sheet(book: _Workbook, wanted: str | None) -> Table:
     if "sharedStrings" in parts:
         shared = [_rich_text(item) for item in book.elements(parts["sharedStrings"], "si")]
     formats = _cell_formats(book.root(parts["styles"])) if "styles" in parts else []
-    rows = _sheet_rows(book.elements(sheets[name], "row"), shared, formats, epoch)
-    return _table(*_split_header(rows), sheet=name, sheets=sheets)
+    cells = _Cells(shared, formats, epoch)
+    table = _table(*_split_header(cells.rows(book.elements(sheets[name], "row"))), sheet=name, sheets=sheets)
+    first = table.rows[0][0]
+    return table._replace(partial=frozenset(column for column, last in cells.partial.items() if last >= first))
 
 
 def _cell_formats(styles: ElementTree.Element) -> list[str]:
@@ -487,32 +501,65 @@ def _cell_formats(styles: ElementTree.Element) -> list[str]:
             codes.update((item.get("numFmtId", ""), item.get("formatCode", "")) for item in group)
         elif _tag(group) == "cellXfs":
             formats = [item.get("numFmtId", "") for item in group]
-    return [codes.get(number, "") for number in formats]
+    return [codes.get(number, "General") for number in formats]
 
 
-def _sheet_rows(
-    elements: Iterable[ElementTree.Element], shared: list[str], formats: list[str], epoch: datetime
-) -> Iterator[tuple[int, list[str]]]:
-    # A cell or a row may not say where it is: then it is after the one before.
-    number = 0
-    for row in elements:
-        number = int(row.get("r", number + 1))
-        cells: list[str] = []
-        column = -1
-        for cell in row:
-            if _tag(cell) != "c":
-                continue
-            column = _column_index(cell.get("r")) if cell.get("r") else column + 1
-            value = _cell_text(cell, shared, formats, epoch)
-            if value is None:
+class _Cells:
+    """Reads the cells of a sheet as the sheet shows them to a Spanish reader."""
+
+    def __init__(self, shared: list[str], formats: list[str], epoch: datetime) -> None:
+        self._shared = shared
+        self._formats = formats
+        self._epoch = epoch
+        self.partial: dict[int, int] = {}  # a column where the sheet shows more than the value, and its last such row
+
+    def rows(self, elements: Iterable[ElementTree.Element]) -> Iterator[tuple[int, list[str]]]:
+        # A cell or a row may not say where it is: then it is after the one before.
+        number = 0
+        for row in elements:
+            number = int(row.get("r", number + 1))
+            cells: list[str] = []
+            column = -1
+            for cell in row:
+                if _tag(cell) != "c":
+                    continue
+                column = _column_index(cell.get("r")) if cell.get("r") else column + 1
+                value, more = self._read(cell, f"{_column_letters(column)}{number}")
+                if value:
+                    cells += [""] * (column + 1 - len(cells))
+                    cells[column] = value
+                    if more:
+                        self.partial[column] = number
+            yield number, cells
+
+    def _read(self, cell: ElementTree.Element, place: str) -> tuple[str, bool]:
+        """The value of a cell, and whether the sheet shows more than it."""
+        children = {_tag(child): child for child in cell}
+        type_ = cell.get("t", "n")
+        code = self._formats[int(cell.get("s", 0))] if self._formats else "General"
+        if type_ == "inlineStr":
+            return _rich_text(children["is"]) if "is" in children else "", _adds_to_text(code)
+        stored = (children["v"].text or "") if "v" in children else ""
+        if not stored:
+            # A formula that gives an empty text has the type of a text and a value with nothing in it.
+            if "f" in children and not (type_ == "str" and "v" in children):
                 raise SourceError(
-                    f"the cell {_column_letters(column)}{number} has a formula with no stored value: open the file in "
-                    "Excel, save it and try again"
+                    f"the cell {place} has a formula with no stored value: open the file in Excel, save it and try "
+                    "again"
                 )
-            if value:
-                cells += [""] * (column + 1 - len(cells))
-                cells[column] = value
-        yield number, cells
+            return "", False
+        if type_ == "s":
+            return self._shared[int(stored)], _adds_to_text(code)
+        if type_ == "str":
+            return _unescape(stored), _adds_to_text(code)
+        if type_ == "b":
+            return "TRUE" if stored == "1" else "FALSE", False
+        if type_ == "e":
+            return "", False  # nobody wants "#N/A" in a message
+        if type_ == "d":
+            return _date_text(datetime.fromisoformat(stored.rstrip("Z")), with_time=True), False
+        moment = _moment_text(float(stored), code, self._epoch)
+        return _shown_number(stored, code) if moment is None else (moment, False)
 
 
 def _column_index(reference: str) -> int:
@@ -550,28 +597,92 @@ def _unescape(text: str) -> str:
     return re.sub(r"_x(00[01][0-9A-Fa-f]|005[Ff])_", lambda match: chr(int(match[1], 16)), text)
 
 
-def _cell_text(cell: ElementTree.Element, shared: list[str], formats: list[str], epoch: datetime) -> str | None:
-    """The value of a cell, or None when it is a formula that nobody has calculated."""
-    children = {_tag(child): child for child in cell}
-    type_ = cell.get("t", "n")
-    if type_ == "inlineStr":
-        return _rich_text(children["is"]) if "is" in children else ""
-    stored = (children["v"].text or "") if "v" in children else ""
-    if not stored:
-        # A formula that gives an empty text has the type of a text and a value with nothing in it.
-        return None if "f" in children and not (type_ == "str" and "v" in children) else ""
-    if type_ == "s":
-        return shared[int(stored)]
-    if type_ == "str":
-        return _unescape(stored)
-    if type_ == "b":
-        return "TRUE" if stored == "1" else "FALSE"
-    if type_ == "e":
-        return ""  # nobody wants "#N/A" in a message
-    if type_ == "d":
-        return _date_text(datetime.fromisoformat(stored.rstrip("Z")), with_time=True)
-    style = int(cell.get("s", 0))
-    return _moment_text(float(stored), formats[style] if formats else "", epoch) or _number_text(stored)
+# A text in quotes, a character on its own, room for one, a character that fills, a colour or a currency, and signs.
+_FORMAT_PIECE = re.compile(r'"[^"]*"|\\.|_.|\*.|\[[^\]]*\]|General|E[+-]|.', re.IGNORECASE | re.DOTALL)
+_EXACT = Context(prec=400, rounding=ROUND_HALF_UP)
+
+
+@lru_cache(maxsize=None)
+def _format_sections(code: str) -> list[str]:
+    """The sections of a format (positive, negative, zero and text), with only the signs that matter to read a value.
+
+    `0#?.,%@-` and the space are what they are in the format, `G` is a number without a format, and `x` is anything
+    else that the sheet shows.
+    """
+    sections = [""]
+    for piece in _FORMAT_PIECE.findall(code):
+        if piece == ";":
+            sections.append("")
+        elif piece in "0#?.,%@-":
+            sections[-1] += piece
+        elif piece.lower() == "general":
+            sections[-1] += "G"
+        elif piece == "/" or piece.upper() in ("E+", "E-"):
+            sections[-1] += "Gx"  # a fraction or an exponent
+        elif re.match(r"\[[<>=]", piece):
+            return ["Gx"]  # its sections are for other numbers
+        elif re.match(r"\[(?!\$[^-\]])|[_*].", piece):
+            continue  # a colour, a language or room: nothing that a person reads
+        else:
+            text = piece[-1] if piece[0] == "\\" else piece.strip('"')
+            shown = text.strip()
+            sections[-1] += "x" if shown.strip("-") else shown or text[:1]
+    return sections
+
+
+def _adds_to_text(code: str) -> bool:
+    sections = _format_sections(code)
+    section = sections[3] if len(sections) > 3 else next((section for section in sections if "@" in section), "@")
+    return section.strip() != "@"
+
+
+def _shown_number(stored: str, code: str) -> tuple[str, bool]:
+    """A number as its format shows it, with a decimal comma, and whether the sheet shows more than that.
+
+    A phone is its digits, whatever its format.
+    """
+    # A spreadsheet stores 1.1 as 1.1000000000000001, and shows no more than 15 digits.
+    number = Decimal(f"{float(stored):.15g}")
+    if not number.is_finite():
+        raise ValueError("a number without an end")
+    plain = f"{number:f}".replace(".", ",")
+    if normalize_phone(plain):
+        return plain, False
+
+    sections = _format_sections(code)
+    section, more = sections[0], False
+    if number < 0 and len(sections) > 1:
+        section = sections[1].strip()
+        more = not section.startswith("-")  # it is red, or in brackets
+        section = section.lstrip("-")
+    elif number == 0 and len(sections) > 2:
+        more = "0" not in sections[2]  # it is a hyphen, or nothing
+        section = section if more else sections[2]
+    if "G" in section or not re.search("[0#?]", section):
+        return plain, more or section.strip() not in ("G", "@")
+    text = _placed(number, re.sub(r"[^0#?.,%]", "", section))
+    hidden_zero = number == 0 and "0" not in section
+    return text, more or hidden_zero or re.search(r"[x-]|[0#?] +[0#?]", section) is not None
+
+
+def _placed(number: Decimal, places: str) -> str:
+    """A number in the places of a format such as `#,##0.00`, with the signs of Spain."""
+    percent = places.count("%")
+    whole_places, _, decimal_places = places.replace("%", "").partition(".")
+    # A comma at the end is not for the thousands: it leaves three digits out.
+    scaling = len(whole_places + decimal_places) - len(whole_places.rstrip(",") + decimal_places.rstrip(","))
+    whole_places, decimal_places = whole_places.rstrip(","), decimal_places.rstrip(",")
+
+    scaled = number.scaleb(2 * percent - 3 * scaling, _EXACT)
+    rounded = scaled.quantize(Decimal(1).scaleb(-len(decimal_places)), context=_EXACT)
+    whole, _, decimals = f"{abs(rounded):f}".partition(".")
+    while decimals.endswith("0") and len(decimals) > decimal_places.rfind("0") + 1:
+        decimals = decimals[:-1]
+    padding = whole_places.replace(",", "").lstrip("#?")
+    whole = whole.zfill(len(padding))
+    if "," in whole_places:
+        whole = re.sub(r"(?<=[0-9])(?=(?:[0-9]{3})+$)", ".", whole)
+    return ("-" if rounded < 0 else "") + whole + ("," + decimals if decimals else "") + "%" * percent
 
 
 def _moment_text(serial: float, code: str, epoch: datetime) -> str | None:
@@ -583,6 +694,8 @@ def _moment_text(serial: float, code: str, epoch: datetime) -> str | None:
     has_date = "d" in code or "y" in code or ("m" in code and not has_time)
     if serial < 0 or not (elapsed or has_time or has_date):
         return None
+    if has_date and not elapsed and serial == 0:
+        return ""  # a date that nobody wrote
     seconds = round(serial * 86400)
     if has_date and not elapsed and serial >= 1:  # less than a day is a time, whatever its format
         try:
@@ -626,7 +739,11 @@ def _describe(table: Table) -> list[str]:
         lines.append(f'Sheet: "{table.sheet}"' + (f" (the others: {_quoted(others)})" if others else ""))
     lines.append(f"Rows: {len(table.rows)}, without the headers")
 
-    notes = [*_phone_notes(table.headers, mobiles, candidates, phone), *_header_notes(table.headers)]
+    notes = [
+        *_phone_notes(table.headers, mobiles, candidates, phone),
+        *_value_notes(table),
+        *_header_notes(table.headers),
+    ]
     if notes:
         lines += ["", "To check first:", *(f"- {note}" for note in notes)]
 
@@ -693,12 +810,22 @@ def _listed(items: Iterable[object]) -> str:
     return " and ".join([", ".join(texts[:-1]), texts[-1]] if len(texts) > 1 else texts)
 
 
+def _value_notes(table: Table) -> list[str]:
+    notes = []
+    if table.partial:
+        notes.append(
+            f"the sheet shows more than the value in {_columns_text(table.headers, sorted(table.partial))}, such as a "
+            "currency or a unit: the message has to say it"
+        )
+    return notes
+
+
 def _header_notes(headers: list[str]) -> list[str]:
     notes = []
     for header, times in Counter(header for header in headers if header).items():
         if times > 1:
             columns = _listed(column for column, other in enumerate(headers, 1) if other == header)
-            notes.append(f'"{header}" is the header of columns {columns}: give each one its own in the file to use them')
+            notes.append(f'"{header}" is the header of columns {columns}: give each one its own in the file')
     return notes
 
 
