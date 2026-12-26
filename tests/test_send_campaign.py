@@ -232,11 +232,19 @@ class TestSends(SendCase):
             self.assertEqual(self.steps(), ["sending", "failed"] * sends)
             self.assertIn(REFUSED, result.stdout)
             self.assertIn(tip, result.stdout)
-            self.assertIn("Nothing was sent now", result.stderr)
+            self.assertIn("Nothing was sent now: this run made no campaign", result.stderr)
         self.toque(SENDS)
         self.assertEqual(self.send().returncode, 0)
         self.assertEqual(self.steps(), ["sending", "failed"] * 2 + ["sending", f"sent {JOB}"])
         self.assert_clean()
+
+    def test_a_refused_upload_is_not_confirmed(self):
+        # It can be refused because it has a campaign already.
+        self.toque(fails_with(REFUSED))
+        result = self.send(self.campaign, "--upload", UPLOAD)
+        self.assertEqual(result.returncode, 3, result.stdout + result.stderr)
+        self.assertEqual(self.steps(), ["sending", "not-confirmed"])
+        self.assertIn("may be running", result.stderr)
 
     def test_any_other_failure_is_not_confirmed(self):
         for name, body, shown in (
@@ -296,6 +304,13 @@ class TestSends(SendCase):
                 self.assertEqual(self.steps(), ["sending", "not-confirmed"])
 
     @needs_posix
+    def test_a_wrong_key_is_not_confirmed_when_its_text_cannot_be_searched(self):
+        self.toque(fails_with(WRONG_KEY))
+        self.write_tool("sed", f'case "$*" in *pload*) exit 2 ;; esac\nexec "{shutil.which("sed")}" "$@"')
+        self.assertEqual(self.send().returncode, 3)
+        self.assertEqual(self.steps(), ["sending", "not-confirmed"])
+
+    @needs_posix
     def test_a_toque_that_cannot_be_run_leaves_the_folder_open(self):
         for does, code in (("rm", 127), (f"{shutil.which('chmod')} a-x", 126)):
             with self.subTest(code):
@@ -303,7 +318,7 @@ class TestSends(SendCase):
                 self.write_tool("toque", f'echo "toque version 0.6.1"\n{does} "$0"')
                 result = self.send()
                 self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
-                self.assertIn("toque", result.stdout)
+                self.assertIn("toque: ", result.stdout)
                 self.assertEqual(self.steps(), ["sending", "failed"])
 
     def test_the_text_of_toque_is_shown_while_it_works(self):
@@ -497,6 +512,7 @@ class TestClosedFolders(SendCase):
             "only zeros": b"\0" * 60,
             "zeros inside": refused.replace(b"T10", b"\x0010"),
             "zeros in a word": refused.replace(b"failed", b"failed\0"),
+            **{f"a byte {byte} for the spaces": refused.replace(b" ", bytes([byte])) for byte in (0, 3, 4)},
             "UTF-8 with a mark at the start": b"\xef\xbb\xbf" + refused,
             "UTF-16": refused.decode().encode("utf-16"),
             "a space that does not break": refused.replace(b"T10", b"\xc2\xa010"),
@@ -756,6 +772,11 @@ class TestChecksBefore(SendCase):
                 self.toque(SENDS, version=says)
                 self.refuses_without_a_mark(says="has to be 0.6.1 or later")
 
+    def test_the_version_is_not_the_one_of_the_environment(self):
+        says = '[ "$1" != version ] || { echo "toque version ${CLI_VERSION:-0.5.1}"; exit; }'
+        self.write_tool("toque", f"{says}\n{SENDS}")
+        self.refuses_without_a_mark(says="This toque is 0.5.1", CLI_VERSION="9.9.9")
+
     def test_a_toque_of_a_later_version_or_built_here_sends(self):
         for version in ("0.6.1", "v0.6.1", "0.6.10", "0.7.0", "0.10.0", "1.0.0", "10.0.12", "dev", "dev-1a6473a"):
             with self.subTest(version):
@@ -1007,7 +1028,7 @@ class TestFakeApi(unittest.TestCase):
 
 @unittest.skipUnless(os.environ.get("TEST_TOQUE"), "TEST_TOQUE does not say where a toque for tests is")
 class TestWithTheRealCli(SendCase):
-    def send_to(self, send: str) -> subprocess.CompletedProcess:
+    def send_to(self, send: str, *args: str) -> subprocess.CompletedProcess:
         """Send with the CLI to the fake API, which is the only one that it is told of."""
         self.api_log = self.tmp / "api.log"
         self.api_log.unlink(missing_ok=True)
@@ -1016,7 +1037,7 @@ class TestWithTheRealCli(SendCase):
         self.addCleanup(api.server_close)
         self.addCleanup(api.shutdown)
         self.write_tool("toque", f'exec "{Path(os.environ["TEST_TOQUE"]).as_posix()}" "$@"')
-        return self.send(CLI_API_ENDPOINT=f"http://127.0.0.1:{api.server_port}")
+        return self.send(self.campaign, *args, CLI_API_ENDPOINT=f"http://127.0.0.1:{api.server_port}")
 
     def creations(self) -> int:
         return self.api_log.read_text(encoding="utf-8").splitlines().count("POST /v1/toque/sms/bulk")
@@ -1042,6 +1063,12 @@ class TestWithTheRealCli(SendCase):
             self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
             self.assertIn("Error: failed to create bulk SMS job: ", result.stdout)
             self.assertEqual(self.steps(), ["sending", "failed"] * sends)
+
+    def test_a_refused_upload_is_not_confirmed(self):
+        result = self.send_to("ok", "--upload", UPLOAD)  # there are no uploads there
+        self.assertEqual(result.returncode, 3, result.stdout + result.stderr)
+        self.assertIn("Error: failed to create bulk SMS job: ", result.stdout)
+        self.assertEqual(self.steps(), ["sending", "not-confirmed"])
 
     def test_a_large_list_where_there_are_no_uploads_leaves_the_folder_open(self):
         rows = "".join(f"6{number:08},Eva\n" for number in range(15_000))

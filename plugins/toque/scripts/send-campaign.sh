@@ -8,7 +8,7 @@
 #
 # toque.cc makes a new campaign each time that the same files are sent, so DIR/sent.txt is what stops the second one.
 # It has a line for each step, with the UTC time: `sending`, written before anything is sent, and then `sent` with the
-# ID of the job, `failed` when no campaign was made, or `not-confirmed`. A folder is open when each `sending` has its
+# ID of the job, `failed` when that send made none, or `not-confirmed`. A folder is open when each `sending` has its
 # `failed`, as in recipients.py, and closed when anything else is there: when it cannot be told, it is not sent.
 #
 # It ends with 0 when it was sent, with 1 when nothing was, and with 3 when the campaign may be running.
@@ -98,16 +98,16 @@ while [ "${dir%/}" != "$dir" ] && [ "$dir" != / ]; do dir=${dir%/}; done
 
 is_there() { [ -e "$1" ] || [ -L "$1" ]; }
 
-# marks FILE: what this sent.txt has, if it can be read. A zero byte, which a disk can leave after a power cut, is given
-# as a space, because the shell does not see it.
-marks() { tr '\000' ' ' 2>/dev/null <"$1"; }
+# marks FILE: what this sent.txt has, if it can be read. A zero byte, which a disk can leave after a power cut and the
+# shell does not see, is given as a byte 1, which no mark has.
+marks() { tr '\000' '\001' 2>/dev/null <"$1"; }
 
 # only FILE ENDS: in this sent.txt each `sending` has one of these ends after it, and there is nothing else. With
 # `failed`, it is the rule of recipients.py for an open folder. For grep the file is one line, where a byte 3 is a line
-# end and a byte 4 is the return that Windows puts before it.
+# end and a byte 4 is the return that Windows puts before it; the ones that it had are a byte 1 too.
 only() {
   end="$(printf '\004')?$(printf '\003')"
-  marks "$1" | tr '\003\004\n\r' '  \003\004' | grep -Eq "^([!-~]+ sending${end}[!-~]+ ($2)($end|\$))+\$"
+  marks "$1" | tr '\003\004\n\r' '\001\001\003\004' | grep -Eq "^([!-~]+ sending${end}[!-~]+ ($2)($end|\$))+\$"
 }
 
 # refuse_closed FILE WHAT: say what happened, by this sent.txt, to WHAT, and what --again would do.
@@ -155,7 +155,8 @@ need() {
 [ -n "${TOQUE_API_KEY:-}" ] || die "TOQUE_API_KEY is not set, and toque needs it. Nothing was sent."
 command -v toque >/dev/null 2>&1 || die "toque is not installed, or it is not in the PATH. Nothing was sent."
 # An older toque says that no campaign was made also when it cannot know it. A `dev` is one that somebody built.
-version=$(toque version 2>/dev/null | sed -n '1s/^toque version //p')
+# With a CLI_VERSION in the environment, toque would say that one.
+version=$(CLI_VERSION='' toque version 2>/dev/null | sed -n '1s/^toque version //p')
 printf '%s\n' "$version" |
   grep -Eqx 'v?0\.6\.[1-9][0-9]*|v?0\.([7-9]|[1-9][0-9]+)\.[0-9]+|v?[1-9][0-9]*\.[0-9]+\.[0-9]+|dev(-.+)?' ||
   die "This toque is ${version:-of an unknown version}, and to send it has to be 0.6.1 or later. Nothing was sent. Run /toque:setup to update it."
@@ -228,9 +229,10 @@ fi
   tee "$tmp/shown"
 )
 
-# by_upload: the list went in an upload, by --upload or by toque itself, which says so.
-by_upload() {
-  [ -n "$upload" ] || sed -e '/^Template: /d' -e '/^CSV: /d' "$tmp/shown" | grep -q '[Uu]pload'
+# no_upload: no list went in an upload, by --upload or by toque itself, which says so. When it cannot be told, it is not.
+no_upload() {
+  [ -z "$upload" ] &&
+    said=$(sed -n -e '/^Template: /d' -e '/^CSV: /d' -e '/[Uu]pload/p' "$tmp/shown") && [ -z "$said" ]
 }
 
 code=$(cat "$tmp/code" 2>/dev/null)
@@ -239,9 +241,10 @@ error=$(sed -n '/^Error: /{p;q;}' "$tmp/shown")
 ended=not-confirmed
 case $code:$job:$error in
   0:?*:*) ended="sent $job" ;;
-  "1::Error: failed to create bulk SMS job: "*) ended=failed ;;
+  # An upload that somebody gives may be refused because it has a campaign.
+  "1::Error: failed to create bulk SMS job: "*) [ -n "$upload" ] || ended=failed ;;
   # toque repeats the request of an upload, and the one before may have made the campaign.
-  "1::Error: authentication failed - check your API key") by_upload || ended=failed ;;
+  "1::Error: authentication failed - check your API key") no_upload && ended=failed ;;
   # The shell could not run it.
   126:: | 127::) ended=failed ;;
 esac
@@ -256,7 +259,7 @@ case $ended in
     exit 0
     ;;
   failed)
-    say "Nothing was sent now: no campaign was made, and the error above says why." >&2
+    say "Nothing was sent now: this run made no campaign, and the error above says why." >&2
     exit 1
     ;;
 esac
