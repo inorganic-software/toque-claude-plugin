@@ -59,7 +59,7 @@ La tercera pregunta no depende de Claude. La hace un hook del plugin, que es un 
 antes de cada comando, siempre que un comando va a enviar. La hace también aunque le hayas dicho a Claude que no
 pregunte. Es a propósito: un SMS enviado no se puede recuperar. Cuando lo que envía puede estar solo en el texto de un
 comando, como cuando Claude escribe el código de tu sistema, la pregunta empieza por «Esto puede enviar SMS reales y
-gastar créditos».
+gastar créditos». Si una campaña puede haber salido ya, es otra: «Esto envía la campaña otra vez».
 
 **Lo que el hook no ve.** Esa pregunta no sale con:
 
@@ -129,7 +129,7 @@ cada fichero que Claude va a leer, y cada comando, antes de que se ejecute:
 |---|---|
 | Las listas que ha hecho el plugin en `toque-campaigns/`, y cualquier otro `.csv`, `.tsv`, `.json` o `.xlsx` que haya ahí, menos los ejemplos y las pruebas que escribe Claude | Tienen un candado. Claude recibe un no, y qué puede usar en su lugar. Tú sí puedes abrirlos |
 | Tu propio fichero, cuando ya ha salido de él una lista | Claude Code te pregunta: «Esto puede enseñarle a Claude los datos de tus clientes». Di que no, a no ser que quieras que los vea |
-| Tu propio fichero antes de eso, y los errores de una base de datos | Es solo una instrucción: el plugin le dice a Claude que no los abra |
+| Tu propio fichero antes de eso, los errores de una base de datos y lo que enseña `toque`: teléfonos con `toque sms messages`, y mensajes con una comprobación sin `--no-preview` | Es solo una instrucción: el plugin le dice a Claude que no los abra, y que no le pida eso a `toque` |
 
 Es un candado contra un despiste de Claude, no contra alguien que quiera saltárselo. El hook mira los nombres que hay en
 un comando y no los sigue: no ve un script que abre el fichero, una copia con otro nombre ni una búsqueda en una carpeta
@@ -174,9 +174,7 @@ Esto no toca lo que no es el plugin:
 - Para una oferta o una promoción, la ley española pide consentimiento, y una forma de decir que no en cada mensaje. El
   plugin te lo recuerda y no lo comprueba. No es asesoramiento legal.
 - Claude se puede equivocar. Lee el resumen antes de decir que sí: el mensaje, cuántas personas y lo que cuesta.
-- Hasta ahora solo se han probado los textos y los scripts de las tres skills. Nadie las ha usado con un Claude real de
-  principio a fin.
-- Lo que tampoco ha probado nadie todavía: una campaña a teléfonos reales, una lista de más de 200 KB, Windows, macOS, y
+- Lo que no ha probado nadie todavía: una campaña a teléfonos reales, una lista de más de 200 KB, Windows, macOS, y
   una lista de MariaDB, BigQuery o SQL Server.
 
 ## Ayuda

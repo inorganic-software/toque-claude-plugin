@@ -60,7 +60,8 @@ going?", or say "Stop it".
 The third question does not depend on Claude. A hook of the plugin, which is a small program that Claude Code runs
 before each command, asks it whenever a command is going to send. It asks also if you told Claude not to ask. That is on
 purpose: an SMS that was sent cannot be taken back. When what sends may be only in the text of a command, as when Claude
-writes the code of your system, the question begins with "This may send real SMS and spend credits".
+writes the code of your system, the question begins with "This may send real SMS and spend credits". If a campaign may
+have gone out already, it is another one: "This sends the campaign again".
 
 **What the hook does not see.** That question does not come for:
 
@@ -129,7 +130,7 @@ plugin looks at each file that Claude is going to read, and at each command, bef
 |---|---|
 | The lists that the plugin made in `toque-campaigns/`, and any other `.csv`, `.tsv`, `.json` or `.xlsx` there, but for the examples and the tests that Claude writes | They are locked. Claude gets a no, and what it can use instead. You can open them |
 | Your own file, once a list has come from it | Claude Code asks you: "This can show Claude your customers' data". Say no, unless you want Claude to see them |
-| Your own file before that, and the errors of a database | It is only an instruction: the plugin tells Claude not to open them |
+| Your own file before that, the errors of a database, and what `toque` prints: phones with `toque sms messages`, and messages with a check without `--no-preview` | It is only an instruction: the plugin tells Claude not to open them, and not to ask `toque` for that |
 
 It is a lock against a slip of Claude, and not against somebody who wants to get round it. The hook looks at the names
 in a command and does not follow them: it does not see a script that opens the file, a copy with another name, or a
@@ -172,9 +173,7 @@ This does not touch what is not the plugin:
 - For an offer or a promotion, Spanish law asks for consent, and for a way to say no in each message. The plugin reminds
   you, and does not check it. That is not legal advice.
 - Claude can be wrong. Read the summary before you say yes: the message, how many people, and what it costs.
-- Until now, only the texts and the scripts of the three skills have been tested. Nobody has used them with a real
-  Claude from start to end.
-- What nobody has tried yet either: a campaign to real phones, a list of over 200 KB, Windows, macOS, and a list from
+- What nobody has tried yet: a campaign to real phones, a list of over 200 KB, Windows, macOS, and a list from
   MariaDB, BigQuery or SQL Server.
 
 ## Help

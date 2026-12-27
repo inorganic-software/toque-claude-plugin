@@ -207,6 +207,8 @@ class TestTheTwoReadmes(unittest.TestCase):
             ("confirm-send.sh", SHORT, "This sends real SMS and spends credits"),
             ("confirm-send.sh", ENGLISH, "This may send real SMS and spend credits"),
             ("confirm-send.sh", SPANISH, "Esto puede enviar SMS reales y gastar créditos"),
+            ("confirm-send.sh", ENGLISH, "This sends the campaign again"),
+            ("confirm-send.sh", SPANISH, "Esto envía la campaña otra vez"),
             ("lock-lists.sh", ENGLISH, "This can show Claude your customers' data"),
             ("lock-lists.sh", SPANISH, "Esto puede enseñarle a Claude los datos de tus clientes"),
         ):
