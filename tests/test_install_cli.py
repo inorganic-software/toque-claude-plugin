@@ -518,6 +518,17 @@ class TestRefuses(InstallCase):
         self.assertIn("Could not make the folder", result.stderr)
         self.assertFalse((self.tmp / "new").exists())
 
+    @needs_posix
+    def test_no_folder_is_made_when_the_one_to_install_in_is_there(self):
+        # On Windows, `mkdir -p missing/../projects` makes `missing`, with `projects` there.
+        self.bucket.publish()
+        self.write_tool("mkdir", f': >"{(self.tmp / "called").as_posix()}"\nexit 1')
+        (self.tmp / "d").mkdir()
+        result = self.install("--dir", (self.tmp / "d").as_posix())
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual([path.name for path in (self.tmp / "d").iterdir()], ["toque"])
+        self.assertFalse((self.tmp / "called").exists())
+
     def test_a_folder_with_dotdot_after_one_that_is_not_there_is_refused(self):
         # It would be checked as one folder and made as another. Not on Windows, where `missing/..` is nothing, with
         # `missing` there or not: the folder is the one that is seen, and toque goes in it.

@@ -191,7 +191,8 @@ while [ ! -d "$top" ]; do
   made_dirs=$made_dirs$top$NL
   top=$parent
 done
-mkdir -p "$dir" || die "Could not make the folder $dir. Choose another with --dir."
+# Not over one that is there: on Windows, `mkdir -p missing/../projects` makes `missing` on its way.
+[ -d "$dir" ] || mkdir -p "$dir" || die "Could not make the folder $dir. Choose another with --dir."
 # Its full name, so that it is compared well with the PATH and named well to the user.
 full=$(cd "$dir" && pwd) || die "Could not enter the folder $dir. Choose another with --dir."
 dir=$full
