@@ -62,9 +62,10 @@ The page also suggests typing an export of the key. Not that: it stays in the hi
 
 ## Step 3. The key in `TOQUE_API_KEY`
 
-It is where the CLI and their code look for it. Give the person the lines for their system, word for word, and this:
+It is where the CLI and their code look for it. Give the person the lines for their system, with not one letter changed,
+since they count their own, and this:
 
-1. Open a terminal of your own, outside Claude Code.
+1. Open a terminal of your own, outside Claude Code, and wait for its prompt.
 2. Paste all the lines at once and press Enter. (In Claude Code, `/copy` copies them: choose the block, not all.)
 3. When it says `Paste the API key`, and not before, copy the key, paste it and press Enter. The key is not shown.
 4. Close Claude Code, start it in a **new** terminal, and run `/toque:setup` again. It reads the environment only when
@@ -75,31 +76,31 @@ If the CLI is missing too, install it (step 4) before they close Claude Code: on
 On Linux, macOS and WSL, the same lines for bash, zsh and fish:
 
 ```sh
-zsh="$ZSH_VERSION" zdir="$ZDOTDIR" fish="$__fish_config_dir" bash -c '
-file=~/.config/toque/env
+zsh="$ZSH_VERSION" zdir="$ZDOTDIR" fish="$__fish_config_dir" bash -c '{
+w=(${BASH_EXECUTION_STRING//[[:cntrl:]]/ @ }); s=${w[*]}
 line="[ ! -r ~/.config/toque/env ] || . ~/.config/toque/env"
 for f in ~/.{bash_profile,bash_login,profile}; do [ -r "$f" ] && break; done
-set -- ~/.bashrc "$f"
-[ "$zsh" ] && set -- "${zdir:-$HOME}/.zshrc"
-[ "$fish" ] && set -- "$fish/config.fish" && line=${line/ . / source }
-ask="${zsh+Paste the API key, then Enter. Nothing shows. Ctrl-C stops: }"
+to=(~/.bashrc "$f"); : "${zsh?}${zdir?}${fish?}"
+[ "$zsh" ] && to=("${zdir:-$HOME}/.zshrc")
+[ "$fish" ] && to=("$fish/config.fish") && line=${line/ . / source }
+ask="Paste the API key, then Enter. Nothing shows. Ctrl-C stops: "
 LC_ALL=C; valid="^[[:space:]]*([A-Za-z0-9._-]{100,})[[:space:]]*$"
-until read -rsp "${ask:?}" key || break; echo
-  [[ ${#key} -le 1000 && $key =~ $valid ]]; do
-  echo "Not an API key (${#key} characters). Nothing was changed."
-done
-if key=${BASH_REMATCH[1]:?no key, nothing was changed} &&
-  mkdir -p ~/.config/toque && new=$(mktemp "$file.XXXXXX") &&
-  echo "export TOQUE_API_KEY=$key" >"$new" &&
-  { [ ! -L "$file" ] || rm -f "$file"; } && [ ! -d "$file" ] &&
-  mv -f "$new" "$file"; then
-  for f; do
-    grep -qxF "$line" "$f" 2>/dev/null || printf "\n%s\n" "$line" >>"$f" ||
+while [ ${#s} -eq 1336 ] && read -rsp "$ask" key; do echo
+  if [[ ${#key} -gt 1000 || ! $key =~ $valid ]]; then
+    echo "Not an API key (${#key} characters). Nothing was changed."
+    continue
+  elif key=${BASH_REMATCH[1]:?} && mkdir -p ~/.config/toque &&
+    cd ~/.config/toque && new=$(mktemp env.XXXXXX) &&
+    echo "export TOQUE_API_KEY=$key" >"$new" &&
+    { [ ! -L env ] || rm -f env; } && [ ! -d env ] && mv -f "$new" env; then
+    for f in "${to[@]}"; do grep -qxF "$line" "$f" 2>/dev/null ||
+      printf "\n%s\n" "$line" >>"$f" ||
       echo "Could not write in $f. Add this line to it: $line"
-  done
-  echo "${new:+Stored in $file. Start Claude Code in a new terminal.}"
-else rm -f "$new"; echo "Could not write ~/.config/toque/env."; fi
-'
+    done
+    echo "${new:+Stored in $PWD/env. Start Claude Code in a new terminal.}"
+  else rm -f "$new"; echo "Could not write ~/.config/toque/env."; fi; break
+done
+[ "${key+x}" ] || echo "These lines lost a piece. Paste them all again."; }'
 ```
 
 They keep the key in `~/.config/toque/env`, which only that user can read, and add to the profile of the shell one line
@@ -133,7 +134,8 @@ What can go wrong:
 - `Not an API key`: nothing was changed, and it asks again. It may be one Enter too many, or these lines, which were
   still in the clipboard. A key has some 600 to 700 letters, digits, `.`, `_` and `-`: they copy it whole and
   paste it once.
-- Enter does nothing: too much was pasted. Ctrl-C, and all the lines again.
+- `These lines lost a piece`, an error of syntax, or a `>` that waits: the terminal was busy when they were pasted, or
+  the copy was not whole. Enter does nothing: too much was pasted. Then Ctrl-C, and all the lines again at a prompt.
 - The key was pasted where a command goes: it is in the history of the terminal. Revoke it and make another.
 - `Could not write ~/.config/toque/env`: a folder is in its place, or it is not theirs. They move it and try again.
 - `Could not write in` a profile: the key is stored but nothing loads it. That file is read-only, so another program

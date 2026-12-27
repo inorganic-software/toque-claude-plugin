@@ -16,6 +16,7 @@ import shlex
 import shutil
 import signal
 import sqlite3
+import struct
 import subprocess
 import sys
 import tempfile
@@ -81,6 +82,12 @@ def lines_that_store_the_key(language: str) -> str:
     if len(found) != 1:
         raise AssertionError(f"setup has {len(found)} blocks of {language} that store the key, and it must have one")
     return found[0]
+
+
+def counted(lines: str) -> str:
+    """What the lines that store the key count of themselves: the words with one space between them, however far each
+    line is from the margin, and an @ for the end of each line."""
+    return " ".join(lines.replace("\n", " @ ").split())
 
 
 class TestEverySkill(unittest.TestCase):
@@ -191,6 +198,10 @@ class TestSetup(unittest.TestCase):
         for line in lines + re.findall(r"`([^`\n]+)`", read(SETUP)):
             self.assertLessEqual(len(line), WIDEST, line)
             self.assertNotIn("\t", line, "a terminal takes a tab as a question")
+
+    def test_the_lines_know_how_many_letters_they_have(self):
+        inside = lines_that_store_the_key("sh").split("'")[1]
+        self.assertIn(f"[ ${{#s}} -eq {len(counted(inside))} ]", inside)
 
     def test_on_windows_the_key_is_hidden_and_for_the_user_only(self):
         text = lines_that_store_the_key("powershell")
@@ -1845,6 +1856,30 @@ class Terminal:
         while data:
             data = data[os.write(self.master, data):]
 
+    def _waits(self) -> bool:
+        """Whether the editor of the shell has read all that was written, and waits for more."""
+        left = struct.unpack("i", fcntl.ioctl(self.slave, termios.FIONREAD, bytes(4)))[0]
+        return not self._mode()[0] and not left
+
+    def asks(self, quiet: float = 1) -> bool:
+        """Wait for the question for the key, or until the shell has only waited for some time. Says which."""
+        since = time.monotonic()
+
+        def ended() -> bool:
+            nonlocal since
+            if not self._waits():
+                since = time.monotonic()
+            return self._mode() == (True, False) or time.monotonic() - since > quiet
+
+        wait_until(ended, "the question, or the end of the lines", LIMIT)
+        return self._mode() == (True, False)
+
+    def write_in_parts(self, text: str):
+        """Write a text whose lines run one by one. What waits for a busy shell is always less than macOS keeps."""
+        for start in range(0, len(text), 400):
+            self.write(text[start:start + 400])
+            self.asks(quiet=0.05)
+
     def close(self) -> str:
         self.write("fc -l 1 >.history; exit\n")  # the history, in bash and in zsh
         self.process.wait(LIMIT)
@@ -2035,7 +2070,7 @@ class StoreTheKey:
                 before = self.files()
                 terminal = self.open()
                 terminal.wait_for_the_shell()
-                terminal.write(self.lines.split("\n", 1)[1] + "'\n")
+                terminal.write_in_parts(self.lines.split("\n", 1)[1] + "'\n")
                 terminal.write('printf "<%s>" "$key" >seen\n')  # a question would take it for the key
                 seen = self.home / "seen"
                 wait_until(lambda: seen.exists() and seen.stat().st_size, "the prompt after the lines", LIMIT)
@@ -2043,6 +2078,55 @@ class StoreTheKey:
                 self.assertEqual(read(seen), "<>")
                 seen.unlink()
                 self.assertEqual(self.files(), before)
+
+    def test_a_paste_while_the_shell_is_busy_ends_well_or_asks_for_nothing(self):
+        # As when the lines are pasted before the first prompt. macOS loses a piece of them, and Linux does not.
+        self.store(self.KEY)
+        before = self.files()
+        terminal = self.open()
+        terminal.wait_for_the_shell()
+        terminal.write("sleep 1\n")
+        wait_until(lambda: terminal._mode()[0], "the command that takes some time", LIMIT)
+        terminal.write(self.lines)
+        if terminal.asks():
+            terminal.write(self.NEW_KEY + "\n")
+            self.end(terminal)
+            self.assert_stored(self.NEW_KEY)
+        else:
+            terminal.write("\x03")
+            self.end(terminal)
+            self.assertEqual(self.files(), before)
+
+    def given(self, lines: str, *more: str) -> str:
+        """What an open shell answers to the lines and to what comes after them. It reads them from a pipe, which loses
+        nothing, and one by one, as from a terminal."""
+        more = ("'" if lines.count("'") % 2 else "", *more, 'printf "<%s>" "$key"')
+        result = subprocess.run(
+            [shutil.which(self.shell), *self.no_files], input=(lines + "\n".join(more) + "\n").encode(), env=self.env,
+            cwd=self.home, capture_output=True, start_new_session=True, timeout=LIMIT,
+        )  # fmt: skip
+        return result.stdout.decode("utf-8", "replace")
+
+    def test_when_a_piece_was_lost_they_ask_for_nothing(self):
+        self.assertIn("Stored in", self.given(self.lines, self.KEY))
+        before = self.files()
+        first = self.lines.index("\n") + 1  # the names of the first line are not counted
+        pieces = {(first + line.start(), first + line.end()) for line in re.finditer(".*\n", self.lines[first:])}
+        pieces |= {(place, place + size) for size in (1, 9, 80, 400) for place in range(first, len(self.lines), 13)}
+        pieces.add((self.lines.index("in $PWD/env. Start"), self.lines.index('"$new"; echo "Could')))  # as macOS did
+        self.assertGreater(len(pieces), 300)
+        count = range(self.lines.index("[ ${#s}"), self.lines.index("read -rsp") + 1)
+        for start, end in sorted(pieces):
+            lines = self.lines[:start] + self.lines[end:]
+            if counted(lines) != counted(self.lines):
+                with self.subTest(lost=self.lines[start:end]):
+                    if start in count and end in count:  # they may ask, with all that they need for it
+                        said = self.given(lines, self.KEY)
+                        self.assert_no_part_of(self.KEY, said)
+                    else:  # what they ask for, they take from here
+                        said = self.given(lines, "echo one", "echo two")
+                        self.assertTrue(said.endswith("one\ntwo\n<>"), said)
+                    self.assertEqual(self.files(), before)
 
     def test_with_nobody_to_answer_it_ends_and_changes_nothing(self):
         self.store(self.KEY)
@@ -2065,7 +2149,10 @@ class StoreTheKey:
         before = self.files()
         terminal = self.open()
         terminal.wait_for_the_shell()
-        terminal.write("trap '' XFSZ; ulimit -f 0\n" + self.lines)  # no file may grow, and that is an error
+        terminal.write("trap '' XFSZ; ulimit -f 0; echo do''ne\n")  # no file may grow, and that is an error
+        wait_until(lambda: b"done" in terminal.shown, "the end of the first line", LIMIT)
+        terminal.wait_for_the_shell()
+        terminal.write(self.lines)
         terminal.wait_for_the_question()
         terminal.write(self.NEW_KEY + "\n")
         self.assertIn("Could not write ~/.config/toque/env.\r\n", self.end(terminal))
