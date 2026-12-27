@@ -383,18 +383,15 @@ def _read_delimited(text: str) -> Iterator[tuple[int, list[str]]]:
         ) from None
 
 
-# What Excel writes for an error in a CSV, in English and in Spanish.
-_ERROR_TEXTS = frozenset((
-    "#N/A", "#REF!", "#VALUE!", "#DIV/0!", "#NAME?", "#NUM!", "#NULL!",
-    "#N/D", "#¡REF!", "#¡VALOR!", "#¡DIV/0!", "#¿NOMBRE?", "#¡NUM!", "#¡NULO!",
-))
+# What Excel writes for an error in a CSV, such as #DIV/0! or #¿NOMBRE?. Each version has new ones, as #SPILL!.
+_ERROR_TEXT = re.compile("#(?:N/[AD]|[¡¿]?[A-ZÀ-ÖØ-Þ][A-ZÀ-ÖØ-Þ0-9/_]*[!?])")
 
 
 def _empty_errors(table: Table) -> Table:
     """A table with its errors as the ones of a workbook. Before, they are values, that can make a row too long."""
     errors = {}
     for number, cells in table.rows:
-        columns = [column for column, value in enumerate(cells) if value.strip() in _ERROR_TEXTS]
+        columns = [column for column, value in enumerate(cells) if _ERROR_TEXT.fullmatch(value.strip())]
         for column in columns:
             cells[column] = ""
         if columns:
@@ -1142,13 +1139,19 @@ def _note_source(root: Path, source: Path) -> None:
                 notes.write(b"\n" * (noted[-1:] not in (b"", b"\n")) + path + b"\n")
 
 
+def _left_by_a_system(name: str) -> bool:
+    """Whether a file is one that macOS, Windows or Office leaves in a folder that somebody opens."""
+    return name.startswith((".", "~$")) and name != _LOCK or name.lower() in ("thumbs.db", "desktop.ini")
+
+
 def _parts(folder: Path) -> list[Path]:
     """The folders that a split made, in order. With anything else in one of them, none can be removed."""
     parts = _named_as_parts(folder)
     for part in parts:
         is_folder = part.is_dir() and not part.is_symlink()
         made_here = is_folder and re.fullmatch("part-[1-9][0-9]*", part.name)
-        if not made_here or not {_RECIPIENTS, _MESSAGE, _SENT}.issuperset(os.listdir(part)):
+        own = {_RECIPIENTS, _MESSAGE, _SENT}
+        if not made_here or not all(name in own or _left_by_a_system(name) for name in os.listdir(part)):
             raise SourceError(
                 f'"{_one_line(str(part))}" is not as a split leaves it, so it is not removed: take it out of the '
                 "campaign's folder"

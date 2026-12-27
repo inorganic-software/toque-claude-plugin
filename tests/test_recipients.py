@@ -254,6 +254,7 @@ class DelimitedTest(RecipientsTest):
         for error in (
             "#N/A", "#REF!", "#VALUE!", "#DIV/0!", "#NAME?", "#NUM!", "#NULL!",
             "#N/D", "#¡REF!", "#¡VALOR!", "#¡DIV/0!", "#¿NOMBRE?", "#¡NUM!", "#¡NULO!",
+            "#SPILL!", "#CALC!", "#FIELD!", "#BLOCKED!", "#UNKNOWN!", "#¡DESBORDAMIENTO!", "#¡CÁLCULO!", "#¡CAMPO!",
         ):
             with self.subTest(error):
                 text = f"movil;nombre;zona\n600000001;Eva;Sur\n{error};;\n600000002; {error} ;Sur\n"
@@ -263,7 +264,8 @@ class DelimitedTest(RecipientsTest):
                 ):
                     table = self.read(name, content)
                     self.assertEqual((table.rows, table.errors), (expected, {3: [0], 4: [1]}))
-        for value in ("#N/D pendiente", "N/A", "#n/a", "#1", "# N/A"):
+        for value in ("#N/D pendiente", "N/A", "#n/a", "#1", "# N/A", "#1!", "#REBAJAS", "#¡Oferta!", "#OK! 2x1", "#!",
+                      "¡SPILL!", "#2X1!"):  # fmt: skip
             table = self.read("a.csv", f"movil;nombre\n600000001;{value}\n")
             self.assertEqual((table.rows, table.errors), ([(2, ["600000001", value])], {}))
         table = self.read("a.json", '[{"movil": "600000001", "nombre": "#N/A"}]')
@@ -1933,6 +1935,25 @@ class SplitTest(CampaignTest):
                 path.unlink()
                 if not any(path.parent.iterdir()):
                     path.parent.rmdir()
+
+    def test_what_a_system_leaves_in_a_part_goes_with_it(self):
+        names = (".DS_Store", "._recipients.csv", "Thumbs.db", "desktop.ini", "~$recipients.csv")
+        for again in (("split", self.out, "--max-bytes", 200), ("build", self.dir / "a.json", "--phone", "movil",
+                                                               "--out", self.out)):  # fmt: skip
+            with self.subTest(again[0]):
+                self.list_of(10)
+                self.split("--max-bytes", 200)
+                for name in names:
+                    (self.out / "part-1" / name).write_bytes(b"x")
+                code, out, err = self.run_script(*again)
+                self.assertEqual((code, err), (0, ""))
+                self.assertIn("Removed: ", out)
+                self.assertEqual([file for file in files_in(self.out) if file.endswith(names)], [])
+        # The lock of a send that was cut is not one of them.
+        self.list_of(10)
+        self.split("--max-bytes", 200)
+        (self.out / "part-1/.lock").mkdir()
+        self.assertIn("not as a split leaves it", self.refuses_to_split("--max-bytes", 200))
 
     @unittest.skipIf(os.name == "nt", "a link needs permissions in Windows")
     def test_split_removes_nothing_through_a_link(self):
