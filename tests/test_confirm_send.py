@@ -118,6 +118,7 @@ IN_THE_TEXT = [
     f"{FILE}\npython3 - <<'EOF'\nprint(1)\nEOF\ncat > package.json <<'EOF'\n{{}}\nEOF",
     "grep -rn 'toque sms send' docs",
     "sed -n 1,20p /p/scripts/send-campaign.sh",
+    "grep -n -- --again /p/scripts/send-campaign.sh",
     "curl -s https://api.toque.cc/openapi.yaml | sed -n '/sms\\/single:/,+40p' && rg -n '/sms/single' src",
     "awk '/toque sms send -t/ {print FILENAME}' docs/*.md",
 ]
@@ -162,6 +163,14 @@ RUN_AS_SUCH = [
     f"cat > a.sh <<'EOF'\n{CURL}\nEOF\nsh a.sh",
     "cat > a.sh <<'EOF'\ntoque sms send -t a -d b\nEOF",
     "cat > a.txt <<'EOF'\nTo send it: sh /p/scripts/send-campaign.sh toque-campaigns/x\nEOF",
+]
+
+# The one that goes to people who may have the message already.
+SENDS_AGAIN = [
+    'sh "/p/scripts/send-campaign.sh" toque-campaigns/x --again',
+    "sh /p/scripts/send-campaign.sh toque-campaigns/x --upload 3f9a1c0e5b7d42688a1f0c9e7b5d3a21 --again",
+    "sh /p/scripts/send-campaign.sh --again toque-campaigns/x 2>&1 | grep ID",
+    'S=/p/scripts/send-campaign.sh; sh "$S" toque-campaigns/x --again',
 ]
 
 # They send no SMS, but the key and the list to another address, or the customers' messages to the conversation. A rule
@@ -422,6 +431,19 @@ class ConfirmSendTest(unittest.TestCase):
         for command in plain + RUN_AS_SUCH:
             with self.subTest(command=command):  # also of one that has another address or another key
                 self.assertEqual(self.hook(command)["permissionDecisionReason"], question)
+
+    def test_the_question_of_a_campaign_that_is_sent_again(self):
+        for command in SENDS_AGAIN:
+            with self.subTest(command=command):
+                answer = self.hook(command)
+                self.assert_asks(answer)
+                english, spanish = answer["permissionDecisionReason"].split(" / ")
+                self.assertTrue(english.startswith("This sends the campaign again"), english)
+                self.assertIn("whoever got it the first time gets a second message", english)
+                self.assertIn("only if you know how the first send ended", english)
+                self.assertTrue(spanish.startswith("Esto envía la campaña otra vez"), spanish)
+                self.assertIn("quien ya la recibió recibe un segundo mensaje", spanish)
+                self.assertIn("solo si sabes cómo acabó el primer envío", spanish)
 
     def test_the_question_of_what_is_only_in_the_text(self):
         for command in IN_THE_TEXT:

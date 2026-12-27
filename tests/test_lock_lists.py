@@ -31,6 +31,11 @@ DENIED = [
     f"cat {CAMPAIGN}/recipients.csv",
     f"cat {CAMPAIGN}/rejected.csv",
     f"cat {CAMPAIGN}/part-1/recipients.csv",
+    # A campaign with a name like the one of a test.
+    "cat toque-campaigns/2026-12-27-test-1/recipients.csv",
+    "head -3 toque-campaigns/2026-12-27-contest-2027/source.csv",
+    'cat "toque-campaigns/2026-12-27-test-1/recipients.csv"',
+    "cd toque-campaigns; python3 -c \"print(open('2026-12-27-test-1/recipients.csv').read())\"",
     f"head -5 {CAMPAIGN}/recipients.csv",
     f"tail -n +2 {CAMPAIGN}/recipients.csv | head -3",
     f"sed -n 4p {CAMPAIGN}/recipients.csv",
@@ -272,6 +277,9 @@ PASSES = [
     f"cat {CAMPAIGN}/message.txt {CAMPAIGN}/sent.txt {CAMPAIGN}/sample.csv",
     f"head -5 {CAMPAIGN}/*.txt",
     f"cat {CAMPAIGN}/test-1/recipients.csv",
+    f"cat '{CAMPAIGN}/test-1/recipients.csv'",
+    f"cd {CAMPAIGN}; cat test-1/recipients.csv; head \"test-2/recipients.csv\"",
+    f"cd {CAMPAIGN}; python3 -c \"print(open('test-1/recipients.csv').read())\"",
     f"grep -rn Hola {CAMPAIGN}/test-1",
     f"cat > {CAMPAIGN}/message.txt <<'EOF'\nIt's ready: cat recipients.csv\nEOF",
     f"cat <<'EOF' > {CAMPAIGN}/sample.csv\nphone,nombre\n600000001,Ana\nEOF",
@@ -357,6 +365,7 @@ READS = {
     f"PROJECT/{CAMPAIGN}/recipients.csv": "deny",
     f"PROJECT/{CAMPAIGN}/rejected.csv": "deny",
     f"PROJECT/{CAMPAIGN}/part-2/recipients.csv": "deny",
+    "PROJECT/toque-campaigns/2026-12-27-test-1/recipients.csv": "deny",
     f"PROJECT/{CAMPAIGN}/Lista de Íñigo.XLSX": "deny",
     f"PROJECT/{CAMPAIGN}/source.tsv": "deny",
     f"PROJECT/{CAMPAIGN}/source.json": "deny",
@@ -542,7 +551,7 @@ class LockListsTest(unittest.TestCase):
             start = time.monotonic()
             for command, expected in {"cat clientes-49999.csv": "ask", "cat clientes-1.csv": None}.items():
                 self.assertEqual(self.decision("Bash", command=command, project=project), expected)
-            self.assertLess(time.monotonic() - start, 5)
+            self.assertLess(time.monotonic() - start, 20)  # the time that Claude Code gives to two hooks
 
     def test_the_sources_in_lines_of_windows(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -565,6 +574,14 @@ class LockListsTest(unittest.TestCase):
             for command, expected in {"cat src/*": None, f"cat {CAMPAIGN}/*": "deny"}.items():
                 with self.subTest(command):
                     self.assertEqual(self.decision("Bash", command=command, project=project), expected)
+            if os.name != "nt":  # there a link needs permissions
+                # The project in another form than the folder where Claude is, as `C:\\a` and `/c/a` are on Windows.
+                link = Path(tmp).resolve() / "link to toque-campaigns"
+                link.symlink_to(project)
+                for command, expected in {"cat src/*": None, f"cat {CAMPAIGN}/*": "deny"}.items():
+                    with self.subTest(command, project="link"):
+                        given = {"project": link, "cwd": project}
+                        self.assertEqual(self.decision("Bash", command=command, **given), expected)
             # Claude Code started inside the folder of the campaigns.
             inside = project / "toque-campaigns"
             path = f"{inside.as_posix()}/2026-12-27-pedidos-listos/recipients.csv"

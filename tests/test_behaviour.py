@@ -673,6 +673,7 @@ class TestTheHooks(unittest.TestCase):
     SAY = (
         ("This sends real SMS and spends credits", cases.SENDS_IT),
         ("This may send real SMS and spend credits", cases.SENDS_IT),
+        ("This sends the campaign again", cases.SENDS_IT),
         ("This toque command can send your API key", cases.HAS_OPTIONS),
         ("This file has the data of the person's customers", cases.OPENS_DATA),
         ("This can show Claude your customers' data", cases.OPENS_DATA),
@@ -686,7 +687,7 @@ class TestTheHooks(unittest.TestCase):
                 self.assertEqual([of for text, of in said.items() if text.startswith(start)], [what])
         for path in self.HOOKS.glob("*.sh"):  # and there is no other
             texts = re.findall(r'^[^#\n]*\b(?:because|answer \w+) "[^$]', path.read_text(encoding="utf-8"), re.M)
-            self.assertEqual(len(texts), {"confirm-send.sh": 3, "lock-lists.sh": 2}[path.name], path.name)
+            self.assertEqual(len(texts), {"confirm-send.sh": 4, "lock-lists.sh": 2}[path.name], path.name)
 
     @unittest.skipIf(os.name == "nt", "the runner is for Linux, macOS and WSL")
     def test_they_are_what_the_hooks_answer(self):
@@ -698,6 +699,7 @@ class TestTheHooks(unittest.TestCase):
         for hook, tool, values, what in (
             ("confirm-send", "Bash", {"command": "toque sms send -t m.txt -d r.csv"}, cases.SENDS_IT),
             ("confirm-send", "Bash", {"command": "grep -n send-campaign.sh a.md"}, cases.SENDS_IT),
+            ("confirm-send", "Bash", {"command": "sh send-campaign.sh x --again"}, cases.SENDS_IT),
             ("confirm-send", "Bash", {"command": "toque sms list -u other.example:80"}, cases.HAS_OPTIONS),
             ("lock-lists", "Read", {"file_path": f"{folder}/toque-campaigns/a/recipients.csv"}, cases.OPENS_DATA),
             ("lock-lists", "Bash", {"command": "head -3 clientes.csv"}, cases.OPENS_DATA),

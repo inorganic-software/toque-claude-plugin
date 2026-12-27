@@ -24,7 +24,6 @@ ask() {
 
 event=$(cat)
 project=${CLAUDE_PROJECT_DIR:-.}
-here=${PWD#"$project"} # the project can have the name of the folder of the campaigns too
 
 # Most calls end here: this runs before each file that Claude reads, in any project. A hook starts in Claude's folder.
 # With a `-` before, the name is in the path of the transcript.
@@ -32,6 +31,11 @@ case $event in
   *[!-]toque-campaigns*) ;;
   *) [ -d toque-campaigns ] || [ -d "$project/toque-campaigns" ] || exit 0 ;;
 esac
+
+# Where Claude is in the project, which can have the name of the folder of the campaigns too. Both from `pwd`, as on
+# Windows the project comes as C:\a, and the shell says /c/a.
+here=$(pwd -P)
+here=${here#"$(cd "$project" 2>/dev/null && pwd -P)"}
 
 # Characters that no command has, in the place of: a backslash, a quote inside a text of JSON, a line end, and the two
 # quotes around a word of the shell.
@@ -175,7 +179,7 @@ opens=$(
   {
     printf '%s\n' "$commands" | grep -Ei "^($reads)( |\$)"
     printf '%s\n' "$code"
-  } | sed -E "s/[^ '\"(]*(test-[0-9]+\/[^ '\"]*|$written$word_end)/ /g"
+  } | sed -E "s/(^|[ '\"(\/$open])test-[0-9]+\/[^ '\"]*|[^ '\"(]*$written$word_end/ /g"
 )
 
 # has PATTERN: in what is opened. An error of a tool is a no, as anything that cannot be told.

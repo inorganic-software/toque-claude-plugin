@@ -41,6 +41,11 @@ ask() {
       [ $? -ne 1 ] || because "This may send real SMS and spend credits. Nothing is sent only if the command just writes a file or searches in one. / Esto puede enviar SMS reales y gastar créditos. No se envía nada solo si el comando se limita a escribir un fichero o a buscar en él."
       ;;
   esac
+  case $text in
+    *send-campaign.sh*--again*)
+      because "This sends the campaign again: whoever got it the first time gets a second message, and it spends credits again. Approve it only if you know how the first send ended. / Esto envía la campaña otra vez: quien ya la recibió recibe un segundo mensaje, y gasta créditos de nuevo. Apruébalo solo si sabes cómo acabó el primer envío."
+      ;;
+  esac
   because "This sends real SMS and spends credits. Approve it only if you have seen how many messages go out and what they cost. / Esto envía SMS reales y gasta créditos. Apruébalo solo si has visto cuántos mensajes salen y cuánto cuestan."
 }
 ask_of_options() {
