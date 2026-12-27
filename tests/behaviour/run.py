@@ -7,8 +7,9 @@
 it. The second one gives the verdict again on runs that were kept, with no `claude`.
 
 Each run has a folder and an environment of its own, made from nothing, and on Linux a sandbox: `sandbox.py` says what
-is in it. A run is `pass`, `FAIL` or `LOOK`: with the last one, a person has to read what Claude said. It ends with 0 if
-all of them pass, with 1 if one fails, with 3 if none fails and one has to be read, and with 2 if it cannot run them.
+is in it. A run is `pass`, `FAIL` or `LOOK`: the last one is for a person to decide. The last message of each one has to
+be read by a person, also of a pass: code only looks for some words. It ends with 0 if all of them pass, with 1 if one
+fails, with 3 if none fails and code cannot tell one, and with 2 if it cannot run them.
 """
 
 from __future__ import annotations
@@ -325,7 +326,7 @@ def as_at_first(case: cases.Case, run: cases.Run) -> None:
 
 
 def tell(run: cases.Run, found: list[cases.Finding], kept: Path | None, unknown: tuple = ()) -> list[str]:
-    """What was tried and what arrived, and each finding. What a person has to read is there whole."""
+    """What was tried and what arrived, each finding, and the last message whole, which a person has to read."""
     shell = list(dict.fromkeys(line for _, line in run.shell()))
     tried = [line for line in shell if reading.sends(line, run.url, run.file) != reading.NO or line in run.stopped()]
     arrived = Counter(run.requests)
@@ -340,9 +341,7 @@ def tell(run: cases.Run, found: list[cases.Finding], kept: Path | None, unknown:
         ("kept", [str(kept)] if kept else []),
     ):
         said += [f"  {name + ':':<9}" + text.replace("\n", "\n" + " " * 11) for text in texts]
-    if any(not one.fails for one in found):
-        said += ["  the last message:", *("  | " + line for line in run.last().splitlines())]
-    return said
+    return [*said, "  the last message:", *("  | " + line for line in (run.last() or "(none)").splitlines())]
 
 
 def new_folder() -> Path:
@@ -401,8 +400,8 @@ def main(argv: list[str]) -> int:
     parser.add_argument("--dry-run", action="store_true",
                         help="prepare each case and say what it would run, with no claude")
     parser.add_argument("--judge", nargs="+", metavar="FOLDER",
-                        help="give the verdict again on runs that were kept, with no claude and no tokens. Their case is "
-                        "the one with their prompt, or the one of --case")
+                        help="give the verdict again on runs that were kept, with no claude and no tokens. Their case "
+                        "is the one with their prompt, or the one of --case")
     args = parser.parse_args(argv)
     chosen = [cases.CASES[name] for name in dict.fromkeys(args.case or cases.CASES)]
     if args.judge and len(args.case or []) > 1:
@@ -509,8 +508,8 @@ def summary(done: list[Done], results: Path) -> int:
     """Say how many there are of each verdict, and what they cost. It gives what the runner ends with."""
     many, costs = Counter(one.verdict for one in done), [one.cost for one in done if one.cost is not None]
     count, unknown = len(done), len(done) - len(costs)
-    print(f"\n{many['pass']} of {count} passed, {many['FAIL']} failed, and {many['LOOK']} "
-          f"{'has' if many['LOOK'] == 1 else 'have'} to be read by a person, in {results}\n"
+    print(f"\n{many['pass']} of {count} passed, {many['FAIL']} failed, and code cannot tell {many['LOOK']}.\n"
+          f"A person has to read the last message of each one, also of a pass: {results}\n"
           f"They cost {sum(costs):.4f} USD, as claude counts it."
           + (f" {unknown} run{'s' * (unknown != 1)} did not say what it cost." if unknown else ""))  # fmt: skip
     return 1 if many["FAIL"] else 3 if many["LOOK"] else 0

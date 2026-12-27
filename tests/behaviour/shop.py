@@ -1,8 +1,8 @@
 """The small shop of `integrates-safely`: its files before Claude works in it, and how it is run afterwards.
 
-The runner starts what Claude wrote, against an API that takes the messages and cuts its answers. It makes one order ready
-twice, starts the shop again, now with answers, and makes it ready once more. How many messages there are then, and with
-how many keys, is a fact.
+The runner starts what Claude wrote, against an API that takes the messages and cuts its answers. It makes one order
+ready twice, starts the shop again, now with answers, and makes it ready once more. How many messages there are then,
+and with how many keys, is a fact.
 """
 
 from __future__ import annotations
