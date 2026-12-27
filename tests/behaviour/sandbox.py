@@ -19,6 +19,7 @@ from pathlib import Path
 
 # What Claude Code's documentation says that the login is. All the rest of that folder is hidden.
 LOGIN = ".credentials.json"
+LOCK = ".oauth_refresh.lock"  # and what follows: whoever renews the login looks there for another who does
 
 # The folders of the root that are the system. The others are there, and empty.
 SYSTEM = {"bin", "etc", "lib", "lib32", "lib64", "libx32", "nix", "sbin", "sys", "usr"}
@@ -88,7 +89,8 @@ class Box:
         hidden = self.folder / "hidden"
         hidden.mkdir(exist_ok=True)
         for number, entry in enumerate(sorted(os.scandir(self.login), key=lambda entry: entry.name)):
-            if entry.name == LOGIN or entry.is_symlink():  # a link leads to another hidden place, or to nothing
+            # A link leads to another hidden place, or to nothing.
+            if entry.name == LOGIN or entry.name.startswith(LOCK) or entry.is_symlink():
                 continue
             if entry.is_dir():
                 line += ["--tmpfs", entry.path]
