@@ -62,19 +62,21 @@ The page also suggests typing an export of the key. Not that: it stays in the hi
 
 ## Step 3. The key in `TOQUE_API_KEY`
 
-It is where the CLI and their code look for it. On Linux, macOS and WSL, a script of this plugin stores it. Give the
-person this line, with its whole path, in a block by itself:
+It is where the CLI and their code look for it. On Linux, macOS and WSL, a script of this plugin stores it, with this
+line:
 
 ```sh
 sh "${CLAUDE_PLUGIN_ROOT}/scripts/store-key.sh"
 ```
 
-And this:
+A long line is cut in two on a narrow screen. So, **when its path starts with their home, do not give them that one, but
+the short one**, with `~` and no quotes: `sh ~/.claude/plugins/cache/inorganic/toque/VERSION/scripts/store-key.sh`. If
+the path has a space or an odd letter, give it whole and in its quotes. Put it in a block by itself, with this:
 
-1. Open a terminal of your own, outside Claude Code.
-2. Paste the line and press Enter. It is one line, also if the screen shows it in two: `/copy` in Claude Code copies it
-   whole. (Choose the block, not all.)
-3. When it says `Paste the API key`, copy the key, paste it and press Enter. The key is not shown.
+1. Open a terminal of your own, outside Claude Code, on the same system where Claude Code runs: in the same WSL, server
+   or container.
+2. Paste the line and press Enter. `/copy` in Claude Code copies it whole: choose the block, not all.
+3. When it says `Paste the API key`, and not before, copy the key, paste it and press Enter. The key is not shown.
 4. Close Claude Code, start it in a **new** terminal, and run `/toque:setup` again. It reads the environment only when
    it starts.
 
@@ -115,7 +117,8 @@ What can go wrong:
 - `Not an API key`: nothing was changed, and it asks again. It may be one Enter too many, or what was in the clipboard
   before. A key has some 600 to 700 letters, digits, `.`, `_` and `-`: they copy it whole and paste it once.
 - Enter does nothing: too much was pasted. Ctrl-C, and the same again.
-- There is no such file: the line was cut in two. They copy it with `/copy`.
+- There is no such file, or a `$`, `sh-3.2$` or `>` and no question: the line was cut in two. `exit` or Ctrl-C, and they
+  copy it with `/copy`. A key pasted there would show.
 - The key was pasted where a command goes: it is in the history of the terminal. Revoke it and make another.
 - `Could not write` with the name of the file: it says why, and the old key is as it was. They solve it and try again.
 - `Could not write in` a profile: the key is stored but nothing loads it. That file is read-only, so another program

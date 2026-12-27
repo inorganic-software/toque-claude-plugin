@@ -25,7 +25,7 @@ import pty
 import termios
 
 from tests.shell import SH, run_sh, wait_until
-from tests.test_skills import REFUSED, SETUP, blocks, fake_key, read
+from tests.test_skills import REFUSED, SETUP, WIDEST, blocks, fake_key, read
 
 PLUGIN = Path(__file__).resolve().parent.parent / "plugins/toque"
 SCRIPT = PLUGIN / "scripts/store-key.sh"
@@ -58,8 +58,10 @@ LEADER = """
 import fcntl, json, os, signal, subprocess, sys, termios
 terminal = os.open(sys.argv[1], os.O_RDWR)
 fcntl.ioctl(terminal, termios.TIOCSCTTY, 0)
-# A Ctrl-C is not for this one. The program gets it, also when the tests run in the background, where it is ignored.
-signal.signal(signal.SIGINT, lambda *_: None)
+# The keys that send a signal are not for this one. The program gets them, also when the tests run in the background,
+# where they are ignored.
+for one in (signal.SIGINT, signal.SIGQUIT):
+    signal.signal(one, lambda *_: None)
 env = json.loads(sys.argv[2])
 program = subprocess.Popen(sys.argv[3:], stdin=terminal, stdout=terminal, stderr=terminal, env=env, cwd=env["HOME"])
 print(program.pid, flush=True)
@@ -164,6 +166,15 @@ class StoreCase(unittest.TestCase):
         self.env = {"HOME": str(self.home), "PATH": path, "TERM": "xterm", "LANG": with_accents(),
                     "SHELL": "/bin/bash"}  # fmt: skip
 
+    def tool(self, name: str, body: str):
+        """Put a program of the test in the place of one that the script runs."""
+        folder = self.tmp / "tools"
+        if not folder.is_dir():
+            folder.mkdir()
+            self.env["PATH"] = f"{folder}:{self.env['PATH']}"
+        (folder / name).write_text(f"#!/bin/sh\n{body}\n", encoding="utf-8")
+        (folder / name).chmod(0o755)
+
     def open(self, command: list) -> Terminal:
         terminal = Terminal(command, self.env)
         self.addCleanup(terminal.kill)
@@ -224,7 +235,15 @@ class TestTheScript(StoreCase):
         self.store(f" \x16\r\t{KEY} \x16\r ")
         self.assert_file_has(KEY)
 
+    def test_with_the_trace_of_the_shell_on_the_key_does_not_show(self):
+        terminal = self.open([self.sh, "-x", str(self.script)])
+        terminal.wait_for_the_question()
+        terminal.write(KEY + "\n")
+        self.end(terminal)
+        self.assert_file_has(KEY)
+
     def test_what_is_not_a_key_changes_nothing_and_is_asked_again(self):
+        self.env["LC_ALL"] = "en_US.UTF-8"  # where a bash 3.2 takes an `ñ` for a letter between the A and the Z
         key = NEW_KEY
         bad = [
             "", "   ", "toque", key[:99], key[:300] + " " + key[300:], key[:300] + "ñ" + key[300:], key + ";",
@@ -268,6 +287,36 @@ class TestTheScript(StoreCase):
                         os.kill(terminal.program, what)
                     self.end(terminal, code)
                     self.assertEqual(self.files(), before)
+
+    def test_a_signal_does_not_leave_it_half_done(self):
+        self.tool("mv", f'kill -HUP $PPID; kill -INT $PPID; kill -TERM $PPID; exec {shutil.which("mv")} "$@"')
+        self.store(KEY)
+        self.assert_file_has(KEY)
+        for name in self.PROFILES:
+            self.assertEqual(read(self.home / name), f"\n{LINE}\n")
+
+    def test_when_what_is_typed_cannot_be_hidden_it_asks_for_nothing(self):
+        stty = shutil.which("stty")
+        for refused in ("-echo", "-g"):
+            with self.subTest(refused):
+                self.tool("stty", f'[ "$1" != {refused} ] || exit 1\nexec {stty} "$@"')
+                code, shown, _ = self.open([self.sh, str(self.script)]).end()
+                self.assertEqual(code, 1)
+                self.assertIn("cannot hide what is typed", shown)
+                self.assertNotIn("Paste", shown)
+        self.assertEqual(self.files(), {})
+
+    @unittest.skipIf(os.geteuid() == 0, "this is root, in a home of root")
+    def test_root_in_the_home_of_another_is_told_to_go_without_sudo(self):
+        self.tool("id", "echo 0")
+        code, shown, _ = self.open([self.sh, str(self.script)]).end()
+        self.assertEqual(code, 1)
+        self.assertIn("without sudo", shown)
+        self.assertNotIn("Paste", shown)
+        self.assertEqual(self.files(), {})
+        self.tool("find", "echo it is of root")  # as in many containers, where root is the only one
+        self.store(KEY)
+        self.assert_file_has(KEY)
 
     def test_when_the_disk_is_full_the_old_key_stays(self):
         self.store(KEY)
@@ -329,9 +378,6 @@ class TestTheScript(StoreCase):
             self.assertEqual(read(self.home / name), "export OTHER=1\n")
 
     def test_the_shell_that_ran_it_counts_with_any_of_its_names(self):
-        tools = self.tmp / "tools"
-        tools.mkdir()
-        self.env["PATH"] = f"{tools}:{self.env['PATH']}"
         for said, profiles in (
             ("-bash", [".bashrc", ".profile"]), ("/usr/local/bin/bash", [".bashrc", ".profile"]),  # as macOS says it
             ("-fish", [".config/fish/config.fish"]), ("login", [".bashrc", ".profile"]), ("", [".bashrc", ".profile"]),
@@ -339,10 +385,18 @@ class TestTheScript(StoreCase):
             with self.subTest(said):
                 shutil.rmtree(self.home)
                 self.home.mkdir()
-                (tools / "ps").write_text(f"#!/bin/sh\necho '{said}'\n", encoding="utf-8")
-                (tools / "ps").chmod(0o755)
+                self.tool("ps", f"echo '{said}'")
                 self.store(KEY)
                 self.assertEqual(set(self.files()) - {".config/toque/env"}, set(profiles))
+
+    def test_fish_is_asked_without_its_configuration(self):
+        self.env["SHELL"] = "/usr/bin/fish"
+        self.tool("fish", """case " $* " in
+  *" --no-config "*) printf '\\n%s\\n' "$HOME/another/fish" ;;
+  *) : >"$HOME/its configuration ran" ;;
+esac""")
+        self.store(KEY)
+        self.assertEqual(set(self.files()), {".config/toque/env", "another/fish/config.fish"})
 
     def test_with_a_shell_that_it_does_not_know_it_says_the_line(self):
         for shell in ("/bin/ksh", ""):
@@ -374,6 +428,7 @@ class TestTheScript(StoreCase):
         code, shown, mode = self.open([self.sh, str(self.script)]).end()
         self.assertEqual((code, mode), (1, (True, True)))
         self.assertIn("in a terminal of your own", shown)
+        self.assertRegex(shown, "tmux.* counts as Claude's")
         self.assertNotIn("Paste", shown)
 
     def test_a_key_as_an_argument_is_not_taken(self):
@@ -391,13 +446,13 @@ class TestTheScript(StoreCase):
 
     def test_no_program_gets_the_key(self):
         # Not as an argument, nor in a variable: the ones of the script are exported if the person has them so.
-        names = ("ps", "stty", "mkdir", "mktemp", "mv", "rm", "grep", "zsh")  # all that it may run
+        names = ("id", "find", "ps", "stty", "mkdir", "mktemp", "mv", "rm", "grep", "zsh")  # all that it may run
         tools, log = self.tmp / "tools", self.tmp / "log"
         tools.mkdir()
         for name in names:
             real = shutil.which(name)
             if real:
-                log_it = f"printf '%s\\n' \"{name} $* $key $written\" >>'{log}'"
+                log_it = f"printf '%s\\n' \"{name} $* $key $written in $LC_ALL\" >>'{log}'"
                 (tools / name).write_text(f"#!{SH}\n{log_it}\nexec '{real}' \"$@\"\n", encoding="utf-8")
                 (tools / name).chmod(0o755)
         self.env.update(PATH=str(tools), SHELL="/bin/zsh", key="mine", written="mine")
@@ -407,6 +462,7 @@ class TestTheScript(StoreCase):
         for name in ("ps", "stty", "mkdir", "mktemp", "mv", "grep"):
             self.assertRegex(read(log), re.compile(f"^{name} ", re.M))
         self.assert_no_part_of_the_keys(read(log))
+        self.assertEqual({line.rsplit(" ", 1)[1] for line in read(log).splitlines() if " in " in line}, {"C"})
 
 
 class InAShell:
@@ -482,6 +538,18 @@ class InAShell:
         for name in self.profiles:
             self.assertEqual(read(self.home / name).count(self.line_of_a_profile), 1)
 
+    def test_the_short_line_of_the_usual_folder_works_and_is_not_cut(self):
+        manifest = json.loads(read(PLUGIN / ".claude-plugin/plugin.json"))
+        marketplace = json.loads(read(PLUGIN.parent.parent / ".claude-plugin/marketplace.json"))["name"]
+        folder = f".claude/plugins/cache/{marketplace}/{manifest['name']}/VERSION"
+        self.assertIn(f"`sh ~/{folder}/scripts/store-key.sh`", read(SETUP))
+        folder = folder.replace("VERSION", manifest["version"])
+        shutil.copytree(self.script.parent, self.home / folder / "scripts")
+        self.line = f"sh ~/{folder}/scripts/store-key.sh\n"
+        self.assertLessEqual(len(self.line.rstrip()), WIDEST)
+        self.store(KEY)
+        self.assert_stored(KEY)
+
     def test_the_line_is_whole_when_the_shell_was_busy(self):
         # As when it is pasted before the first prompt. macOS keeps some 1,000 characters, and the line has 100.
         terminal = self.start()
@@ -493,12 +561,13 @@ class InAShell:
         self.leave(terminal)
         self.assert_stored(KEY)
 
-    def test_a_ctrl_z_does_not_stop_it(self):
+    def test_a_ctrl_z_or_a_ctrl_backslash_does_not_stop_it(self):
         # After `fg`, bash and zsh give back a terminal that shows what is typed, and the key would be on the screen.
         terminal = self.start()
         terminal.write(self.line)
         terminal.wait_for_the_question()
         terminal.write("\x1a")
+        terminal.write("\x1c")
         terminal.write(KEY + "\n")
         self.leave(terminal)
         self.assert_stored(KEY)
@@ -578,6 +647,12 @@ class TestInFish(InAShell, StoreCase):
     profiles = [".config/fish/config.fish"]
     line_of_a_profile = LINE.replace("|| .", "|| source")
     history = "history"
+
+    def setUp(self):
+        super().setUp()
+        # Without these, it reads the manuals of the system in the background, and writes here after the test has ended.
+        for folder in (".cache", ".local/share"):
+            (self.home / folder / "fish/generated_completions").mkdir(parents=True)
 
     def test_the_folder_of_its_profile_can_be_another(self):
         self.env["XDG_CONFIG_HOME"] = str(self.home / "una carpeta ñ")

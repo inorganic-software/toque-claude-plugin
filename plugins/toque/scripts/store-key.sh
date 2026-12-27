@@ -12,6 +12,8 @@
 #
 # It ends with 0 when the key was stored, and with another number when it was not.
 
+# With `sh -x`, the key would be on the screen.
+set +x
 # Bytes, not letters: the ranges in the patterns below must mean ASCII.
 LC_ALL=C
 export LC_ALL
@@ -41,13 +43,22 @@ trap cleanup EXIT
 trap 'exit 129' HUP
 trap 'say; exit 130' INT
 trap 'say; exit 143' TERM
-# With a Ctrl-Z it would stop, and after `fg` some shells give back a terminal that shows what is typed.
-trap '' TSTP
+# With a Ctrl-Z it would stop, and after `fg` some shells give back a terminal that shows what is typed. A Ctrl-\ would
+# end it with no time to give the terminal back.
+trap '' QUIT TSTP
 
 [ $# -eq 0 ] || die "This takes nothing after its name. If it was the API key, it is in the history of your terminal now: revoke it at $DASHBOARD and make another."
 [ -n "${HOME:-}" ] || die "HOME is not set, so there is no place to store the key."
-if [ ! -t 0 ] || [ ! -t 1 ] || [ -n "${CLAUDE_CODE_CHILD_SESSION:-}" ] || ! (: </dev/tty) 2>/dev/null; then
-  die "The API key is asked for only in a terminal of your own, outside Claude Code, so that it is not in the conversation. Nothing was changed. Open a terminal, and paste the same line there."
+alone="The API key is asked for only in a terminal of your own, outside Claude Code, so that it is not in the conversation. Nothing was changed."
+if [ ! -t 0 ] || [ ! -t 1 ] || ! (: </dev/tty) 2>/dev/null; then
+  die "$alone Open a terminal, and paste the same line there."
+fi
+if [ -n "${CLAUDE_CODE_CHILD_SESSION:-}" ]; then
+  die "$alone This one was opened by Claude, or from something that Claude opened, as a tmux or an editor, and it counts as Claude's. Open one from your system, and paste the same line there."
+fi
+# On macOS, sudo keeps the home of the person. In a container, root may be the only one, in a home of its own.
+if [ "$(id -u)" = 0 ] && [ -z "$(find "$HOME/." -prune -user 0 2>/dev/null)" ]; then
+  die "This runs as root, and $HOME is of another user, who could not read the key. Nothing was changed. Run the same line without sudo."
 fi
 if ! { saved=$(stty -g </dev/tty) && stty -echo </dev/tty; }; then
   die "This terminal cannot hide what is typed, so the key is not asked for."
@@ -120,8 +131,10 @@ could_not() { die "Could not write $file. $1 If a key was there, it is as it was
 if ! { mkdir -p "${file%/*}" && new=$(mktemp "$file.XXXXXX"); }; then
   could_not "The error above says why."
 fi
-# echo is a part of every sh, so the key is not an argument of a program.
-{ echo "export TOQUE_API_KEY=$key" >"$new"; } 2>/dev/null
+# echo is a part of every sh, so the key is not an argument of a program. And it goes in a subshell whose output is the
+# file until it ends: when the disk is full, the sh of macOS keeps what it could not write, and writes it later wherever
+# its output leads by then. Here, that would be the screen.
+(exec >"$new" && echo "export TOQUE_API_KEY=$key") 2>/dev/null
 read -r written <"$new"
 [ "$written" = "export TOQUE_API_KEY=$key" ] || could_not "The disk may be full."
 # A link may lead to a folder that is in git, so the file takes its place. mv would put it inside a folder.
@@ -136,7 +149,7 @@ new=
 loaded=
 for profile in "$@"; do
   mkdir -p "${profile%/*}" 2>/dev/null
-  if grep -qxF -e "$line" "$profile" 2>/dev/null || { printf '\n%s\n' "$line" >>"$profile"; } 2>/dev/null; then
+  if grep -qxF -e "$line" "$profile" 2>/dev/null || (exec >>"$profile" && printf '\n%s\n' "$line") 2>/dev/null; then
     loaded=$loaded${loaded:+ and }$profile
   else
     say "Could not write in $profile. Add this line to it:"

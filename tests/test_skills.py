@@ -188,7 +188,8 @@ class TestSetup(unittest.TestCase):
     def test_the_line_that_stores_the_key_is_alone_and_only_for_the_person(self):
         text = read(SETUP)
         self.assertIn('\n```sh\nsh "${CLAUDE_PLUGIN_ROOT}/scripts/store-key.sh"\n```\n', text)
-        self.assertEqual(text.count("store-key.sh"), 1)
+        self.assertEqual(text.count("store-key.sh"), 2)  # that one, and the short one, that test_store_key.py runs
+        self.assertIn("When it says `Paste the API key`, and not before,", text)
         self.assertIn("**Never run that script yourself.**", text)
         self.assertNotIn("store-key", frontmatter(SETUP)["allowed-tools"])
 
