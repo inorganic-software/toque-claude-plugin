@@ -7,9 +7,11 @@ import json
 import locale
 import os
 import re
+import select
 import shutil
 import signal
 import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -19,9 +21,7 @@ from pathlib import Path
 if os.name == "nt":
     raise unittest.SkipTest("on Windows the key goes in the environment of the user, with PowerShell")
 
-import fcntl
 import pty
-import resource
 import termios
 
 from tests.shell import SH, run_sh, wait_until
@@ -51,22 +51,33 @@ def with_accents() -> str:
         locale.setlocale(locale.LC_CTYPE, before)
 
 
+# What opens the terminal and starts the program in it, with only the environment that it is given. macOS takes a
+# terminal away from everybody when the one that opened it ends, so this one stays until the test has seen how the
+# program left it. It says the number of the program and, when that ends, its code.
+LEADER = """
+import fcntl, json, os, signal, subprocess, sys, termios
+terminal = os.open(sys.argv[1], os.O_RDWR)
+fcntl.ioctl(terminal, termios.TIOCSCTTY, 0)
+# A Ctrl-C is not for this one. The program gets it, also when the tests run in the background, where it is ignored.
+signal.signal(signal.SIGINT, lambda *_: None)
+env = json.loads(sys.argv[2])
+program = subprocess.Popen(sys.argv[3:], stdin=terminal, stdout=terminal, stderr=terminal, env=env, cwd=env["HOME"])
+print(program.pid, flush=True)
+print(program.wait(), flush=True)
+sys.stdin.read()
+"""
+
+
 class Terminal:
     """A program in a pseudo-terminal, which keeps all that it shows."""
 
-    def __init__(self, command: list, env: dict, prepare=lambda: None):
+    def __init__(self, command: list, env: dict):
         self.master, self.slave = pty.openpty()
-
-        def take_the_terminal():
-            fcntl.ioctl(0, termios.TIOCSCTTY, 0)
-            # When the tests run in the background, a Ctrl-C is ignored, and it would be in the program too.
-            signal.signal(signal.SIGINT, signal.SIG_DFL)
-            prepare()
-
-        self.process = subprocess.Popen(
-            command, stdin=self.slave, stdout=self.slave, stderr=self.slave, env=env, cwd=env["HOME"],
-            start_new_session=True, preexec_fn=take_the_terminal,
+        self.leader = subprocess.Popen(
+            [sys.executable, "-I", "-S", "-c", LEADER, os.ttyname(self.slave), json.dumps(env), *command],
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, bufsize=0, start_new_session=True,
         )  # fmt: skip
+        self.program = int(self.leader.stdout.readline())
         self.shown = b""
         self.reader = threading.Thread(target=self._read, daemon=True)
         self.reader.start()
@@ -85,6 +96,8 @@ class Terminal:
 
     def mode(self) -> tuple:
         """Whether the terminal gives whole lines, which the editor of a shell turns off, and whether it shows them."""
+        if self.leader.poll() is not None:
+            raise AssertionError("macOS has no answer once the leader has ended, although Linux does")
         flags = termios.tcgetattr(self.slave)[3]
         return bool(flags & termios.ICANON), bool(flags & termios.ECHO)
 
@@ -103,23 +116,30 @@ class Terminal:
         while data:
             data = data[os.write(self.master, data):]
 
+    def _ends_in(self, seconds: float) -> bool:
+        return bool(select.select([self.leader.stdout], [], [], seconds)[0])
+
     def end(self) -> tuple:
-        """Wait for the end of the program. Returns its code and what it showed."""
-        self.process.wait(LIMIT)
-        mode = self.mode()
+        """Wait for the end of the program. Returns its code, what it showed and the mode that it left."""
+        if not self._ends_in(LIMIT):
+            raise AssertionError("the program never ended")
+        code, mode = int(self.leader.stdout.readline()), self.mode()
         self._close()
-        shown = self.shown.decode("utf-8", "replace").replace("\r\n", "\n")
-        return self.process.returncode, shown, mode
+        return code, self.shown.decode("utf-8", "replace").replace("\r\n", "\n"), mode
 
     def _close(self):
+        self.leader.stdin.close()  # the leader ends
+        self.leader.wait(LIMIT)
+        self.leader.stdout.close()
         os.close(self.slave)
         self.reader.join(LIMIT)
         os.close(self.master)
 
     def kill(self):
-        if self.process.poll() is None:
-            os.killpg(self.process.pid, signal.SIGKILL)
-            self.process.wait(LIMIT)
+        if self.leader.poll() is None:
+            if not self._ends_in(0):
+                os.kill(self.program, signal.SIGKILL)
+            self.leader.kill()  # and what a shell was running in the terminal gets a HUP
             self._close()
 
 
@@ -144,8 +164,8 @@ class StoreCase(unittest.TestCase):
         self.env = {"HOME": str(self.home), "PATH": path, "TERM": "xterm", "LANG": with_accents(),
                     "SHELL": "/bin/bash"}  # fmt: skip
 
-    def open(self, command: list, prepare=lambda: None) -> Terminal:
-        terminal = Terminal(command, self.env, prepare)
+    def open(self, command: list) -> Terminal:
+        terminal = Terminal(command, self.env)
         self.addCleanup(terminal.kill)
         return terminal
 
@@ -173,8 +193,9 @@ class TestTheScript(StoreCase):
 
     PROFILES = (".bashrc", ".profile")
 
-    def ask(self, *arguments: str, prepare=lambda: None) -> Terminal:
-        terminal = self.open([self.sh, str(self.script), *arguments], prepare)
+    def ask(self, *before: str) -> Terminal:
+        """Start it, by the command that is given if there is one, and wait for its question."""
+        terminal = self.open([*before, self.sh, str(self.script)])
         terminal.wait_for_the_question()
         return terminal
 
@@ -185,8 +206,8 @@ class TestTheScript(StoreCase):
         self.assert_no_part_of_the_keys(shown)
         return shown
 
-    def store(self, key: str, code: int = 0, prepare=lambda: None) -> str:
-        terminal = self.ask(prepare=prepare)
+    def store(self, key: str, code: int = 0, *before: str) -> str:
+        terminal = self.ask(*before)
         terminal.write(key + "\n")
         return self.end(terminal, code)
 
@@ -244,18 +265,16 @@ class TestTheScript(StoreCase):
                         terminal.write(what)
                     else:
                         terminal.write(NEW_KEY[:200])
-                        terminal.process.send_signal(what)
+                        os.kill(terminal.program, what)
                     self.end(terminal, code)
                     self.assertEqual(self.files(), before)
 
     def test_when_the_disk_is_full_the_old_key_stays(self):
-        def no_file_may_grow():
-            signal.signal(signal.SIGXFSZ, signal.SIG_IGN)  # and that is an error, as on a disk that is full
-            resource.setrlimit(resource.RLIMIT_FSIZE, (0, resource.RLIM_INFINITY))
-
         self.store(KEY)
         before = self.files()
-        self.assertIn(f"Could not write {self.file}", self.store(NEW_KEY, 1, no_file_may_grow))
+        # No file may grow, and that is an error, as on a disk that is full.
+        full = (self.sh, "-c", "trap '' XFSZ; ulimit -f 0; exec \"$@\"", "sh")
+        self.assertIn(f"Could not write {self.file}", self.store(NEW_KEY, 1, *full))
         self.assertEqual(self.files(), before)
 
     def test_a_file_that_others_can_read_never_holds_the_key(self):
