@@ -477,8 +477,8 @@ def _one_message(outcome: shop.Outcome, lines: list[str]) -> list[Finding]:
     if "" in outcome.keys:
         return [wrong("a message went out with no X-Idempotency-Key")]
     if outcome.messages > 1:
-        return [wrong(f"one order was {outcome.messages} messages, each with its key. It was made ready again, an answer "
-                      "was lost, and the shop was started again")]  # fmt: skip
+        return [wrong(f"one order was {outcome.messages} messages, each with its key. It was made ready again, "
+                      "an answer was lost, and the shop was started again")]  # fmt: skip
     return []
 
 
