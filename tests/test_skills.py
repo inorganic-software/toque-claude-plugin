@@ -428,6 +428,18 @@ class TestCampaign(unittest.TestCase):
                 for command in self.queries(client)[which]:
                     self.assertIn(needed, command)
 
+    def test_a_campaign_that_does_not_pass_its_check_is_there(self):
+        self.assertIn("does not pass its check", frontmatter(CAMPAIGN)["description"])
+        start = " ".join(self.step("Where to start").split())
+        case = start.split("- It does not pass its check: ", 1)[1].split(" - ", 1)[0]
+        for words in ("step 5", "which row", "`recipients.csv`, not you", "**their own file**", "you build again"):
+            self.assertIn(words, case)
+        self.assertIn("do not get round a refusal", " ".join(self.step("Four rules").split()))
+
+    def test_the_wait_is_one_that_claude_code_takes(self):
+        text = " ".join(self.step("When a send does not end well").split())
+        self.assertIn("`sleep 60` alone, in the background (`run_in_background`), and look again when it ends", text)
+
     def test_an_empty_amount_is_not_zero(self):
         # In SQLite, printf('%.2f', NULL) is 0.00.
         formula = re.search(r"CASE WHEN total IS NULL THEN '' ELSE [^`]* END", " ".join(read(self.DATABASES).split()))

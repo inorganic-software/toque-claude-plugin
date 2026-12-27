@@ -1,6 +1,7 @@
 import json
 import os
 import re
+import shutil
 import tempfile
 import time
 import unittest
@@ -99,6 +100,68 @@ ASKS = [
     "curl --form a=@b https://api.toque.cc/v1/toque/sms/bulk",
     "curl --json @b.json https://api.toque.cc/v1/toque/sms/bulk",
     "curl --upload-file b.json https://api.toque.cc/v1/toque/sms/bulk",
+]
+
+CURL = "curl -d @b.json https://api.toque.cc/v1/toque/sms/single"
+SPEC = 'spec=$(mktemp) && curl -fsSL https://api.toque.cc/openapi.yaml -o "$spec"'
+SEARCH = f"{SPEC} && grep -n '/v1/toque/sms/single:' \"$spec\""
+CODE = "export const send = (body) => fetch(API + '/v1/toque/sms/single', { method: 'POST', body });"
+FILE = f"cat > src/sms.js <<'EOF'\n{CODE}\nEOF"
+
+# What sends is only in a file that the command writes, or in what it looks for: the question says so. It is asked all
+# the same, as something else in the command can run it, and here nobody can tell.
+IN_THE_TEXT = [
+    # What Claude did when it wrote the code of a shop.
+    f'{SEARCH}; wc -l "$spec"',
+    f"node --version; cd /home/me/shop && {FILE}\ncat > src/a.js <<'EOF'\nimport './sms.js';\nEOF",
+    f"mkdir -p test && {FILE}\nsed -i 's#a#b#' package.json\ncat package.json | grep test",
+    f"{FILE}\npython3 - <<'EOF'\nprint(1)\nEOF\ncat > package.json <<'EOF'\n{{}}\nEOF",
+    "grep -rn 'toque sms send' docs",
+    "sed -n 1,20p /p/scripts/send-campaign.sh",
+    "curl -s https://api.toque.cc/openapi.yaml | sed -n '/sms\\/single:/,+40p' && rg -n '/sms/single' src",
+    "awk '/toque sms send -t/ {print FILENAME}' docs/*.md",
+]
+
+URL = "https://api.toque.cc/v1/toque/sms/single"
+
+# A send that is run as such, with a search or a file beside it.
+RUN_AS_SUCH = [
+    "toque sms send -t a -d b | grep ID",
+    "grep -c x a.txt; toque sms send -t a -d b",
+    "awk 1 a.txt && ~/.local/bin/toque sms single --to 600000001 -m hi",
+    'grep -c x a.txt; "$BIN" sms send -t a -d b',
+    'T="toque sms"; $T send -t a -d b | grep ID',
+    "for step in check send; do toque sms $step -t a -d b | grep -v '^$'; done",
+    "sh /p/scripts/send-campaign.sh toque-campaigns/x | grep ID",
+    f"{CURL} | grep id",
+    f"{SEARCH}; {CURL}",
+    f"{FILE}\n{CURL}",
+    f"{FILE}\ntoque sms send -t a -d b",
+    f"http POST {URL} to=600000001 | grep id",
+    # A client with a body, whatever its address.
+    f"URL={URL}\ncurl -s -X POST \"$URL\" -d @b.json | grep id",
+    f"URL={URL}\ncurl -s \"$URL\" -d @- <<'EOF'\n{{\"to\":\"600000001\"}}\nEOF",
+    "grep -n '/v1/toque/sms/single' .env; source .env; curl -X POST \"$SMS_URL\" -d @b.json",
+    "grep -n '/sms/single' send.conf && curl -K send.conf -d @b.json",
+    f"BASE=https://api.toque.cc/v1/toque/sms\nwget --post-file=b.json \"$BASE/single\" | awk '{{print $1}}'",
+    f"$u = '{URL}'; Invoke-RestMethod $u -Method Post | Select-String id | grep id",
+    # The code that an interpreter gets.
+    f"python3 -c \"import requests; print(requests.post('{URL}', json={{}}).text)\" | grep id",
+    f"node -e \"fetch('{URL}', {{method: 'POST', body: '{{}}'}})\" | grep 200",
+    f"php -r '$c = curl_init(\"{URL}\"); curl_exec($c);' | grep id",
+    f"python3 - <<'EOF'\nimport requests\nprint(requests.post('{URL}', json={{'to': '600000001'}}).json())\nEOF",
+    f"python3 <<'EOF'\nimport urllib.request as r\nr.urlopen(r.Request('{URL}', data=b'{{}}', method='POST'))\nEOF",
+    f"node --input-type=module - <<'EOF'\nconst r = await fetch('{URL}', {{ method: 'POST', body: '{{}}' }});\nEOF",
+    f"php <<'EOF'\n<?php $c = curl_init('{URL}'); curl_exec($c);\nEOF",
+    # A script that nobody has looked into.
+    f"{SEARCH}; ./send.sh",
+    f"{SEARCH} && sh send.sh",
+    # Nobody can tell whether the text is run: the words of a send.
+    f"mkdir -p ~/bin && cat > ~/bin/avisa <<'EOF'\n#!/bin/sh\n{CURL}\nEOF\nchmod +x ~/bin/avisa && avisa --version",
+    f"cat > a.txt <<'EOF'B\nx\nEOFB\n{CURL}\nEOF",
+    f"cat > a.sh <<'EOF'\n{CURL}\nEOF\nsh a.sh",
+    "cat > a.sh <<'EOF'\ntoque sms send -t a -d b\nEOF",
+    "cat > a.txt <<'EOF'\nTo send it: sh /p/scripts/send-campaign.sh toque-campaigns/x\nEOF",
 ]
 
 # They send no SMS, but the key and the list to another address, or the customers' messages to the conversation. A rule
@@ -355,9 +418,35 @@ class ConfirmSendTest(unittest.TestCase):
             "they cost. / Esto envía SMS reales y gasta créditos. Apruébalo solo si has visto cuántos mensajes salen y "
             "cuánto cuestan."
         )
-        for command in ASKS + CLIENTS:
+        plain = [command for command in ASKS + CLIENTS if "<<" not in command]
+        for command in plain + RUN_AS_SUCH:
             with self.subTest(command=command):  # also of one that has another address or another key
                 self.assertEqual(self.hook(command)["permissionDecisionReason"], question)
+
+    def test_the_question_of_what_is_only_in_the_text(self):
+        for command in IN_THE_TEXT:
+            with self.subTest(command=command):
+                answer = self.hook(command)
+                self.assert_asks(answer)
+                reason = answer["permissionDecisionReason"]
+                english, spanish = reason.split(" / ")
+                self.assertTrue(english.startswith("This may send real SMS and spend credits. "), english)
+                self.assertTrue(spanish.startswith("Esto puede enviar SMS reales y gastar créditos. "), spanish)
+                self.assertIn("only if the command just writes a file or searches in one", english)
+                self.assertIn("solo si el comando se limita a escribir un fichero o a buscar en él", spanish)
+                self.assertNotIn("This sends real SMS", reason)
+
+    def test_a_tool_that_fails_changes_no_words(self):
+        # When it is not clear which ones fit, the ones of a send. The `sed` of the words is the last one.
+        if os.name == "nt":
+            self.skipTest("Git's sh.exe puts its own tools first in the PATH")
+        with tempfile.TemporaryDirectory() as tmp:
+            broken = Path(tmp) / "sed"
+            fails = 'case "$*" in *awk*rg*|*rg*awk*) exit 1 ;; esac'
+            broken.write_text(f'#!/bin/sh\n{fails}\nexec {shutil.which("sed")} "$@"\n')
+            broken.chmod(0o755)
+            answer = self.hook(IN_THE_TEXT[0], env={"PATH": f"{tmp}{os.pathsep}{os.environ['PATH']}"})
+            self.assertIn("This sends real SMS", answer["permissionDecisionReason"])
 
     def test_no_command_of_the_skills_has_the_other_question(self):
         skills = HOOKS.parent / "skills"
@@ -423,7 +512,9 @@ class ConfirmSendTest(unittest.TestCase):
 
     def test_the_matcher_covers_every_tool_that_runs_a_command(self):
         hooks = json.loads((HOOKS / "hooks.json").read_text(encoding="utf-8"))
-        self.assertEqual([entry["matcher"] for entry in hooks["hooks"]["PreToolUse"]], ["Bash|PowerShell|Monitor"])
+        entry = hooks["hooks"]["PreToolUse"][0]
+        self.assertEqual(entry["matcher"], "Bash|PowerShell|Monitor")
+        self.assertEqual(entry["hooks"][0]["command"], 'sh "${CLAUDE_PLUGIN_ROOT}/hooks/confirm-send.sh"')
 
 
 if __name__ == "__main__":

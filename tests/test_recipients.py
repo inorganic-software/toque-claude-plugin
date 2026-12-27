@@ -1729,6 +1729,81 @@ class BuildTest(CampaignTest):
         (self.out / ".git").mkdir()
         self.assertIn("init", self.refuses("build", source, "--phone", "movil", "--out", self.out))
 
+    def test_build_notes_the_file_that_the_list_came_from(self):
+        notes = self.dir / "campaigns/.sources"
+        first = self.write("clientes de María.csv", "movil\n600000001\n")
+        self.assertFalse(notes.exists())
+        for source in (first, first, self.dir / "campaigns/.." / first.name):
+            self.assertEqual(self.run_script("build", source, "--phone", "movil", "--out", self.out)[0], 0)
+            self.assertEqual(notes.read_bytes().decode("utf-8"), f"{first}\n")
+        self.build("b.csv", "movil\n600000002\n", "--phone", "movil")
+        self.assertEqual(notes.read_bytes().decode("utf-8"), f"{first}\n{self.dir / 'b.csv'}\n")
+
+    def test_a_relative_path_is_noted_whole(self):
+        self.write("a.csv", "movil\n600000001\n")
+        command = [sys.executable, "-I", str(SCRIPT), "build", "a.csv", "--phone", "movil", "--out", str(self.out)]
+        subprocess.run(command, cwd=self.dir, capture_output=True, check=True, timeout=60)
+        noted = (self.dir / "campaigns/.sources").read_bytes().decode("utf-8").rstrip("\n")
+        self.assertTrue(os.path.isabs(noted))
+        self.assertTrue(os.path.samefile(noted, self.dir / "a.csv"))
+
+    def test_what_is_not_noted(self):
+        notes = self.dir / "campaigns/.sources"
+        (self.out / "source.csv").write_text("movil\n600000001\n", encoding="utf-8")
+        self.assertEqual(self.run_here("build", self.out / "source.csv", "--phone", "movil", "--out", self.out)[0], 0)
+        self.assertFalse(notes.exists())  # what is in the folder of the campaigns is locked by its place
+        (self.out / "source.csv").unlink()
+        self.refuses_to_build("a.csv", "movil\n600000001\n", "--phone", "telefono")
+        self.assertFalse(notes.exists())  # no list came from it
+
+    @unittest.skipIf(os.name == "nt", "Windows has no such names")
+    def test_an_odd_path_breaks_nothing(self):
+        notes = self.dir / "campaigns/.sources"
+        for name, noted in (('the "good" one\'s.csv', True), ("a\nb.csv", False), ("a\rb.csv", False)):
+            with self.subTest(name):
+                self.build(name, "movil\n600000001\n", "--phone", "movil")
+                text = notes.read_bytes().decode("utf-8")
+                self.assertEqual(f"{self.dir / name}\n" in text, noted)
+                self.assertEqual(text.count("\n"), 1)
+
+    @unittest.skipUnless(sys.platform == "linux", "a name that is not text")
+    def test_a_name_in_another_encoding_is_noted_as_it_is(self):
+        source = os.path.join(os.fsencode(self.dir), b"clientes a\xf1o.csv")
+        with open(source, "wb") as file:
+            file.write(b"movil\n600000001\n")
+        self.assertEqual(self.run_script("build", os.fsdecode(source), "--phone", "movil", "--out", self.out)[0], 0)
+        self.assertEqual((self.dir / "campaigns/.sources").read_bytes(), source + b"\n")
+
+    def test_a_note_that_cannot_be_written_stops_no_build(self):
+        notes = self.dir / "campaigns/.sources"
+        notes.mkdir()
+        self.build("a.csv", "movil\n600000001\n", "--phone", "movil")
+        self.assertEqual(self.table(), [["phone"], ["600000001"]])
+        notes.rmdir()
+        with mock.patch.object(recipients.os, "open", side_effect=PermissionError(errno.EACCES, "Permission denied")):
+            with mock.patch.object(recipients, "_write_files"):
+                source = self.write("b.csv", "movil\n600000002\n")
+                code, _, err = self.run_here("build", source, "--phone", "movil", "--out", self.out)
+        self.assertEqual((code, err), (0, ""))
+
+    def test_the_note_is_the_last_thing_and_at_the_end(self):
+        notes = self.dir / "campaigns/.sources"
+        notes.write_bytes(b"/home/me/old.csv")  # somebody corrected it, and left no line end
+        self.build("a.csv", "movil\n600000001\n", "--phone", "movil")
+        self.assertEqual(notes.read_bytes().decode("utf-8"), f"/home/me/old.csv\n{self.dir / 'a.csv'}\n")
+        before = notes.read_bytes()
+        source = self.write("b.csv", "movil\n600000002\n")
+        with mock.patch.object(recipients, "_write_files", side_effect=OSError(errno.ENOSPC, "No space left")):
+            self.assertEqual(self.run_here("build", source, "--phone", "movil", "--out", self.out)[0], 1)
+        self.assertEqual(notes.read_bytes(), before)
+
+    @unittest.skipIf(os.name == "nt", "a link needs permissions in Windows")
+    def test_a_note_that_is_a_link_is_not_followed(self):
+        other = self.write("other.txt", "keep\n")
+        (self.dir / "campaigns/.sources").symlink_to(other)
+        self.build("a.csv", "movil\n600000001\n", "--phone", "movil")
+        self.assertEqual(other.read_text(encoding="utf-8"), "keep\n")
+
     def test_build_makes_no_folder(self):
         # With an error in its path, the data would be out of the folder that git leaves out.
         source = self.write("a.csv", "movil\n600000001\n")

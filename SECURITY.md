@@ -33,6 +33,10 @@ The hook does not see a send that is inside a script or a program of yours, and 
 for Windows, where there is no `sh`. That is known, and the [README](README.md#before-an-sms-goes-out) says it. Another
 way to send that it does not see is worth telling us.
 
+The hook that locks the lists stops the ordinary ways to open them, against a slip of Claude, and not all the ways: it
+does not see a script that opens a list, nor a copy of it. The [README](README.md#what-claude-does-not-open) says what
+is locked, what is asked and what is only an instruction. An ordinary way that goes through is worth telling us.
+
 ## Which versions get corrections
 
 The last one. A correction is a new version: `claude plugin update toque@inorganic`.

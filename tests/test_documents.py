@@ -183,14 +183,36 @@ class TestTheTwoReadmes(unittest.TestCase):
                 with self.subTest(path.name, word=word):
                     self.assertIn(word, " ".join(read(path).split()))
 
-    def test_the_question_is_the_one_of_the_hook(self):
-        hook = read(PLUGIN / "hooks/confirm-send.sh")
-        for path, question in (
-            (ENGLISH, "This sends real SMS and spends credits"), (SPANISH, "Esto envía SMS reales y gasta créditos"),
-            (SHORT, "This sends real SMS and spends credits"),
+    def test_what_is_locked_is_said_as_it_is(self):
+        for path, words in (
+            (ENGLISH, ("They are locked", "Claude Code asks you", "only an instruction", "a slip of Claude",
+                       "a script that opens the file, a copy with another name")),
+            (SPANISH, ("Tienen un candado", "Claude Code te pregunta", "solo una instrucción", "un despiste de Claude",
+                       "un script que abre el fichero, una copia con otro nombre")),
+            (SHORT, ("a slip of Claude", "a script that opens them, nor a copy")),
+            (SECURITY, ("a slip of Claude", "a script that opens a list, nor a copy")),
+            (CHANGELOG, ("a slip of Claude", "a script that opens them, nor a copy")),
         ):  # fmt: skip
-            self.assertIn(question, " ".join(read(path).split()))
-            self.assertIn(question, hook)
+            for word in words:
+                with self.subTest(path.name, word=word):
+                    self.assertIn(word, " ".join(read(path).split()))
+        for path in (ENGLISH, SPANISH):
+            self.assertIn("`toque-campaigns/.sources`", read(path))
+        self.assertIn('_SOURCES = ".sources"', read(PLUGIN / "scripts/recipients.py"))
+
+    def test_the_question_is_the_one_of_the_hook(self):
+        for name, path, question in (
+            ("confirm-send.sh", ENGLISH, "This sends real SMS and spends credits"),
+            ("confirm-send.sh", SPANISH, "Esto envía SMS reales y gasta créditos"),
+            ("confirm-send.sh", SHORT, "This sends real SMS and spends credits"),
+            ("confirm-send.sh", ENGLISH, "This may send real SMS and spend credits"),
+            ("confirm-send.sh", SPANISH, "Esto puede enviar SMS reales y gastar créditos"),
+            ("lock-lists.sh", ENGLISH, "This can show Claude your customers' data"),
+            ("lock-lists.sh", SPANISH, "Esto puede enseñarle a Claude los datos de tus clientes"),
+        ):
+            with self.subTest(path.name, question=question):
+                self.assertIn(question, " ".join(read(path).split()))
+                self.assertIn(question, read(PLUGIN / "hooks" / name))
 
     def test_what_is_needed_is_what_the_scripts_ask_for(self):
         lowest = re.search(r"has to be ([\d.]+) or later", read(PLUGIN / "scripts/send-campaign.sh"))[1]

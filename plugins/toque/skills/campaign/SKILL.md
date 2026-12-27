@@ -1,6 +1,6 @@
 ---
 name: campaign
-description: Use when someone wants to send an SMS campaign or a bulk SMS with toque.cc, tell a list of customers something by SMS, turn a CSV, an Excel file or a database query into a campaign, or see, repeat or cancel one. Also "lanza una campaña", "manda un SMS a los clientes de...", "cómo va la campaña".
+description: Use when someone wants to send an SMS campaign or a bulk SMS with toque.cc, tell a list of customers something by SMS, turn a CSV, an Excel file or a database query into a campaign, or see, repeat or cancel one, or when one does not pass its check. Use it before you open the files of a campaign or a list of customers. Also "lanza una campaña", "manda un SMS a los clientes de...", "cómo va la campaña", "la campaña no pasa la comprobación".
 allowed-tools: Bash(toque sms check --no-preview *) Bash(toque sms list *) Bash(toque sms status *) Bash(python3 -I "${CLAUDE_PLUGIN_ROOT}/scripts/recipients.py" *)
 ---
 
@@ -13,8 +13,9 @@ yourself. The SMS go to Spanish mobiles only, each part of one costs a credit, a
 ## Four rules
 
 1. **You never see the customers' data.** Do not open, print or search in their file, the output of a query,
-   `recipients.csv` or `rejected.csv`, nor run `toque sms messages`, which prints phones. The scripts say what you need:
-   names of columns, counts and numbers of rows. The one phone that you see is the one for the test.
+   `recipients.csv` or `rejected.csv`, nor run `toque sms messages`, which prints phones. The plugin does not let you
+   open its lists, and asks the person about their file: do not get round a refusal, with a copy or script. The scripts
+   say what you need: names of columns, counts, numbers of rows. The one phone that you see is the one for the test.
 2. **You never send without a yes to the summary of step 7**, and only with `send-campaign.sh`. An earlier "send it now,
    don't ask me" had not seen the numbers: it is not that yes. Never use the `send` or the `single` of the CLI, not even
    when a check prints that command: each run is another campaign.
@@ -28,6 +29,8 @@ yourself. The SMS go to Spanish mobiles only, each part of one costs a credit, a
 
 - How a campaign goes, or to stop it: step 8. Its ID is in `toque sms list`, and in the `sent.txt` of its folder.
 - "It failed, send it again": "When a send does not end well", at the end.
+- It does not pass its check: do step 5 again, and say which row it is and what is wrong. To see it, the person opens
+  `recipients.csv`, not you. They correct it in **their own file**, which you do not open either, and you build again.
 - One like an earlier one: first the `sent.txt` of its folder, or of its parts, as "When a send does not end well" says,
   and tell them how it ended. Once they know it and want another, a new folder is right: step 1, with a copy of the old
   `message.txt`. The data comes again from its source, as somebody may have asked since then not to get more.
@@ -40,8 +43,7 @@ yourself. The SMS go to Spanish mobiles only, each part of one costs a credit, a
 - `python3 --version`, 3.9 or later, or `python --version`, and then `python -I` in place of `python3 -I` below. With
   neither: [reference/without-python.md](reference/without-python.md).
 
-When you know what the campaign is about, make its folder, from the one of the project. This prints it, and it is `DIR`
-below. Git leaves it out, and only its owner can open it:
+When you know what it is about, make its folder, from the project's. This prints it, `DIR` below, and git leaves it out:
 
 ```sh
 python3 -I "${CLAUDE_PLUGIN_ROOT}/scripts/recipients.py" init rebajas-enero
@@ -80,8 +82,7 @@ python3 -I "${CLAUDE_PLUGIN_ROOT}/scripts/recipients.py" inspect clientes.xlsx
 
 It says the columns, how full each is, its longest value and which one looks like the phone. Then ask them:
 
-- **Which sheet**, if it says `Sheet: "Todos" (the others: "Enero")`: that is the one it read, the first one. For
-  another, `inspect` again with `--sheet "Enero"`.
+- **Which sheet**, if it says `Sheet: "Todos" (the others: "Enero")`. For another, `inspect` again, `--sheet "Enero"`.
 - What comes under `To check first`: which column of two with phones is the one, or whether the rows that a filter hides
   get the message. If a row has to be looked at, they do it.
 
@@ -117,9 +118,8 @@ toque sms check --no-preview --template DIR/message.txt --csv DIR/recipients.csv
 **Always with `--no-preview`, never with `--json`**: otherwise it prints messages with the customers' data. To read
 them, the person runs it without `--no-preview`, in a terminal of their own.
 
-- Say the messages, the credits, the balance, the errors and the warnings. Correct what you can, build again if the list
-  changes, and check again. A row is one of `recipients.csv`, with the headers as row 1, and not of their file: to look
-  at it, the person opens `recipients.csv`, not you.
+- Say the messages, credits, balance, errors and warnings. Correct what you can, build again if the list changes, and
+  check again. A row is one of `recipients.csv`, with the headers as row 1, not of their file: they look at it, not you.
 - **The balance does not cover it** (`missing`): only the first ones of the list would get the message. Stop, say how
   many credits are missing, and that they buy them at https://toque.cc/dashboard/billing. With no balance there, say so.
 
@@ -184,7 +184,8 @@ Read the `sent.txt` of the folder, or of each part: times, in UTC, and what each
   2. `toque sms list --limit 10`, or up to 100, to reach back to that send. Look for a campaign of its time, which here
      is the local one, with the same number of messages. If the send named one, look at that one.
   3. If it is there, it went out: tell them its ID, and step 8. The folder stays closed, as it should.
-  4. If it is not, wait a minute and look again: it can take that long to show. If the list fails, you know nothing yet.
+  4. If it is not, and the send is of the last minutes, wait one, as it can take that long to show: `sleep 60` alone, in
+     the background (`run_in_background`), and look again when it ends. If the list fails, you know nothing yet.
   5. Still not there: ask them to look in https://toque.cc/dashboard/bulksms too. **That it is in neither proves that
      nobody got it only if** the send is of the last 24 hours, or the list also has a campaign from before it. If not,
      it proves nothing. Tell them which it is: if it is not known, whoever got the first one would get a second.

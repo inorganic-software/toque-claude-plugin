@@ -4,7 +4,7 @@ A plugin for Claude Code that works with [toque.cc](https://toque.cc), a service
 
 - `/toque:setup`: an account, an API key and the `toque` command. The key does not pass through the conversation.
 - `/toque:campaign`: an SMS campaign, from a list in Excel, CSV or a database to its last message. Claude does not need
-  to see your customers' data, and the plugin tells it not to.
+  to see your customers' data, and the plugin locks the lists that it makes.
 - `/toque:integrate`: SMS from your own code, a script or CI. In your code each message has a key, so that a request
   that is made again does not send a second one.
 
@@ -13,6 +13,9 @@ You can also say it in your own words, in your language: "Set up toque", "Manda 
 Before a command sends an SMS, Claude Code asks you: "This sends real SMS and spends credits". A hook of the plugin does
 it, and not Claude. It does not see a send inside a script or a program of yours, and it does not run on Windows without
 Git for Windows.
+
+Another hook stops the ordinary ways to open the lists of your campaigns, and asks you before Claude opens the file that
+one came from. It is against a slip of Claude: it does not see a script that opens them, nor a copy.
 
 Install it with:
 

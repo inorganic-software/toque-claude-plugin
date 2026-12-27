@@ -12,6 +12,9 @@
   send a second SMS.
 - Claude Code asks you before a command that sends an SMS, and before a `toque` command that has another address or
   another key, or with an option that shows the messages. It does not see a send inside a script or a program of yours.
+- Against a slip of Claude, the plugin stops the ordinary ways to open the lists of your campaigns, in
+  `toque-campaigns/`, and Claude Code asks you before the file that a list came from is opened. It does not see a script
+  that opens them, nor a copy.
 - It needs Claude Code 2.1.211 or later and, for campaigns, Python 3.9 or later and `toque` 0.6.1 or later.
 
 ## 0.1.0 (2026-12-26)

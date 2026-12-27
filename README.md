@@ -42,8 +42,8 @@ going?", or say "Stop it".
 - **Claude Code** 2.1.211 or later. In a terminal, `claude --version` tells you which one you have. In an earlier one,
   the question before a send may not come when Claude Code works in auto mode.
 - **Git**, which Claude Code uses to download the plugin. On Windows,
-  [Git for Windows](https://git-scm.com/downloads/win): campaigns, and the question before a send, also need the shell
-  that comes with it.
+  [Git for Windows](https://git-scm.com/downloads/win): campaigns, the question before a send and the lock on your lists
+  also need the shell that comes with it.
 - **An account at toque.cc**, with credits: each part of an SMS costs one, for each person. To write and test the code
   of your system you do not need it yet.
 - **For campaigns**, Python 3.9 or later, which reads your list, and the `toque` command, 0.6.1 or later. `/toque:setup`
@@ -59,7 +59,8 @@ going?", or say "Stop it".
 
 The third question does not depend on Claude. A hook of the plugin, which is a small program that Claude Code runs
 before each command, asks it whenever a command is going to send. It asks also if you told Claude not to ask. That is on
-purpose: an SMS that was sent cannot be taken back.
+purpose: an SMS that was sent cannot be taken back. When what sends may be only in the text of a command, as when Claude
+writes the code of your system, the question begins with "This may send real SMS and spend credits".
 
 **What the hook does not see.** That question does not come for:
 
@@ -108,18 +109,34 @@ have a problem. Write them in `~/.claude/settings.json` or, one by one, in `/per
 | What | Where it goes |
 |---|---|
 | What you write, the text of the message, the names of the columns of your list, how many rows it has | To Claude, as the rest of what you do in Claude Code |
-| Your list of customers | It stays in your project, in `toque-campaigns/`, which git leaves out. It goes to toque.cc with the message, to check it and to send it. One of over 200 KB is uploaded before that and, if no campaign uses it, deleted two days after. The plugin tells Claude not to open it |
+| Your list of customers | It stays in your project, in `toque-campaigns/`, which git leaves out. It goes to toque.cc with the message, to check it and to send it. One of over 200 KB is uploaded before that and, if no campaign uses it, deleted two days after. The next section says what keeps Claude from opening it |
 | The phone for a test SMS, if you want one | To Claude and to toque.cc |
 | Your API key | It stays on your machine, and `toque` or your code gives it to toque.cc. The plugin tells Claude not to ask for it and not to read it |
 
-- **That Claude does not open your list is an instruction, and not a lock.** Claude Code can read the files of the
-  project where you use it.
 - When a campaign ends, Claude offers to delete the lists that it made.
 - The plugin collects nothing: it sends nobody any data on how you use it.
 - `toque` is another program, with
   [terms of its own](https://storage.googleapis.com/prod-el-toque-public-assets/cli/latest/CLI-TERMS.txt). When it
   fails, it sends toque.cc a report of the error, with the command and your system in it, and with the phones, the
   messages and the keys taken out.
+
+## What Claude does not open
+
+Claude does not need to see the data of your customers, and what it opens stays in the conversation. Another hook of the
+plugin looks at each file that Claude is going to read, and at each command, before it runs:
+
+| File | What happens |
+|---|---|
+| The lists that the plugin made in `toque-campaigns/`, and any other `.csv`, `.tsv`, `.json` or `.xlsx` there, but for the examples and the tests that Claude writes | They are locked. Claude gets a no, and what it can use instead. You can open them |
+| Your own file, once a list has come from it | Claude Code asks you: "This can show Claude your customers' data". Say no, unless you want Claude to see them |
+| Your own file before that, and the errors of a database | It is only an instruction: the plugin tells Claude not to open them |
+
+It is a lock against a slip of Claude, and not against somebody who wants to get round it. The hook looks at the names
+in a command and does not follow them: it does not see a script that opens the file, a copy with another name, or a
+search in a whole folder, such as `grep -r`. And it does not run on Windows without Git for Windows.
+
+The plugin writes the path of each file of yours in `toque-campaigns/.sources`. If you do not want the question for one
+of them, take its line out. The next list that comes from it writes it again.
 
 ## Updates
 

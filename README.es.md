@@ -42,7 +42,7 @@ o decir «Párala».
 - **Claude Code** 2.1.211 o posterior. En una terminal, `claude --version` te dice cuál tienes. Con una anterior, la
   pregunta que sale antes de un envío puede faltar cuando Claude Code trabaja en modo automático.
 - **Git**, con el que Claude Code descarga el plugin. En Windows, [Git for Windows](https://git-scm.com/downloads/win):
-  las campañas, y la pregunta que sale antes de un envío, necesitan también el shell que trae.
+  las campañas, la pregunta que sale antes de un envío y el candado de tus listas necesitan también el shell que trae.
 - **Una cuenta en toque.cc**, con créditos: cada parte de un SMS cuesta uno, por cada persona. Para escribir y probar el
   código de tu sistema todavía no te hace falta.
 - **Para las campañas**, Python 3.9 o posterior, que lee tu lista, y el comando `toque`, 0.6.1 o posterior.
@@ -57,7 +57,9 @@ o decir «Párala».
 
 La tercera pregunta no depende de Claude. La hace un hook del plugin, que es un programa pequeño que Claude Code ejecuta
 antes de cada comando, siempre que un comando va a enviar. La hace también aunque le hayas dicho a Claude que no
-pregunte. Es a propósito: un SMS enviado no se puede recuperar.
+pregunte. Es a propósito: un SMS enviado no se puede recuperar. Cuando lo que envía puede estar solo en el texto de un
+comando, como cuando Claude escribe el código de tu sistema, la pregunta empieza por «Esto puede enviar SMS reales y
+gastar créditos».
 
 **Lo que el hook no ve.** Esa pregunta no sale con:
 
@@ -107,18 +109,34 @@ cuáles tienen un problema. Escríbelos en `~/.claude/settings.json` o, uno a un
 | Qué | Adónde va |
 |---|---|
 | Lo que escribes, el texto del mensaje, los nombres de las columnas de tu lista, cuántas filas tiene | A Claude, como el resto de lo que haces en Claude Code |
-| Tu lista de clientes | Se queda en tu proyecto, en `toque-campaigns/`, que git no guarda. Va a toque.cc con el mensaje, para comprobarlo y para enviarlo. Una de más de 200 KB se sube antes y, si ninguna campaña la usa, se borra a los dos días. El plugin le dice a Claude que no la abra |
+| Tu lista de clientes | Se queda en tu proyecto, en `toque-campaigns/`, que git no guarda. Va a toque.cc con el mensaje, para comprobarlo y para enviarlo. Una de más de 200 KB se sube antes y, si ninguna campaña la usa, se borra a los dos días. El apartado siguiente dice qué impide que Claude la abra |
 | El teléfono de un SMS de prueba, si quieres uno | A Claude y a toque.cc |
 | Tu API key | Se queda en tu máquina, y `toque` o tu código se la dan a toque.cc. El plugin le dice a Claude que no la pida y que no la lea |
 
-- **Que Claude no abra tu lista es una instrucción, no un candado.** Claude Code puede leer los ficheros del proyecto en
-  el que lo usas.
 - Cuando una campaña termina, Claude te ofrece borrar las listas que ha hecho.
 - El plugin no recoge nada: no manda a nadie datos de cómo lo usas.
 - `toque` es otro programa, con
   [sus propias condiciones](https://storage.googleapis.com/prod-el-toque-public-assets/cli/latest/CLI-TERMS.txt). Cuando
   falla, manda a toque.cc un informe del error, con el comando y tu sistema, y sin los teléfonos, los mensajes ni las
   claves.
+
+## Lo que Claude no abre
+
+Claude no necesita ver los datos de tus clientes, y lo que abre se queda en la conversación. Otro hook del plugin mira
+cada fichero que Claude va a leer, y cada comando, antes de que se ejecute:
+
+| Fichero | Qué pasa |
+|---|---|
+| Las listas que ha hecho el plugin en `toque-campaigns/`, y cualquier otro `.csv`, `.tsv`, `.json` o `.xlsx` que haya ahí, menos los ejemplos y las pruebas que escribe Claude | Tienen un candado. Claude recibe un no, y qué puede usar en su lugar. Tú sí puedes abrirlos |
+| Tu propio fichero, cuando ya ha salido de él una lista | Claude Code te pregunta: «Esto puede enseñarle a Claude los datos de tus clientes». Di que no, a no ser que quieras que los vea |
+| Tu propio fichero antes de eso, y los errores de una base de datos | Es solo una instrucción: el plugin le dice a Claude que no los abra |
+
+Es un candado contra un despiste de Claude, no contra alguien que quiera saltárselo. El hook mira los nombres que hay en
+un comando y no los sigue: no ve un script que abre el fichero, una copia con otro nombre ni una búsqueda en una carpeta
+entera, como `grep -r`. Y no funciona en Windows sin Git for Windows.
+
+El plugin apunta la ruta de cada fichero tuyo en `toque-campaigns/.sources`. Si no quieres la pregunta para uno de
+ellos, quita su línea. La siguiente lista que salga de él la vuelve a apuntar.
 
 ## Actualizaciones
 

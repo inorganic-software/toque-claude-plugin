@@ -19,6 +19,28 @@ because() {
   exit 0
 }
 ask() {
+  # With a heredoc or a search, what sends may be only in the text of the command. Nobody can tell from here what the
+  # command does with that text, so it asks all the same, and only the words are others. They are the ones of a send
+  # when a client is run as such, out of the search, when nobody can tell, and when a tool fails.
+  case $event in
+    *'<<'* | *grep* | *'rg '* | *'sed -n'* | *awk*)
+      rest=$(printf '%s\n' "$text" | sed -E 's/([;&|(])[[:space:]]*(e?grep|rg|sed|awk)[[:space:]][^;&|]*/\1/g')
+      path='/sms/(single|bulk)'
+      sends='send-campaign\.sh|(toque|\$)[^;&|]*[[:space:]]sms[[:space:]][^;&|]*(send|single)'
+      sends="$sends|toque[[:space:]]+sms[[:space:]]*[;<\$]"
+      # An HTTP client with one of the two paths or, whatever its address, with a body.
+      client='(curl|wget|https?|xhs?|irm|iwr|Invoke-[A-Za-z]+)(\.exe)?[[:space:]]([^;&|]*[[:space:]])?'
+      body='(-[A-Za-z]*[XdFT]|--(data|json|form|request|post|upload))'
+      sends="$sends|${client}[^;&|]*$path|$client$body"
+      # The code that an interpreter gets, in an argument or in a heredoc, and a script.
+      runs='(python|node|deno|bun|ruby|php|perl)[0-9.]*[[:space:]]([^;&|]*[[:space:]])?'
+      sends="$sends|$runs-[cerp][[:space:]].*$path"
+      sends="$sends|python[0-9.]*[[:space:]][^;&|]*<<.*(requests\.|urllib|httpx|http\.client)"
+      sends="$sends|(node|deno|bun|php|ruby)[[:space:]][^;&|]*<<.*$path|[;&][[:space:]]*(\./|(ba)?sh[[:space:]])"
+      printf '%s\n' "${rest:-send-campaign.sh}" | grep -Eq "$sends"
+      [ $? -ne 1 ] || because "This may send real SMS and spend credits. Nothing is sent only if the command just writes a file or searches in one. / Esto puede enviar SMS reales y gastar créditos. No se envía nada solo si el comando se limita a escribir un fichero o a buscar en él."
+      ;;
+  esac
   because "This sends real SMS and spends credits. Approve it only if you have seen how many messages go out and what they cost. / Esto envía SMS reales y gasta créditos. Apruébalo solo si has visto cuántos mensajes salen y cuánto cuestan."
 }
 ask_of_options() {

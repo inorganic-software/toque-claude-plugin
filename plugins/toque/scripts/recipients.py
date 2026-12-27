@@ -1031,6 +1031,7 @@ def _describe_build(table: Table, columns: list[Column], selection: Selection) -
 _RECIPIENTS, _REJECTED, _MESSAGE = "recipients.csv", "rejected.csv", "message.txt"
 _SENT = "sent.txt"  # the script that sends writes a line in it for each step
 _LOCK = ".lock"
+_SOURCES = ".sources"  # the hook lock-lists.sh asks before Claude opens a file that is in it
 # `failed` is a send that the API refused, and nobody had a message. Any other thing may have been a send. The rule is
 # the same in send-campaign.sh.
 _NOTHING_SENT = re.compile(r"(?:[!-~]+ sending\r?\n[!-~]+ failed(?:\r?\n|\Z))+")
@@ -1052,15 +1053,16 @@ def _leaves_all_out(folder: Path) -> bool:
     return "*" in rules and rules <= {"*", "!.gitignore"}
 
 
-def _need_folder(folder: Path) -> None:
-    """The data goes only in a folder inside the one of `init`: git would see it in any other, or in one made here."""
+def _need_folder(folder: Path) -> Path:
+    """The folder of all the campaigns. The data goes only in one inside it: git would see it in any other, or in one
+    made here."""
     if not folder.is_dir():
         raise SourceError(f'there is no folder "{_one_line(str(folder))}": make the one of a campaign with init')
     place = folder.resolve()
     while not (place / ".git").exists() and place != place.parent:  # git reads nothing above a repository
         place = place.parent
         if _leaves_all_out(place):
-            return
+            return place
     raise SourceError(
         f'"{_one_line(str(folder))}" is not inside a folder that git leaves out whole: make the one of a campaign with '
         "init"
@@ -1124,6 +1126,20 @@ def _write_files(folder: Path, files: dict[str, bytes]) -> None:
     finally:
         for temporary, _ in beside:
             os.unlink(temporary)
+
+
+def _note_source(root: Path, source: Path) -> None:
+    """Note the path of the file that a list came from, once, as the last line. The hook needs no note of what is in
+    `root`. The list is there by now, so that a note that cannot be written is no error."""
+    path = os.fsencode(os.path.abspath(source))
+    if root in source.resolve().parents or b"\n" in path or b"\r" in path:  # each line is a path
+        return
+    with contextlib.suppress(OSError):
+        flags = os.O_RDWR | os.O_CREAT | os.O_APPEND | getattr(os, "O_NOFOLLOW", 0)
+        with os.fdopen(os.open(root / _SOURCES, flags, 0o600), "r+b") as notes:
+            noted = notes.read()
+            if path not in noted.splitlines():
+                notes.write(b"\n" * (noted[-1:] not in (b"", b"\n")) + path + b"\n")
 
 
 def _parts(folder: Path) -> list[Path]:
@@ -1514,10 +1530,12 @@ def _run_build(args: argparse.Namespace) -> list[str]:
                 + "; ".join(_rejected_lines(selection))
             )
         names = [column.name for column in columns]
+        root = _need_folder(args.out)
         _write_files(args.out, {
             _REJECTED: _csv_bytes([("row", "reason"), *selection.rejected]),
             _RECIPIENTS: _csv_bytes([names, *(values for _, values in selection.accepted)]),
         })
+        _note_source(root, args.file)
     return [f"File: {_one_line(args.file.name)}", *removed, *_describe_build(table, columns, selection)]
 
 
