@@ -1,0 +1,2 @@
+# With Windows line ends no shell runs these, and a hook that fails lets the command go on.
+*.sh text eol=lf
