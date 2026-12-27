@@ -69,9 +69,11 @@ line:
 sh "${CLAUDE_PLUGIN_ROOT}/scripts/store-key.sh"
 ```
 
-A long line is cut in two on a narrow screen. So, **when its path starts with their home, do not give them that one, but
-the short one**, with `~` and no quotes: `sh ~/.claude/plugins/cache/inorganic/toque/VERSION/scripts/store-key.sh`. If
-the path has a space or an odd letter, give it whole and in its quotes. Put it in a block by itself, with this:
+A long line is cut in two on a narrow screen. So, **when its path starts with their home, give them that same path with
+`~` in place of the home, and no quotes**: for example,
+`sh ~/.claude/plugins/cache/inorganic/toque/VERSION/scripts/store-key.sh`, with the version of the line above. If what
+follows the home has a space or an odd letter, give the whole path in its quotes. Put it in a block by itself, with
+this:
 
 1. Open a terminal of your own, outside Claude Code, on the same system where Claude Code runs: in the same WSL, server
    or container.

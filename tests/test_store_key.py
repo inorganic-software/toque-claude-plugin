@@ -146,12 +146,12 @@ class Terminal:
 
 
 class StoreCase(unittest.TestCase):
-    """The home has a space in its name, and the plugin has spaces and accents in the one of its folder."""
+    """The home and the folder of the plugin have spaces and accents in their names."""
 
     def setUp(self):
         self.tmp = Path(tempfile.mkdtemp(prefix="toque-store-key-test-")).resolve()
         self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
-        self.home = self.tmp / "a home"
+        self.home = self.tmp / "la casa de Iñaki"
         self.home.mkdir()
         self.file = self.home / ".config/toque/env"
         self.script = self.tmp / "los plugins de Iñaki/toque/scripts/store-key.sh"
