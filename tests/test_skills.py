@@ -1,5 +1,5 @@
 """The form of the skills, what `campaign` names and quotes, the example and the workflows of `integrate`, which are run
-here, and the lines of `setup` that store the API key, run in a terminal as people paste them."""
+here, and the lines of `setup` that store the API key on Windows."""
 
 from __future__ import annotations
 
@@ -14,9 +14,7 @@ import os
 import re
 import shlex
 import shutil
-import signal
 import sqlite3
-import struct
 import subprocess
 import sys
 import tempfile
@@ -32,18 +30,13 @@ from tests.fake_api import FakeApi
 from tests.shell import wait_until
 from tests.test_recipients import recipients
 
-if os.name != "nt":
-    import fcntl
-    import pty
-    import termios
-
 PLUGINS = Path(__file__).resolve().parent.parent / "plugins"
 SKILLS = PLUGINS / "toque/skills"
 SETUP = SKILLS / "setup/SKILL.md"
 CAMPAIGN = SKILLS / "campaign/SKILL.md"
 INTEGRATE = SKILLS / "integrate/SKILL.md"
 
-# Seconds for what a terminal does at once. There are many of these tests, and each one waits this long when it fails.
+# Seconds for what comes at once. There are many of these tests, and each one waits this long when it fails.
 LIMIT = 20
 
 # Claude Code shows two spaces before each line, and in a terminal of 80 columns it breaks what does not fit.
@@ -77,17 +70,10 @@ def blocks(path: Path) -> list:
     return [(language, re.sub(f"^{indent}", "", text, flags=re.M)) for indent, language, text in found]
 
 
-def lines_that_store_the_key(language: str) -> str:
-    found = [text for lang, text in blocks(SETUP) if lang == language and "TOQUE_API_KEY" in text and "Paste" in text]
-    if len(found) != 1:
-        raise AssertionError(f"setup has {len(found)} blocks of {language} that store the key, and it must have one")
-    return found[0]
-
-
-def counted(lines: str) -> str:
-    """What the lines that store the key count of themselves: the words with one space between them, however far each
-    line is from the margin, and an @ for the end of each line."""
-    return " ".join(lines.replace("\n", " @ ").split())
+def lines_for_powershell() -> str:
+    """The ones of `setup` that store the API key on Windows. On the other systems, store-key.sh does it."""
+    (lines,) = [text for language, text in blocks(SETUP) if language == "powershell"]
+    return lines
 
 
 class TestEverySkill(unittest.TestCase):
@@ -199,12 +185,15 @@ class TestSetup(unittest.TestCase):
             self.assertLessEqual(len(line), WIDEST, line)
             self.assertNotIn("\t", line, "a terminal takes a tab as a question")
 
-    def test_the_lines_know_how_many_letters_they_have(self):
-        inside = lines_that_store_the_key("sh").split("'")[1]
-        self.assertIn(f"[ ${{#s}} -eq {len(counted(inside))} ]", inside)
+    def test_the_line_that_stores_the_key_is_alone_and_only_for_the_person(self):
+        text = read(SETUP)
+        self.assertIn('\n```sh\nsh "${CLAUDE_PLUGIN_ROOT}/scripts/store-key.sh"\n```\n', text)
+        self.assertEqual(text.count("store-key.sh"), 1)
+        self.assertIn("**Never run that script yourself.**", text)
+        self.assertNotIn("store-key", frontmatter(SETUP)["allowed-tools"])
 
     def test_on_windows_the_key_is_hidden_and_for_the_user_only(self):
-        text = lines_that_store_the_key("powershell")
+        text = lines_for_powershell()
         self.assertRegex(text, r"Read-Host .* -AsSecureString\n")
         self.assertRegex(text, r"SetEnvironmentVariable\(\s*'TOQUE_API_KEY', .*, 'User'\)\n")
 
@@ -1807,474 +1796,6 @@ def fake_key(letter: str, size: int = 650) -> str:
 REFUSED = re.compile(rb"Not an API key \(\d+ characters\)\. Nothing was changed\.")
 
 
-class Terminal:
-    """A shell in a pseudo-terminal, which keeps all that it shows."""
-
-    def __init__(self, command: list, env: dict):
-        self.master, self.slave = pty.openpty()
-        self.process = subprocess.Popen(
-            command, stdin=self.slave, stdout=self.slave, stderr=self.slave, env=env, cwd=env["HOME"],
-            start_new_session=True, preexec_fn=self._take_the_terminal,
-        )  # fmt: skip
-        self.shown = b""
-        self.reader = threading.Thread(target=self._read, daemon=True)
-        self.reader.start()
-
-    @staticmethod
-    def _take_the_terminal():
-        fcntl.ioctl(0, termios.TIOCSCTTY, 0)
-        # When the tests run in the background, a Ctrl-C is ignored, and it would be in the shell too.
-        signal.signal(signal.SIGINT, signal.SIG_DFL)
-
-    def _read(self):
-        while True:
-            try:
-                data = os.read(self.master, 4096)
-            except OSError:
-                return
-            if not data:
-                return
-            self.shown += data
-
-    def _mode(self) -> tuple:
-        """Whether the terminal gives whole lines, which the editor of a shell turns off, and whether it shows them."""
-        flags = termios.tcgetattr(self.slave)[3]
-        return bool(flags & termios.ICANON), bool(flags & termios.ECHO)
-
-    def wait_for_the_shell(self):
-        wait_until(lambda: not self._mode()[0], "the prompt of the shell", LIMIT)
-
-    def wait_for_the_question(self, refused: int = 0):
-        """Wait until the lines ask for the key, with what is typed not shown, after they refused so many."""
-        wait_until(
-            lambda: len(REFUSED.findall(self.shown)) >= refused and self._mode() == (True, False),
-            f"the question for the key after {refused} refused", LIMIT,
-        )  # fmt: skip
-
-    def write(self, text: str):
-        data = text.replace("\n", "\r").encode()  # a terminal gives a CR for the end of a line
-        while data:
-            data = data[os.write(self.master, data):]
-
-    def _waits(self) -> bool:
-        """Whether the editor of the shell has read all that was written, and waits for more."""
-        left = struct.unpack("i", fcntl.ioctl(self.slave, termios.FIONREAD, bytes(4)))[0]
-        return not self._mode()[0] and not left
-
-    def asks(self, quiet: float = 1) -> bool:
-        """Wait for the question for the key, or until the shell has only waited for some time. Says which."""
-        since = time.monotonic()
-
-        def ended() -> bool:
-            nonlocal since
-            if not self._waits():
-                since = time.monotonic()
-            return self._mode() == (True, False) or time.monotonic() - since > quiet
-
-        wait_until(ended, "the question, or the end of the lines", LIMIT)
-        return self._mode() == (True, False)
-
-    def write_in_parts(self, text: str):
-        """Write a text whose lines run one by one. What waits for a busy shell is always less than macOS keeps."""
-        for start in range(0, len(text), 400):
-            self.write(text[start:start + 400])
-            self.asks(quiet=0.05)
-
-    def close(self) -> str:
-        self.write("fc -l 1 >.history; exit\n")  # the history, in bash and in zsh
-        self.process.wait(LIMIT)
-        self._end()
-        return self.shown.decode("utf-8", "replace")
-
-    def _end(self):
-        os.close(self.slave)
-        self.reader.join(LIMIT)
-        os.close(self.master)
-
-    def kill(self):
-        if self.process.poll() is None:
-            os.killpg(self.process.pid, signal.SIGKILL)
-            self.process.wait(LIMIT)
-            self._end()
-
-
-class StoreTheKey:
-    """What must be true in each shell. The home has a space in its name, and the environment is only what is here."""
-
-    shell: str
-    no_files: list  # the options for a shell that reads no file of this machine
-    profiles: list  # the files that the shells of a new terminal read
-
-    KEY = fake_key("a")
-    NEW_KEY = fake_key("b", 700)
-    LINE = "[ ! -r ~/.config/toque/env ] || . ~/.config/toque/env\n"
-
-    def setUp(self):
-        self.tmp = Path(tempfile.mkdtemp(prefix="toque-skills-test-")).resolve()
-        self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
-        self.home = self.tmp / "a home"
-        self.home.mkdir()
-        self.file = self.home / ".config/toque/env"
-        self.env = {"HOME": str(self.home), "PATH": os.environ["PATH"], "TERM": "xterm"}
-        self.lines = lines_that_store_the_key("sh")
-
-    def open(self) -> Terminal:
-        terminal = Terminal([shutil.which(self.shell), *self.no_files], self.env)
-        self.addCleanup(terminal.kill)
-        return terminal
-
-    def ask(self) -> Terminal:
-        """Paste the lines, all at once, and wait for their question."""
-        terminal = self.open()
-        terminal.wait_for_the_shell()
-        terminal.write(self.lines)
-        terminal.wait_for_the_question()
-        return terminal
-
-    def end(self, terminal: Terminal) -> str:
-        """Leave the terminal. Returns what it showed, which has nothing of the keys, and neither has its history."""
-        terminal.wait_for_the_shell()
-        shown = terminal.close()
-        history = self.home / ".history"
-        for text in (shown, history.read_text(encoding="utf-8", errors="replace") if history.exists() else ""):
-            self.assert_no_part_of(self.KEY, text)
-            self.assert_no_part_of(self.NEW_KEY, text)
-        return shown
-
-    def store(self, key: str) -> str:
-        terminal = self.ask()
-        terminal.write(key + "\n")
-        return self.end(terminal)
-
-    def assert_no_part_of(self, key: str, text: str):
-        parts = [key[i:i + 8] for i in range(len(key) - 7)]
-        self.assertEqual([part for part in parts if part in text], [])
-
-    def key_in_a_new_shell(self, *options: str) -> str:
-        """The variable in a new shell, as a terminal opens it."""
-        result = subprocess.run(
-            [shutil.which(self.shell), *options, "-c", 'printf "<%s>" "$TOQUE_API_KEY"'],
-            env=self.env, cwd=self.home, stdin=subprocess.DEVNULL, capture_output=True, start_new_session=True,
-        )  # fmt: skip
-        return re.search(r"<(.*)>", result.stdout.decode("utf-8", "replace"), re.S).group(1)
-
-    def assert_stored(self, key: str):
-        self.assertFalse(self.file.is_symlink())
-        self.assertEqual(self.file.read_text(encoding="utf-8"), f"export TOQUE_API_KEY={key}\n")
-        self.assertEqual(self.file.stat().st_mode & 0o777, 0o600)
-        self.assertEqual(self.key_in_a_new_shell("-i"), key)
-        self.assertEqual(self.key_in_a_new_shell("-l", "-i"), key)
-
-    def files(self) -> dict:
-        """The files of the home and what is in them, but for the history. A new shell may add its own."""
-        return {
-            path.relative_to(self.home).as_posix(): path.read_bytes()
-            for path in self.home.rglob("*") if path.is_file() and not path.name.endswith("history")
-        }  # fmt: skip
-
-    def test_a_new_terminal_has_the_key(self):
-        for name in self.profiles:
-            (self.home / name).write_text("export OTHER=1", encoding="utf-8")  # with no line end
-        shown = self.store(self.KEY)
-        self.assertIn("Stored in", shown)
-        self.assert_stored(self.KEY)
-        for name in self.profiles:
-            self.assertEqual(read(self.home / name), "export OTHER=1\n" + self.LINE)
-        self.assertIn("TOQUE_API_KEY", read(self.home / ".history"))
-        for path in self.home.rglob("*"):
-            if path.is_file() and path != self.file:
-                self.assert_no_part_of(self.KEY, path.read_text(encoding="utf-8", errors="replace"))
-
-    def test_with_no_profile_it_makes_one(self):
-        self.store(self.KEY)
-        self.assertEqual(set(self.files()), {".config/toque/env", *self.profiles})
-        self.assert_stored(self.KEY)
-
-    def test_a_new_key_takes_the_place_of_the_old_one(self):
-        self.store(self.KEY)
-        self.store(self.NEW_KEY)
-        self.assert_stored(self.NEW_KEY)
-        for name in self.profiles:
-            self.assertEqual(read(self.home / name).count(self.LINE), 1)
-
-    def test_what_is_around_the_key_is_taken_off(self):
-        # Ctrl-V makes the terminal keep the CR, which it would take for the Enter key.
-        self.store(f" \t{self.KEY} \x16\r ")
-        self.assert_stored(self.KEY)
-
-    def test_what_is_not_a_key_changes_nothing(self):
-        key = self.NEW_KEY
-        bad = [
-            "", "   ", "toque", key[:300] + " " + key[300:], key[:300] + "\u00f1" + key[300:], key + ";", f"'{key}'",
-            f'"{key}"', f"export TOQUE_API_KEY={key}", f"$(touch run){key}", f"`touch run`{key}",
-            self.KEY[:310] + key,  # no longer: macOS takes 1024 bytes in a line, and not the end of a longer one
-        ]  # fmt: skip
-        for before in ({}, None):  # with no key stored, and with one
-            if before is None:
-                self.store(self.KEY)
-                before = self.files()
-            terminal = self.ask()
-            for count, typed in enumerate(bad, 1):
-                terminal.write(typed + "\n")
-                terminal.wait_for_the_question(refused=count)
-            terminal.write("\x03")
-            self.end(terminal)
-            self.assertEqual(self.files(), before)
-
-    def test_the_lines_pasted_at_their_own_question_change_nothing(self):
-        # They are still in the clipboard, and nothing shows. A terminal gives them all at once or little by little.
-        lines = self.lines.splitlines(keepends=True)
-        for pause in (None, 0.01):
-            with self.subTest(pause=pause):
-                self.store(self.KEY)
-                before = self.files()
-                terminal = self.ask()
-                for part in lines if pause else [self.lines]:
-                    terminal.write(part)
-                    time.sleep(pause or 0)
-                terminal.wait_for_the_question(refused=len(lines))
-                self.assertEqual(self.files(), before)
-                terminal.write(self.NEW_KEY + "\n")
-                self.assertIn("Stored in", self.end(terminal))
-                self.assert_stored(self.NEW_KEY)
-
-    def test_one_enter_too_many_is_no_key(self):
-        self.store(self.KEY)
-        terminal = self.ask()
-        terminal.write("\n")
-        terminal.wait_for_the_question(refused=1)
-        terminal.write(self.NEW_KEY + "\n")
-        self.end(terminal)
-        self.assert_stored(self.NEW_KEY)
-
-    def test_after_a_ctrl_c_the_terminal_shows_what_is_typed(self):
-        for refused in (0, 1):  # at the first question and at the second
-            with self.subTest(refused=refused):
-                terminal = self.ask()
-                terminal.write("toque\n" * refused)
-                terminal.wait_for_the_question(refused)
-                terminal.write(self.KEY[:200])
-                terminal.write("\x03")
-                terminal.wait_for_the_shell()
-                terminal.write("stty -a >mode\n")
-                self.end(terminal)
-                self.assertRegex(read(self.home / "mode"), r"[\s;]echo[\s;]")
-                self.assertEqual(set(self.files()), {"mode"})
-
-    def test_a_copy_with_no_first_line_asks_for_nothing(self):
-        # Those lines run in the open shell, and a key that they read would stay in it. The quote closes the last one.
-        for stored in (False, True):
-            with self.subTest(stored=stored):
-                if stored:
-                    self.store(self.KEY)
-                before = self.files()
-                terminal = self.open()
-                terminal.wait_for_the_shell()
-                terminal.write_in_parts(self.lines.split("\n", 1)[1] + "'\n")
-                terminal.write('printf "<%s>" "$key" >seen\n')  # a question would take it for the key
-                seen = self.home / "seen"
-                wait_until(lambda: seen.exists() and seen.stat().st_size, "the prompt after the lines", LIMIT)
-                self.assertNotRegex(self.end(terminal).encode(), REFUSED)
-                self.assertEqual(read(seen), "<>")
-                seen.unlink()
-                self.assertEqual(self.files(), before)
-
-    def test_a_paste_while_the_shell_is_busy_ends_well_or_asks_for_nothing(self):
-        # As when the lines are pasted before the first prompt. macOS loses a piece of them, and Linux does not.
-        self.store(self.KEY)
-        before = self.files()
-        terminal = self.open()
-        terminal.wait_for_the_shell()
-        terminal.write("sleep 1\n")
-        wait_until(lambda: terminal._mode()[0], "the command that takes some time", LIMIT)
-        terminal.write(self.lines)
-        if terminal.asks():
-            terminal.write(self.NEW_KEY + "\n")
-            self.end(terminal)
-            self.assert_stored(self.NEW_KEY)
-        else:
-            terminal.write("\x03")
-            self.end(terminal)
-            self.assertEqual(self.files(), before)
-
-    def given(self, lines: str, *more: str) -> str:
-        """What an open shell answers to the lines and to what comes after them. It reads them from a pipe, which loses
-        nothing, and one by one, as from a terminal."""
-        more = ("'" if lines.count("'") % 2 else "", *more, 'printf "<%s>" "$key"')
-        result = subprocess.run(
-            [shutil.which(self.shell), *self.no_files], input=(lines + "\n".join(more) + "\n").encode(), env=self.env,
-            cwd=self.home, capture_output=True, start_new_session=True, timeout=LIMIT,
-        )  # fmt: skip
-        return result.stdout.decode("utf-8", "replace")
-
-    def test_when_a_piece_was_lost_they_ask_for_nothing(self):
-        self.assertIn("Stored in", self.given(self.lines, self.KEY))
-        before = self.files()
-        first = self.lines.index("\n") + 1  # the names of the first line are not counted
-        pieces = {(first + line.start(), first + line.end()) for line in re.finditer(".*\n", self.lines[first:])}
-        pieces |= {(place, place + size) for size in (1, 9, 80, 400) for place in range(first, len(self.lines), 13)}
-        pieces.add((self.lines.index("in $PWD/env. Start"), self.lines.index('"$new"; echo "Could')))  # as macOS did
-        self.assertGreater(len(pieces), 300)
-        count = range(self.lines.index("[ ${#s}"), self.lines.index("read -rsp") + 1)
-        for start, end in sorted(pieces):
-            lines = self.lines[:start] + self.lines[end:]
-            if counted(lines) != counted(self.lines):
-                with self.subTest(lost=self.lines[start:end]):
-                    if start in count and end in count:  # they may ask, with all that they need for it
-                        said = self.given(lines, self.KEY)
-                        self.assert_no_part_of(self.KEY, said)
-                    else:  # what they ask for, they take from here
-                        said = self.given(lines, "echo one", "echo two")
-                        self.assertTrue(said.endswith("one\ntwo\n<>"), said)
-                    self.assertEqual(self.files(), before)
-
-    def test_with_nobody_to_answer_it_ends_and_changes_nothing(self):
-        self.store(self.KEY)
-        before = self.files()
-        for what, stdin, prepare in (
-            ("empty", subprocess.DEVNULL, None),
-            ("closed", None, lambda: os.close(0)),
-        ):  # fmt: skip
-            with self.subTest(stdin=what):
-                result = subprocess.run(
-                    [shutil.which(self.shell), *self.no_files[:-1], "-c", self.lines], env=self.env, cwd=self.home,
-                    stdin=stdin, preexec_fn=prepare, capture_output=True, start_new_session=True, timeout=LIMIT,
-                )  # fmt: skip
-                self.assertNotIn(b"Stored", result.stdout)
-                self.assertNotRegex(result.stdout, REFUSED)
-                self.assertEqual(self.files(), before)
-
-    def test_when_the_disk_is_full_the_old_key_stays(self):
-        self.store(self.KEY)
-        before = self.files()
-        terminal = self.open()
-        terminal.wait_for_the_shell()
-        terminal.write("trap '' XFSZ; ulimit -f 0; echo do''ne\n")  # no file may grow, and that is an error
-        wait_until(lambda: b"done" in terminal.shown, "the end of the first line", LIMIT)
-        terminal.wait_for_the_shell()
-        terminal.write(self.lines)
-        terminal.wait_for_the_question()
-        terminal.write(self.NEW_KEY + "\n")
-        self.assertIn("Could not write ~/.config/toque/env.\r\n", self.end(terminal))
-        self.assertEqual(self.files(), before)
-
-    def test_the_key_is_not_an_argument_of_any_command(self):
-        tools, log = self.tmp / "bin", self.tmp / "log"
-        tools.mkdir()
-        for name in ("bash", "mkdir", "mktemp", "rm", "mv", "grep"):  # all that the lines may run
-            tool = tools / name
-            tool.write_text(
-                f"#!/bin/sh\nprintf '%s\\n' \"{name} $*\" >>'{log}'\nexec '{shutil.which(name)}' \"$@\"\n",
-                encoding="utf-8",
-            )
-            tool.chmod(0o755)
-        path, self.env["PATH"] = self.env["PATH"], str(tools)
-        self.store(self.KEY)
-        self.env["PATH"] = path
-        self.assert_stored(self.KEY)
-        ran = read(log)
-        for name in ("bash", "mkdir", "mktemp", "mv", "grep"):
-            self.assertRegex(ran, re.compile(f"^{name} ", re.M))
-        self.assert_no_part_of(self.KEY, ran)
-
-    def test_a_file_that_others_can_read_never_holds_the_key(self):
-        self.file.parent.mkdir(parents=True)
-        self.file.write_text("old\n", encoding="utf-8")
-        self.file.chmod(0o644)
-        os.link(self.file, self.home / "the same file")
-        self.store(self.KEY)
-        self.assert_stored(self.KEY)
-        self.assertEqual(read(self.home / "the same file"), "old\n")
-
-    def test_a_link_in_its_place_is_not_followed(self):
-        self.file.parent.mkdir(parents=True)
-        (self.home / "folder").mkdir()
-        (self.home / "in git").write_text("old\n", encoding="utf-8")
-        for target in ("in git", "folder", "nothing"):
-            with self.subTest(target):
-                self.file.unlink(missing_ok=True)
-                self.file.symlink_to(self.home / target)
-                self.store(self.KEY)
-                self.assertEqual(set(self.files()), {".config/toque/env", "in git", *self.profiles})
-                self.assert_stored(self.KEY)
-                self.assertEqual(read(self.home / "in git"), "old\n")
-
-    def test_a_folder_in_its_place_is_left_there(self):
-        self.file.mkdir(parents=True)
-        self.assertIn("Could not write ~/.config/toque/env.\r\n", self.store(self.KEY))
-        self.assertEqual(self.files(), {})
-
-    def test_a_profile_that_is_a_link_stays_one(self):
-        for name in self.profiles:
-            (self.home / f"kept{name}").write_text("export OTHER=1\n", encoding="utf-8")
-            (self.home / name).symlink_to(f"kept{name}")
-        self.store(self.KEY)
-        self.assert_stored(self.KEY)
-        for name in self.profiles:
-            self.assertTrue((self.home / name).is_symlink())
-            self.assertEqual(read(self.home / f"kept{name}"), "export OTHER=1\n\n" + self.LINE)
-
-    @unittest.skipIf(os.name != "nt" and os.geteuid() == 0, "root writes in any file")
-    def test_a_profile_that_cannot_be_written_is_said_with_the_line(self):
-        for name in self.profiles:
-            (self.home / name).write_text("export OTHER=1\n", encoding="utf-8")
-            (self.home / name).chmod(0o444)
-        shown = self.store(self.KEY).replace("\r\n", "\n")
-        for name in self.profiles:
-            self.assertIn(f"Could not write in {self.home / name}. Add this line to it: {self.LINE}", shown)
-            self.assertEqual(read(self.home / name), "export OTHER=1\n")
-
-
-@unittest.skipIf(os.name == "nt", "on Windows the key goes in the user's environment")
-@unittest.skipUnless(shutil.which("bash"), "bash is not here")
-class TestStoreTheKeyInBash(StoreTheKey, unittest.TestCase):
-    shell = "bash"
-    no_files = ["--norc", "--noprofile", "-i"]
-    profiles = [".bashrc", ".profile"]
-
-    def test_the_login_file_that_bash_reads_is_the_one(self):
-        # A new .bash_profile would hide the .profile of the person.
-        for there, used in (
-            ([".bash_profile", ".profile"], ".bash_profile"),
-            ([".bash_login", ".profile"], ".bash_login"),
-            ([".profile"], ".profile"),
-        ):
-            with self.subTest(there):
-                shutil.rmtree(self.home)
-                self.home.mkdir()
-                for name in there:
-                    (self.home / name).write_text("export OTHER=1\n", encoding="utf-8")
-                self.store(self.KEY)
-                self.assertEqual(set(self.files()), {".config/toque/env", ".bashrc", *there})
-                self.assertEqual([name for name in there if self.LINE in read(self.home / name)], [used])
-                self.assert_stored(self.KEY)
-
-    def test_the_line_in_a_profile_is_right_in_sh(self):
-        # A desktop reads .profile with sh, which stops at a file that `.` does not find.
-        self.store(self.KEY)
-        command = ["sh", "-ec", '. "$HOME/.profile"; printf "<%s>" "$TOQUE_API_KEY"']
-        for expected in (f"<{self.KEY}>", "<>"):
-            result = subprocess.run(command, env=self.env, capture_output=True, text=True)
-            self.assertEqual((result.returncode, result.stdout, result.stderr), (0, expected, ""))
-            self.file.unlink(missing_ok=True)
-
-
-@unittest.skipIf(os.name == "nt", "on Windows the key goes in the user's environment")
-@unittest.skipUnless(shutil.which("zsh"), "zsh is not here")
-class TestStoreTheKeyInZsh(StoreTheKey, unittest.TestCase):
-    shell = "zsh"
-    no_files = ["-f", "-i"]
-    profiles = [".zshrc"]
-
-    def test_the_folder_of_the_profile_can_be_another(self):
-        folder = self.home / "z dir"
-        folder.mkdir()
-        self.env["ZDOTDIR"] = str(folder)
-        self.store(self.KEY)
-        self.assertEqual(set(self.files()), {".config/toque/env", "z dir/.zshrc"})
-        self.assert_stored(self.KEY)
-
-
 POWERSHELL = shutil.which(os.environ.get("TEST_POWERSHELL") or "powershell.exe")
 
 
@@ -2294,7 +1815,7 @@ function Read-Host([string]$Prompt, [switch]$AsSecureString) {
 
     def test_it_asks_until_it_has_a_key(self):
         first, second = fake_key("a"), fake_key("b", 700)
-        lines = lines_that_store_the_key("powershell")
+        lines = lines_for_powershell()
         self.assertIn("'User'", lines)
         lines = lines.replace("'User'", "'Process'")  # the environment of the test, not the one of the person
         with tempfile.TemporaryDirectory() as tmp:

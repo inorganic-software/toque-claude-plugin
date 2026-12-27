@@ -62,49 +62,29 @@ The page also suggests typing an export of the key. Not that: it stays in the hi
 
 ## Step 3. The key in `TOQUE_API_KEY`
 
-It is where the CLI and their code look for it. Give the person the lines for their system, with not one letter changed,
-since they count their own, and this:
+It is where the CLI and their code look for it. On Linux, macOS and WSL, a script of this plugin stores it. Give the
+person this line, with its whole path, in a block by itself:
 
-1. Open a terminal of your own, outside Claude Code, and wait for its prompt.
-2. Paste all the lines at once and press Enter. (In Claude Code, `/copy` copies them: choose the block, not all.)
-3. When it says `Paste the API key`, and not before, copy the key, paste it and press Enter. The key is not shown.
+```sh
+sh "${CLAUDE_PLUGIN_ROOT}/scripts/store-key.sh"
+```
+
+And this:
+
+1. Open a terminal of your own, outside Claude Code.
+2. Paste the line and press Enter. It is one line, also if the screen shows it in two: `/copy` in Claude Code copies it
+   whole. (Choose the block, not all.)
+3. When it says `Paste the API key`, copy the key, paste it and press Enter. The key is not shown.
 4. Close Claude Code, start it in a **new** terminal, and run `/toque:setup` again. It reads the environment only when
    it starts.
 
 If the CLI is missing too, install it (step 4) before they close Claude Code: one start is then enough.
 
-On Linux, macOS and WSL, the same lines for bash, zsh and fish:
+Tell them what the script does: it keeps the key in `~/.config/toque/env`, which only that user can read, and adds to
+the profile of their shell one line that loads it in each new terminal. They can open the script and read it before. For
+a new key, the same line again: it takes the place of the old one.
 
-```sh
-zsh="$ZSH_VERSION" zdir="$ZDOTDIR" fish="$__fish_config_dir" bash -c '{
-w=(${BASH_EXECUTION_STRING//[[:cntrl:]]/ @ }); s=${w[*]}
-line="[ ! -r ~/.config/toque/env ] || . ~/.config/toque/env"
-for f in ~/.{bash_profile,bash_login,profile}; do [ -r "$f" ] && break; done
-to=(~/.bashrc "$f"); : "${zsh?}${zdir?}${fish?}"
-[ "$zsh" ] && to=("${zdir:-$HOME}/.zshrc")
-[ "$fish" ] && to=("$fish/config.fish") && line=${line/ . / source }
-ask="Paste the API key, then Enter. Nothing shows. Ctrl-C stops: "
-LC_ALL=C; valid="^[[:space:]]*([A-Za-z0-9._-]{100,})[[:space:]]*$"
-while [ ${#s} -eq 1336 ] && read -rsp "$ask" key; do echo
-  if [[ ${#key} -gt 1000 || ! $key =~ $valid ]]; then
-    echo "Not an API key (${#key} characters). Nothing was changed."
-    continue
-  elif key=${BASH_REMATCH[1]:?} && mkdir -p ~/.config/toque &&
-    cd ~/.config/toque && new=$(mktemp env.XXXXXX) &&
-    echo "export TOQUE_API_KEY=$key" >"$new" &&
-    { [ ! -L env ] || rm -f env; } && [ ! -d env ] && mv -f "$new" env; then
-    for f in "${to[@]}"; do grep -qxF "$line" "$f" 2>/dev/null ||
-      printf "\n%s\n" "$line" >>"$f" ||
-      echo "Could not write in $f. Add this line to it: $line"
-    done
-    echo "${new:+Stored in $PWD/env. Start Claude Code in a new terminal.}"
-  else rm -f "$new"; echo "Could not write ~/.config/toque/env."; fi; break
-done
-[ "${key+x}" ] || echo "These lines lost a piece. Paste them all again."; }'
-```
-
-They keep the key in `~/.config/toque/env`, which only that user can read, and add to the profile of the shell one line
-that loads it. For a new key, the same lines again: it takes the place of the old one.
+**Never run that script yourself.** It is for their terminal, and here it asks for nothing.
 
 On Windows, in PowerShell:
 
@@ -127,19 +107,20 @@ On Windows, in PowerShell:
 }
 ```
 
-They keep the key in the environment of the Windows user. If Ctrl+V does not paste there, a right click does.
+They paste all of them at once. They keep the key in the environment of the Windows user. If Ctrl+V does not paste
+there, a right click does.
 
 What can go wrong:
 
-- `Not an API key`: nothing was changed, and it asks again. It may be one Enter too many, or these lines, which were
-  still in the clipboard. A key has some 600 to 700 letters, digits, `.`, `_` and `-`: they copy it whole and
-  paste it once.
-- `These lines lost a piece`, an error of syntax, or a `>` that waits: the terminal was busy when they were pasted, or
-  the copy was not whole. Enter does nothing: too much was pasted. Then Ctrl-C, and all the lines again at a prompt.
+- `Not an API key`: nothing was changed, and it asks again. It may be one Enter too many, or what was in the clipboard
+  before. A key has some 600 to 700 letters, digits, `.`, `_` and `-`: they copy it whole and paste it once.
+- Enter does nothing: too much was pasted. Ctrl-C, and the same again.
+- There is no such file: the line was cut in two. They copy it with `/copy`.
 - The key was pasted where a command goes: it is in the history of the terminal. Revoke it and make another.
-- `Could not write ~/.config/toque/env`: a folder is in its place, or it is not theirs. They move it and try again.
+- `Could not write` with the name of the file: it says why, and the old key is as it was. They solve it and try again.
 - `Could not write in` a profile: the key is stored but nothing loads it. That file is read-only, so another program
   may write it: they add the line that is shown where that program takes it from.
+- `add this line to the profile of your shell`: it knows bash, zsh and fish, and theirs is another. They add it.
 - They keep `~/.config` in git: `toque/` goes in its `.gitignore` before the key is stored.
 
 ## Step 4. The CLI
