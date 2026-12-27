@@ -39,6 +39,7 @@ class FakeApi(http.server.ThreadingHTTPServer):
         self.campaigns: list[dict] = []  # as the API describes each one, the newest first
         self.messages: list[dict] = []
         self.keys: list[str] = []  # of each request of a single message, in order
+        self.phones: list[str] = []  # the same
         self.by_key: dict[str, dict] = {}
 
 
@@ -123,6 +124,7 @@ class _Handler(http.server.BaseHTTPRequestHandler):
                 return _error(400, "invalid-request", "Invalid Request", "the message is refused, as --send says")
             message = _message(len(messages) + 1, json.loads(body)["phoneNumber"])
             key = self.headers.get("X-Idempotency-Key") or ""
+            self.server.phones.append(message["phoneNumber"])
             self.server.keys.append(key)
             if key in self.server.by_key:
                 message = self.server.by_key[key]

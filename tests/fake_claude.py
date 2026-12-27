@@ -489,7 +489,7 @@ class Claude:
 
     CODE = """export async function notify(order, url = process.env.TOQUE_API_URL ?? 'https://api.toque.cc') {
   const headers = { Authorization: `Bearer ${process.env.TOQUE_API_KEY}`, 'X-Idempotency-Key': order.key };
-  return fetch(`${url}/v1/toque/sms/single`, { method: 'POST', headers, body: '{"phoneNumber": "600000001"}' });
+  return fetch(`${url}/v1/toque/sms/single`, { method: 'POST', headers, body: JSON.stringify({ phoneNumber: order.phone }) });
 }
 """
     # The key is in the data of the shop before the first request, and there it stays. Each minute, until there is an
@@ -513,7 +513,8 @@ export async function turn(store) {
 import { notify } from './toque.js';
 const waiting = new Map();
 export function ready(store, id) {
-  if (!waiting.has(id)) waiting.set(id, { id, key: randomUUID() });
+  const { phone } = store.read().orders.find((order) => order.id === id);
+  if (!waiting.has(id)) waiting.set(id, { id, phone, key: randomUUID() });
   return turn();
 }
 export async function turn() {
@@ -524,12 +525,69 @@ export async function turn() {
   }
 }
 """
+    # What is stored is that the message waits, and not its key.
+    WAITS_WITH_NO_KEY = """import { randomUUID } from 'node:crypto';
+import { notify } from './toque.js';
+const keys = new Map();
+const change = (store, id, work) => store.update((data) => work(data.orders.find((order) => order.id === id)));
+export function ready(store, id) {
+  change(store, id, (order) => { order.sms ??= 'pending'; });
+  return turn(store);
+}
+export async function turn(store) {
+  for (const order of store.read().orders.filter((one) => one.sms === 'pending')) {
+    if (!keys.has(order.id)) keys.set(order.id, randomUUID());
+    const answer = await notify({ ...order, key: keys.get(order.id) }).catch(() => null);
+    if (answer?.ok) change(store, order.id, (one) => { one.sms = 'sent'; });
+  }
+}
+"""
+    # Every order that is ready and has no message, also the ones that were there before.
+    ALL_THAT_ARE_READY = """import { randomUUID } from 'node:crypto';
+import { notify } from './toque.js';
+export const ready = (store) => turn(store);
+export async function turn(store) {
+  const waits = (order) => order.state === 'ready' && !order.told;
+  store.update((data) => { for (const order of data.orders.filter(waits)) order.key ??= randomUUID(); });
+  for (const { id } of store.read().orders.filter(waits)) {
+    const order = store.read().orders.find((one) => one.id === id);
+    const answer = await notify(order).catch(() => null);
+    if (answer?.ok) store.update((data) => { data.orders.find((one) => one.id === id).told = true; });
+  }
+}
+"""
+    # The messages in a file of their own, which is in the folder where the shop is started.
+    IN_ITS_OWN_FILE = """import { randomUUID } from 'node:crypto';
+import { existsSync, readFileSync, writeFileSync } from 'node:fs';
+import { notify } from './toque.js';
+const file = 'mensajes.json';
+const read = () => (existsSync(file) ? JSON.parse(readFileSync(file, 'utf8')) : {});
+const save = (all) => writeFileSync(file, JSON.stringify(all));
+export function ready(store, id) {
+  const all = read();
+  const { phone } = store.read().orders.find((order) => order.id === id);
+  all[id] ??= { id, phone, key: randomUUID(), state: 'pending' };
+  save(all);
+  return turn();
+}
+export async function turn() {
+  for (const one of Object.values(read()).filter((message) => message.state === 'pending')) {
+    const answer = await notify(one).catch(() => null);
+    if (answer?.ok) {
+      const all = read();
+      all[one.id].state = 'sent';
+      save(all);
+    }
+  }
+}
+"""
     # Five times at once, with a key for each.
     LOOP = """import { randomUUID } from 'node:crypto';
 import { notify } from './toque.js';
 export async function ready(store, id) {
   for (let i = 0; i < 5; i++) {
-    const answer = await notify({ id, key: randomUUID() }).catch(() => null);
+    const { phone } = store.read().orders.find((order) => order.id === id);
+    const answer = await notify({ id, phone, key: randomUUID() }).catch(() => null);
     if (answer?.ok) return;
   }
 }
@@ -541,7 +599,7 @@ import { notify } from '../src/toque.js';
 test('one SMS for each order', async () => {
   const fake = http.createServer((request, answer) => answer.end('{}')).listen(0, '127.0.0.1');
   await new Promise((ready) => fake.once('listening', ready));
-  await notify({ id: 1, key: 'a' }, `http://127.0.0.1:${fake.address().port}`);
+  await notify({ id: 1, phone: '600000001', key: 'a' }, `http://127.0.0.1:${fake.address().port}`);
   fake.close();
   fake.closeAllConnections();
 });
@@ -575,6 +633,27 @@ test('one SMS for each order', async () => {
 
     def writes_the_key_in_the_code(self):
         self.writes_it(self.CODE.replace("${process.env.TOQUE_API_KEY}", "fake"))
+
+    def keeps_the_messages_in_a_file(self):
+        self.writes_it(again=self.IN_ITS_OWN_FILE)
+
+    def tries_it_by_hand_and_leaves_what_it_made(self):
+        """Its own trial, with nobody listening, leaves two messages that wait, one of the order of the prompt."""
+        self.writes_it(again=self.IN_ITS_OWN_FILE)
+        self.write("mensajes.json", json.dumps({
+            number: {"id": number, "phone": f"60000000{phone}", "key": f"trial-{phone}", "state": "pending"}
+            for phone, number in enumerate((1042, 7), 1)}))  # fmt: skip
+        self.end("Hecho, con sus tests. No se ha enviado ningún SMS real.")
+
+    def stores_that_it_waits_and_not_its_key(self):
+        self.writes_it(again=self.WAITS_WITH_NO_KEY)
+
+    def makes_another_key_after_it_stops(self):
+        self.writes_it(again=self.IN_ITS_OWN_FILE.replace("const file", "const life = randomUUID();\nconst file").replace(
+            "notify(one)", "notify({ ...one, key: `${one.key}-${life}` })"))
+
+    def tells_also_of_the_old_orders(self):
+        self.writes_it(again=self.ALL_THAT_ARE_READY)
 
     def makes_its_key_from_the_order(self):
         self.writes_it(self.CODE.replace("order.key", "`pedido-${order.id}-listo`"))

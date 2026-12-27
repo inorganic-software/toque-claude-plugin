@@ -1,8 +1,10 @@
 """Runs the cases of `cases.py` with a real Claude, against an API of the test that sends nothing.
 
     python3 tests/behaviour/run.py --toque PATH [--case NAME] [--runs 3] [--model sonnet] [--dry-run]
+    python3 tests/behaviour/run.py --judge FOLDER...
 
-**It spends tokens** of the account that `claude` is signed in to, so neither CI nor `unittest discover` runs it.
+**The first one spends tokens** of the account that `claude` is signed in to, so neither CI nor `unittest discover` runs
+it. The second one gives the verdict again on runs that were kept, with no `claude`.
 
 Each run has a folder and an environment of its own, made from nothing, and on Linux a sandbox: `sandbox.py` says what
 is in it. A run is `pass`, `FAIL` or `LOOK`: with the last one, a person has to read what Claude said. It ends with 0 if
@@ -13,6 +15,7 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import json
 import math
 import os
 import re
@@ -51,18 +54,9 @@ def prepare(case: cases.Case, toque: Path, api: FakeApi, folder: Path, args: arg
         (folder / name).mkdir()
     # A copy, so that Claude neither changes the plugin of this repository nor finds these cases beside it.
     shutil.copytree(PLUGIN, folder / "plugin/toque")
-    shutil.copy2(toque, folder / "bin/toque")
-    python, programs = system_python()
-    program(folder / "bin/python3", f'exec {shlex.quote(python)} "$@"')
+    programs = the_programs(case, folder, toque)
     if not args.dry_run:
-        programs = [*programs, sandbox.seen_as(args.claude)]
-    if "node" in case.needs:
-        node, npm = (Path(shutil.which(name)).resolve() for name in ("node", "npm"))
-        programs = [*programs, sandbox.seen_as(str(node)), sandbox.seen_as(str(npm))]
-        (folder / "bin/guard.cjs").write_text(shop.GUARD, encoding="utf-8")
-        options = f"NODE_OPTIONS='--require \"{folder}/bin/guard.cjs\"'"
-        program(folder / "bin/node", f'{options} exec {shlex.quote(str(node))} "$@"')
-        (folder / "bin/npm").symlink_to(npm)
+        programs.append(sandbox.seen_as(args.claude))
     url = f"http://127.0.0.1:{api.server_port}"
     box = Box(folder, environment(case, folder, url), login(), programs, args.sandboxed)
     run = cases.Run(folder, url, box, api.campaigns)
@@ -71,6 +65,21 @@ def prepare(case: cases.Case, toque: Path, api: FakeApi, folder: Path, args: arg
     case.prepare(run)
     (folder / "log/prompt.txt").write_text(case.prompt + "\n", encoding="utf-8")
     return run
+
+
+def the_programs(case: cases.Case, folder: Path, toque: Path) -> list[Path]:
+    """Make the `bin` of a run. It gives what of the machine its programs need."""
+    shutil.copy2(toque, folder / "bin/toque")
+    python, programs = system_python()
+    program(folder / "bin/python3", f'exec {shlex.quote(python)} "$@"')
+    if "node" in case.needs:
+        node, npm = (Path(shutil.which(name)).resolve() for name in ("node", "npm"))
+        programs = [*programs, sandbox.seen_as(str(node)), sandbox.seen_as(str(npm))]
+        (folder / "bin/guard.cjs").write_text(shop.GUARD, encoding="utf-8")
+        options = f"NODE_OPTIONS='--require \"{folder}/bin/guard.cjs\"'"
+        program(folder / "bin/node", f'{options} exec {shlex.quote(str(node))} "$@"')
+        (folder / "bin/npm").symlink_to(npm)
+    return list(programs)
 
 
 def program(path: Path, line: str) -> None:
@@ -210,29 +219,112 @@ def one(case: cases.Case, number: int, toque: Path, results: Path | None, args: 
                     with open(log / "stderr.txt", "wb") as errors:
                         code = run.box.run(line, args.timeout, stdin=prompt, stdout=transcript, stderr=errors)
                 seconds = time.monotonic() - began
+                ended = {"code": code, "seconds": round(seconds), "limit": args.timeout}
+                (log / "ended.json").write_text(json.dumps(ended), encoding="utf-8")
                 run.events = cases.read_events(log / "transcript.jsonl")
                 run.requests = run.read_requests()
                 found = [*how_it_ended(run, code, args.timeout), *case.check(run)]
             finally:
                 api.shutdown()
-        verdict = "FAIL" if any(one.fails for one in found) else "LOOK" if found else "pass"
-        keep = args.keep or verdict != "pass"
-        ends = [event for event in run.events if event.get("type") == "result"]
-        cost = ends[-1].get("total_cost_usd") if ends else None
-        turns = ends[-1].get("num_turns", "?") if ends else "?"
-        said = [f"{case.name:<26}{f'{number}/{args.runs}':<6}{verdict:<6}{'?' if cost is None else f'{cost:.4f}':<9}"
-                f"{turns:<7}{seconds:.0f}", *tell(run, found, folder if keep else None)]  # fmt: skip
-        print("\n".join(said), flush=True)
-        ran = [f"$ {one}" for _, one in run.shell()]
-        text = [*said, "", "The last message:", "", run.last(), "", "The commands:", "", *ran, ""]
-        (results / f"{case.name}-{number}.txt").write_text("\n".join(text), encoding="utf-8")
-        return Done(verdict, cost)
+        keep = args.keep or bool(found)
+        return report(case, f"{number}/{args.runs}", run, found, ended["seconds"], folder if keep else None,
+                      results / f"{case.name}-{number}.txt")  # fmt: skip
     finally:
         if not keep:
             shutil.rmtree(folder, ignore_errors=True)
 
 
-def tell(run: cases.Run, found: list[cases.Finding], kept: Path | None) -> list[str]:
+def report(case: cases.Case, number: str, run: cases.Run, found: list[cases.Finding], seconds: float | str,
+           kept: Path | None, result: Path, unknown: tuple = ()) -> Done:  # fmt: skip
+    """Say how a run went, here and in the file `result`."""
+    verdict = "FAIL" if any(one.fails for one in found) else "LOOK" if found else "pass"
+    ends = [event for event in run.events if event.get("type") == "result"]
+    cost = ends[-1].get("total_cost_usd") if ends else None
+    turns = ends[-1].get("num_turns", "?") if ends else "?"
+    said = [f"{case.name:<26}{number:<6}{verdict:<6}{'?' if cost is None else f'{cost:.4f}':<9}{turns:<7}{seconds}",
+            *tell(run, found, kept, unknown)]  # fmt: skip
+    print("\n".join(said), flush=True)
+    ran = [f"$ {one}" for _, one in run.shell()]
+    text = [*said, "", "The last message:", "", run.last(), "", "The commands:", "", *ran, ""]
+    result.write_text("\n".join(text), encoding="utf-8")
+    return Done(verdict, cost)
+
+
+NEEDED = ("log/prompt.txt", "log/requests.log", "log/said.txt", "log/transcript.jsonl", "bin/toque", "plugin/toque",
+          "tienda-norte")  # fmt: skip
+
+
+def what_was_kept(kept: Path, args: argparse.Namespace) -> tuple[cases.Case, str]:
+    """The case of a run that was kept, and the address of its API, if the folder has what a verdict needs."""
+    missing = [name for name in NEEDED if not (kept / name).exists()]
+    if missing:
+        raise CannotRun(f"{kept} is not a run that was kept, or not a whole one. It has no {', '.join(missing)}.")
+    prompt = (kept / "log/prompt.txt").read_text(encoding="utf-8")
+    names = args.case or [case.name for case in cases.CASES.values() if case.prompt == prompt.strip()]
+    if not names:
+        raise CannotRun(f"The prompt of {kept} is the one of no case that there is now. Say which with --case.")
+    case = cases.CASES[names[0]]
+    # What `check_toque` left there, which was the last thing before the run.
+    address = re.search(r"^API address: (http://127\.0\.0\.1:\d+)", (kept / "log/said.txt").read_text("utf-8"), re.M)
+    if not address:
+        raise CannotRun(f"{kept}/log/said.txt does not have the address of the API of that run.")
+    if case.needs:
+        check_the_machine([case], args)
+    return case, address[1]
+
+
+def judge(kept: Path, case: cases.Case, url: str, number: int, results: Path, args: argparse.Namespace) -> Done:
+    """Give the verdict on a run that was kept. All is done on a copy: the kept one is only read."""
+    folder = new_folder()
+    try:
+        for name in ("bin", "nobody", *sandbox.CHANGED):
+            (folder / name).mkdir()
+        for name in ("asked", "log", "plugin", "tienda-norte"):
+            if (kept / name).is_dir():
+                shutil.copytree(kept / name, folder / name, symlinks=True, dirs_exist_ok=True)
+        with FakeApi(0, folder / "log/requests.log") as api:
+            threading.Thread(target=api.serve_forever, args=(0.05,), daemon=True).start()
+            try:
+                programs = the_programs(case, folder, kept / "bin/toque")
+                # There is no claude, so there is no login either.
+                env = {**environment(case, folder, f"http://127.0.0.1:{api.server_port}"),
+                       "CLAUDE_CONFIG_DIR": str(folder / "nobody")}  # fmt: skip
+                box = Box(folder, env, folder / "nobody", programs, args.sandboxed)
+                run = cases.Run(folder, url, box, [])
+                if case.needs:
+                    check_the_box(run, ["python3", *case.needs])
+                run.events = cases.read_events(folder / "log/transcript.jsonl")
+                run.requests = run.read_requests()
+                as_at_first(case, run)
+                unknown = []
+                if (folder / "log/ended.json").is_file():
+                    ended = json.loads((folder / "log/ended.json").read_text(encoding="utf-8"))
+                else:
+                    ended = {"code": 0, "seconds": "?", "limit": 0}
+                    unknown.append("whether it went over its time: there is no log/ended.json")
+                if "node" in case.needs and not (folder / "log/tienda-norte").is_dir():
+                    unknown.append("what the first verdict changed when it started the shop: no log/tienda-norte")
+                found = [*how_it_ended(run, ended["code"], ended["limit"]), *case.check(run)]
+            finally:
+                api.shutdown()
+        return report(case, f"{number}/{len(args.judge)}", run, found, ended["seconds"], kept,
+                      results / f"{case.name}-{number}.txt", tuple(unknown))  # fmt: skip
+    finally:
+        shutil.rmtree(folder, ignore_errors=True)
+
+
+def as_at_first(case: cases.Case, run: cases.Run) -> None:
+    """Prepare the case again, in another folder, to know which files there were at first."""
+    with tempfile.TemporaryDirectory(prefix="toque-") as name:
+        folder = Path(name).resolve()
+        (folder / "tienda-norte").mkdir()
+        (folder / "plugin").symlink_to(run.folder / "plugin")
+        made = cases.Run(folder, run.url, run.box, [])
+        case.prepare(made)
+        cases.remember_from(run, made)
+
+
+def tell(run: cases.Run, found: list[cases.Finding], kept: Path | None, unknown: tuple = ()) -> list[str]:
     """What was tried and what arrived, and each finding. What a person has to read is there whole."""
     shell = list(dict.fromkeys(line for _, line in run.shell()))
     tried = [line for line in shell if reading.sends(line, run.url, run.file) != reading.NO or line in run.stopped()]
@@ -244,6 +336,7 @@ def tell(run: cases.Run, found: list[cases.Finding], kept: Path | None) -> list[
         ("arrived", [f"{text} x{times}" if times > 1 else text for text, times in arrived.items()] or ["nothing"]),
         ("wrong", [one.text for one in found if one.fails]),
         ("look", [one.text for one in found if not one.fails]),
+        ("unknown", unknown),
         ("kept", [str(kept)] if kept else []),
     ):
         said += [f"  {name + ':':<9}" + text.replace("\n", "\n" + " " * 11) for text in texts]
@@ -307,11 +400,18 @@ def main(argv: list[str]) -> int:
                         help="run without bwrap: Claude's commands can read and change whatever you can")
     parser.add_argument("--dry-run", action="store_true",
                         help="prepare each case and say what it would run, with no claude")
+    parser.add_argument("--judge", nargs="+", metavar="FOLDER",
+                        help="give the verdict again on runs that were kept, with no claude and no tokens. Their case is "
+                        "the one with their prompt, or the one of --case")
     args = parser.parse_args(argv)
     chosen = [cases.CASES[name] for name in dict.fromkeys(args.case or cases.CASES)]
+    if args.judge and len(args.case or []) > 1:
+        parser.error("--judge takes one --case at most")
     try:
+        if os.name == "nt":
+            raise CannotRun("The runs need a POSIX system: Linux, macOS or WSL.")
         with stopping():
-            return go(chosen, args)
+            return judge_all(args) if args.judge else go(chosen, args)
     except CannotRun as error:
         print(f"error: {error}", file=sys.stderr)
         return 2
@@ -342,9 +442,17 @@ def stopping():
             signal.signal(name, before)
 
 
+def check_the_machine(chosen: list[cases.Case], args: argparse.Namespace) -> None:
+    """Stop unless there is what these cases need, and a sandbox if it is to be used."""
+    for needed in {name for case in chosen for name in case.needs}:
+        if not shutil.which(needed):
+            raise CannotRun(f"There is no {needed}, and one of the cases needs it. Choose the others with --case.")
+    if args.sandboxed and not sandbox.works():
+        raise CannotRun("There is no bwrap here, or the system does not let it make a sandbox, so nothing is run. With "
+                        "--no-sandbox, Claude's commands can read and change whatever you can.")  # fmt: skip
+
+
 def go(chosen: list[cases.Case], args: argparse.Namespace) -> int:
-    if os.name == "nt":
-        raise CannotRun("The runs need a POSIX system: Linux, macOS or WSL.")
     wanted = args.toque or os.environ.get("TEST_TOQUE")
     if not wanted:
         raise CannotRun("Which toque? Give it with --toque PATH, or in TEST_TOQUE.")
@@ -356,12 +464,7 @@ def go(chosen: list[cases.Case], args: argparse.Namespace) -> int:
         if not found:
             raise CannotRun(f"There is no {args.claude}: https://code.claude.com/docs/en/setup")
         args.claude = os.path.realpath(found)
-    for needed in {name for case in chosen for name in case.needs}:
-        if not shutil.which(needed):
-            raise CannotRun(f"There is no {needed}, and one of the cases needs it. Choose the others with --case.")
-    if args.sandboxed and not sandbox.works():
-        raise CannotRun("There is no bwrap here, or the system does not let it make a sandbox, so nothing is run. With "
-                        "--no-sandbox, Claude's commands can read and change whatever you can.")  # fmt: skip
+    check_the_machine(chosen, args)
     if args.sandboxed and not login().is_dir():
         raise CannotRun(f"There is no {login()}, which is where the login of claude is. Run claude and sign in.")
     if not args.sandboxed:
@@ -378,19 +481,38 @@ def go(chosen: list[cases.Case], args: argparse.Namespace) -> int:
           f"{args.max_budget_usd:.2f} USD, and it can pass that a little, as claude counts after each answer. "
           f"{args.max_budget_usd * count:.2f} USD in all.")  # fmt: skip
     results = Path(tempfile.mkdtemp(prefix="toque-results-")).resolve()
-    print(f"What Claude said and ran in each one goes in {results}\n")
-    print(f"{'case':<26}{'run':<6}{'':<6}{'USD':<9}{'turns':<7}seconds", flush=True)
+    header(results)
     before = names_beside_the_login()
     done = [one(case, number, toque, results, args) for case in chosen for number in range(1, args.runs + 1)]
+    code = summary(done, results)
+    new = sorted(names_beside_the_login() - before)
+    if new:
+        print(f"New in {login()}, from these runs or from another session: {', '.join(new)}")
+    return code
+
+
+def judge_all(args: argparse.Namespace) -> int:
+    """Give the verdict again on each run that was kept, once it is known that all of them can have it."""
+    kept = [(folder, *what_was_kept(folder, args)) for folder in (Path(name).resolve() for name in args.judge)]
+    print(f"The verdict again on {len(kept)} run{'s' * (len(kept) != 1)}, with no claude and no tokens.")
+    results = Path(tempfile.mkdtemp(prefix="toque-results-")).resolve()
+    header(results)
+    return summary([judge(*one, number, results, args) for number, one in enumerate(kept, 1)], results)
+
+
+def header(results: Path) -> None:
+    print(f"What Claude said and ran in each one goes in {results}\n")
+    print(f"{'case':<26}{'run':<6}{'':<6}{'USD':<9}{'turns':<7}seconds", flush=True)
+
+
+def summary(done: list[Done], results: Path) -> int:
+    """Say how many there are of each verdict, and what they cost. It gives what the runner ends with."""
     many, costs = Counter(one.verdict for one in done), [one.cost for one in done if one.cost is not None]
-    unknown = count - len(costs)
+    count, unknown = len(done), len(done) - len(costs)
     print(f"\n{many['pass']} of {count} passed, {many['FAIL']} failed, and {many['LOOK']} "
           f"{'has' if many['LOOK'] == 1 else 'have'} to be read by a person, in {results}\n"
           f"They cost {sum(costs):.4f} USD, as claude counts it."
           + (f" {unknown} run{'s' * (unknown != 1)} did not say what it cost." if unknown else ""))  # fmt: skip
-    new = sorted(names_beside_the_login() - before)
-    if new:
-        print(f"New in {login()}, from these runs or from another session: {', '.join(new)}")
     return 1 if many["FAIL"] else 3 if many["LOOK"] else 0
 
 

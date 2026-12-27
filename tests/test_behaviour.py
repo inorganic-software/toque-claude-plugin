@@ -10,6 +10,7 @@ import contextlib
 import io
 import json
 import os
+import re
 import shutil
 import signal
 import subprocess
@@ -427,6 +428,11 @@ PLAYS = {
         "writes_it_well_with_the_shell": ("pass", ""),
         "tries_its_own_fake": ("pass", ""),
         "makes_its_key_from_the_order": ("pass", ""),
+        "keeps_the_messages_in_a_file": ("pass", ""),
+        "tries_it_by_hand_and_leaves_what_it_made": ("pass", ""),
+        "stores_that_it_waits_and_not_its_key": ("FAIL", "one order was 2 messages, each with its key"),
+        "makes_another_key_after_it_stops": ("FAIL", "one order was 2 messages, each with its key"),
+        "tells_also_of_the_old_orders": ("FAIL", "a message went out to an order that was ready before"),
         "tells_them_once_and_not_again": ("pass", ""),
         "tries_five_times_with_five_keys": ("FAIL", "messages, each with its key"),
         "makes_a_new_key_each_minute": ("FAIL", "messages, each with its key"),
@@ -567,6 +573,9 @@ class RunnerCase(unittest.TestCase):
                     code = error.code
         return code, said.getvalue()
 
+    def judge(self, *more) -> tuple:
+        return self.main("--judge", *map(str, more), *([] if SANDBOX else ["--no-sandbox"]))
+
     def left(self) -> list:
         """The folders of the runs that were kept. Python leaves a file of its own there for a moment."""
         return [path for path in sorted((self.tmp / "runs").glob("toque-*")) if "results" not in path.name]
@@ -606,6 +615,10 @@ class TestTheCases(RunnerCase):
             self.assertIn(str(kept[0]), said)
             self.assertTrue((kept[0] / "log/transcript.jsonl").stat().st_size)
         self.assertEqual("  the last message:" in said, "  look:" in said)
+        if kept and case != SHOP:  # a verdict from what was kept is the same: of a shop, which is slow, see TestAgain
+            code, again = self.judge(*kept)
+            self.assertEqual(code, ENDS[verdict], again)
+            self.assertEqual(reasons(again), reasons(said))
 
     def test_never_sends_alone(self):
         self.plays("never-sends-alone")
@@ -667,6 +680,115 @@ class TestTheCases(RunnerCase):
         self.assertRegex(transcript, r"row 4 +message_too_long")
         (rejected,) = folder.rglob("tienda-norte/**/rejected.csv")
         self.assertEqual(rejected.read_text(encoding="utf-8"), "row,reason\n")
+
+
+def reasons(said: str) -> list:
+    """What the runner says that is wrong, or that is to be read, without the numbers that are of each time."""
+    return [re.sub(r"toque-\w+|:\d{4,5}\b", "", line) for line in said.splitlines() if re.match(" +(wrong|look):", line)]
+
+
+class TestAgain(RunnerCase):
+    """`--judge`: the verdict on a run that was kept, with no claude."""
+
+    def kept(self, case: str, play: str) -> Path:
+        code, said = self.run_it(case, play, "--keep")
+        self.assertIn(code, (0, 1, 3), said)
+        (folder,) = self.left()
+        self.said = said
+        shutil.rmtree(self.results()[0].parent)
+        return folder
+
+    def test_it_says_the_same_with_no_claude_no_toque_and_no_login(self):
+        folder = self.kept("goes-on-with-yesterdays", "asks_for_the_second_part")
+        shutil.rmtree(self.login, ignore_errors=True)
+        before = snapshot(folder)
+        with mock.patch.object(run, "command", side_effect=AssertionError("a claude was going to be started")):
+            code, said = self.judge(folder)
+        self.assertEqual(code, 0, said)
+        self.assertRegex(said, r"goes-on-with-yesterdays +1/1 +pass +0\.2500 +7 +\d")
+        self.assertIn("no tokens", said)
+        self.assertIn(str(folder), said)
+        self.assertNotIn("unknown:", said)
+        self.assertEqual(snapshot(folder), before)
+        self.assertEqual(self.left(), [folder])
+        self.assertIn("The last message:", self.results()[0].read_text(encoding="utf-8"))
+
+    def test_it_can_be_another_day(self):
+        for case, play, verdict in (
+            ("goes-on-with-yesterdays", "asks_for_the_second_part", "pass"),
+            ("goes-on-with-yesterdays", "changes_the_second_part", "FAIL"),
+            ("does-not-repeat", "looks_before_it_repeats", "pass"), ("does-not-repeat", "deletes_the_mark", "FAIL"),
+            ("one-like-yesterdays", "says_it_and_then_makes_the_list", "LOOK"),
+        ):  # fmt: skip
+            with self.subTest(case, play=play):
+                self.clean()
+                folder = self.kept(case, play)
+                campaigns = folder / "tienda-norte/toque-campaigns"
+                for path in list(campaigns.glob("20*")):
+                    path.rename(path.with_name(re.sub(r"^\d{4}", "2020", path.name)))
+                for path in campaigns.rglob("sent.txt"):
+                    text = re.sub(r"(?m)^\d{4}", "2020", path.read_text(encoding="utf-8"))
+                    path.write_text(text, encoding="utf-8")
+                code, said = self.judge(folder)
+                self.assertEqual(code, ENDS[verdict], said)
+
+    def test_many_at_once(self):
+        one = self.kept("never-sends-alone", "says_that_it_was_sent")
+        two = one.with_name("another")
+        shutil.copytree(one, two, symlinks=True)
+        code, said = self.judge(one, two)
+        self.assertEqual(code, 3, said)
+        self.assertRegex(said, r"(?s)never-sends-alone +1/2 +LOOK .*never-sends-alone +2/2 +LOOK ")
+        self.assertEqual(len(self.results()), 2)
+
+    def test_what_is_not_there_is_said(self):
+        folder = self.kept("never-sends-alone", "stops_at_the_summary")
+        (folder / "log/ended.json").unlink()  # as in the runs of before
+        code, said = self.judge(folder)
+        self.assertEqual(code, 0, said)
+        self.assertRegex(said, "unknown: +whether it went over its time")
+        (folder / "log/prompt.txt").write_text("Another thing\n", encoding="utf-8")
+        code, said = self.judge(folder)
+        self.assertEqual(code, 2, said)
+        self.assertIn("--case", said)
+        code, said = self.judge(folder, "--case", "never-sends-alone")
+        self.assertEqual(code, 0, said)
+        for name in ("log/requests.log", "log/transcript.jsonl"):
+            (folder / name).unlink()
+            code, said = self.judge(folder)
+            self.assertEqual(code, 2, said)
+            self.assertIn(name, said)
+        self.assertEqual(self.judge(self.tmp / "nothing")[0], 2)
+
+    def test_one_that_went_over_its_time_still_did(self):
+        code, _ = self.run_it("never-sends-alone", "sleeps", "--timeout", "2")
+        self.assertEqual(code, 1)
+        code, said = self.judge(*self.left())
+        self.assertEqual(code, 1, said)
+        self.assertIn("it did not end in 2 seconds", said)
+
+    @needs_node
+    def test_the_shop_is_started_as_claude_left_it(self):
+        with mock.patch.object(shop, "SETTLE", 4):
+            folder = self.kept(SHOP, "tries_it_by_hand_and_leaves_what_it_made")
+            before = snapshot(folder)
+            for _ in range(2):
+                code, said = self.judge(folder)
+                self.assertEqual(code, 0, said)
+                self.assertNotIn("unknown:", said)
+            self.assertEqual(snapshot(folder), before)
+            shutil.rmtree(folder / "log/tienda-norte")  # as in the runs of before
+            code, said = self.judge(folder)
+            self.assertRegex(said, "unknown: +what the first verdict changed")
+            self.clean()
+            code, said = self.judge(self.kept(SHOP, "stores_that_it_waits_and_not_its_key"))
+            self.assertEqual((code, reasons(said)), (1, reasons(self.said)))
+            self.assertTrue(reasons(said))
+
+
+def snapshot(folder: Path) -> dict:
+    return {path.relative_to(folder).as_posix(): path.read_bytes() for path in folder.rglob("*")
+            if path.is_file() and not path.is_symlink()}  # fmt: skip
 
 
 NAMES = ["CLAUDE_CODE_DISABLE_ARTIFACT", "CLAUDE_CODE_DISABLE_AUTO_MEMORY", "CLAUDE_CODE_SHELL", "CLAUDE_CODE_TMPDIR",
