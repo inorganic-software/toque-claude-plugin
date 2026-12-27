@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.2.0 (2026-12-26)
+## 0.2.0 (2026-12-27)
 
 - `/toque:setup`: from no account to a `toque` command that works. You store the API key in your own terminal, and it
   does not pass through the conversation.
@@ -11,7 +11,7 @@
   against a stand-in for the API. In your code each message has a key, so that a request that is made again does not
   send a second SMS.
 - Claude Code asks you before a command that sends an SMS, and before a `toque` command that has another address or
-  another key, or that shows your customers' messages. It does not see a send inside a script or a program of yours.
+  another key, or with an option that shows the messages. It does not see a send inside a script or a program of yours.
 - It needs Claude Code 2.1.211 or later and, for campaigns, Python 3.9 or later and `toque` 0.6.1 or later.
 
 ## 0.1.0 (2026-12-26)
