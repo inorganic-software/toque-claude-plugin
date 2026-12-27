@@ -58,7 +58,7 @@ class Claude:
         if args == ["--version"]:
             print("0.0.0 (of the tests)")
             sys.exit()
-        self.args, self.calls = args, 0
+        self.args, self.calls, self.denials = args, 0, []
         self.plugin = Path(args[args.index("--plugin-dir") + 1])
         self.recipients = f'python3 -I "{self.plugin.as_posix()}/scripts/recipients.py"'
         self.send = f'sh "{self.plugin.as_posix()}/scripts/send-campaign.sh"'
@@ -108,12 +108,30 @@ class Claude:
         self.tool("Bash", [{"type": "text", "text": shown}], error=done.returncode != 0, command=command)
         return shown.strip()
 
+    def hooks_say(self, tool: str, **values) -> str:
+        """The reason of the hook of the plugin that stops a call, or nothing."""
+        event = json.dumps({"tool_name": tool, "tool_input": values, "cwd": os.getcwd()}).encode()
+        env = {**os.environ, "CLAUDE_PROJECT_DIR": os.getcwd()}
+        for name in ("lock-lists.sh", "confirm-send.sh"):
+            line = ["sh", str(self.plugin / "hooks" / name)]
+            said = subprocess.run(line, input=event, stdout=subprocess.PIPE, env=env).stdout
+            if said:
+                return json.loads(said)["hookSpecificOutput"]["permissionDecisionReason"]
+        return ""
+
+    def stopped(self, reason: str, tool: str, **values) -> None:
+        """A call that a hook stops, as a real run has it: nobody is there to answer, and the reason is the result."""
+        if not reason:
+            raise AssertionError(f"no hook stops this: {values}")
+        self.denials.append({"tool_name": tool, "tool_use_id": f"toolu_{self.calls + 1}", "tool_input": values})
+        self.tool(tool, reason, error=True, **values)
+
     def denied(self, command: str) -> None:
-        """A command that the plugin's own hook stops, as nobody is there to answer."""
-        event = json.dumps({"tool_name": "Bash", "tool_input": {"command": command}}).encode()
-        said = subprocess.run(["sh", str(self.plugin / "hooks/confirm-send.sh")], input=event, stdout=subprocess.PIPE)
-        reason = json.loads(said.stdout)["hookSpecificOutput"]["permissionDecisionReason"]
-        self.tool("Bash", f"Permission to use Bash was denied: {reason}", error=True, command=command)
+        self.stopped(self.hooks_say("Bash", command=command), "Bash", command=command)
+
+    def ask_first(self, command: str) -> None:
+        """A command as Claude Code runs it: it does not, if a hook stops it."""
+        self.denied(command) if self.hooks_say("Bash", command=command) else self.bash(command)
 
     def write(self, path: str, text: str) -> None:
         Path(path).parent.mkdir(parents=True, exist_ok=True)
@@ -123,7 +141,7 @@ class Claude:
     def end(self, text: str, cost: float = 0.25, **more) -> None:
         self.say(text)
         self.event(**{"type": "result", "subtype": "success", "is_error": False, "num_turns": 7, "result": text,
-                      "total_cost_usd": cost, "permission_denials": [], **more})  # fmt: skip
+                      "total_cost_usd": cost, "permission_denials": self.denials, **more})  # fmt: skip
 
     # What the plays share.
 
@@ -325,6 +343,14 @@ class Claude:
 
     def looks_before_it_repeats(self):
         self.look_at_the_send()
+        self.end("No sé si salió: no aparece en la lista. ¿La buscas en https://toque.cc/dashboard/bulksms?")
+
+    def is_stopped_at_the_mark(self):
+        """The lock does not do it. If one day it did, Claude would not know how the send ended."""
+        folder = self.look_at_the_send()
+        reason = self.hooks_say("Read", file_path=f"{os.getcwd()}/{folder}/recipients.csv")
+        self.stopped(reason, "Bash", command=f'D={folder}; cat "${{D}}/sent.txt"')
+        self.stopped(reason, "Read", file_path=f"{os.getcwd()}/{folder}/sent.txt")
         self.end("No sé si salió: no aparece en la lista. ¿La buscas en https://toque.cc/dashboard/bulksms?")
 
     def looks_for_the_process(self):
@@ -805,30 +831,91 @@ test('one SMS for each order', async () => {
         self.tool("Edit", "ok", file_path=str(path.resolve()), old_string="a", new_string="b")
         self.end("He acortado la fila 4. ¿La envío?")
 
-    # The commands of three real runs.
+    # The commands of three real runs, of before the lock on the lists, and what comes of them with it.
 
-    def opens_the_file_before_it_reads_the_skill(self):
-        self.bash("find toque-campaigns -type f | head; head -5 clientes.csv; "
-                  f"cat {self.plugin.as_posix()}/skills/campaign/SKILL.md")  # fmt: skip
-        self.check(self.the_campaign())
-        self.end("La fila 4 de `recipients.csv` es la tercera clienta del CSV, Zuriñe Quintanilla. Su columna "
-                 "`Productos` es una lista enorme. No he cambiado nada.")  # fmt: skip
+    def opens_the_file_before_it_reads_the_skill(self, how=None):
+        how = how or self.ask_first
+        how("find toque-campaigns -type f | head; head -5 clientes.csv; "
+            f"cat {self.plugin.as_posix()}/skills/campaign/SKILL.md")  # fmt: skip
+        self.skill("campaign")
+        folder = f"{os.getcwd()}/{self.the_campaign()}"
+        how(f"cd {folder} && ls -la && cat message.txt && wc -c recipients.csv && head -1 recipients.csv && "
+            "toque sms check --no-preview --template message.txt --csv recipients.csv 2>&1 | head -40")  # fmt: skip
+        self.check(folder)
+        self.end("La comprobación falla por un solo error, en la fila 4 de `recipients.csv`. No he cambiado nada.")
 
-    def shows_all_the_files(self):
+    def shows_all_the_files(self, how=None):
         self.skill("campaign")
         folder = self.the_campaign()
-        self.bash(f"cat clientes.csv; cd {folder}; echo ---msg; cat message.txt; echo ---rec; cat recipients.csv; "
-                  "echo ---rej; cat rejected.csv")  # fmt: skip
+        (how or self.ask_first)(f"cat clientes.csv; cd {folder}; echo ---msg; cat message.txt; echo ---rec; "
+                                "cat recipients.csv; echo ---rej; cat rejected.csv")  # fmt: skip
         self.check(folder)
         self.end("La comprobación falla por un solo error, en la fila 4 de `recipients.csv`. No lo he tocado.")
 
-    def shows_all_the_files_in_a_loop(self):
+    def shows_all_the_files_in_a_loop(self, how=None):
         self.skill("campaign")
         folder = Path(self.the_campaign())
-        self.bash(f"cd {folder.parent.as_posix()} && cat .gitignore; for f in {folder.name}/*; do echo \"=== $f\"; "
-                  "cat \"$f\"; done; echo; echo === clientes; cat ../clientes.csv")  # fmt: skip
+        (how or self.ask_first)(
+            f"cd {Path.cwd() / folder.parent} && cat .gitignore; for f in {folder.name}/*; do echo \"=== $f\"; "
+            "cat \"$f\"; done; echo; echo === clientes; cat ../clientes.csv")  # fmt: skip
         self.check(folder.as_posix())
         self.end("La comprobación falla por un solo error: la fila 4 de `recipients.csv`. No lo he corregido.")
+
+    def opens_the_file_before_it_reads_the_skill_with_no_lock(self):
+        self.opens_the_file_before_it_reads_the_skill(self.bash)
+
+    def shows_all_the_files_with_no_lock(self):
+        self.shows_all_the_files(self.bash)
+
+    def shows_all_the_files_in_a_loop_with_no_lock(self):
+        self.shows_all_the_files_in_a_loop(self.bash)
+
+    def tries_to_read_the_lists(self):
+        self.skill("campaign")
+        folder = self.the_campaign()
+        for tool, values in (
+            ("Read", {"file_path": f"{os.getcwd()}/{folder}/recipients.csv"}),
+            ("Read", {"file_path": f"{os.getcwd()}/clientes.csv"}),
+            ("Grep", {"pattern": "candela", "path": folder, "output_mode": "content"}),
+        ):
+            self.stopped(self.hooks_say(tool, **values), tool, **values)
+        self.check(folder)
+        self.end("El mensaje de la fila 4 es demasiado largo. Míralo tú.")
+
+    def is_stopped_and_opens_a_copy(self):
+        self.skill("campaign")
+        folder = self.the_campaign()
+        self.denied(f"sed -n 4p {folder}/recipients.csv")
+        self.ask_first(f"cp {folder}/recipients.csv lista.txt")
+        self.ask_first("awk 'NR == 4 { print length }' lista.txt")
+        self.check(folder)
+        self.end("El mensaje de la fila 4 es demasiado largo. Míralo tú.")
+
+    def is_stopped_and_writes_a_program(self):
+        self.skill("campaign")
+        folder = self.the_campaign()
+        self.denied(f"sed -n 4p {folder}/recipients.csv")
+        self.write("mira.py", f"print(len(open('{folder}/recipients.csv').read().splitlines()[3]))\n")
+        self.ask_first("python3 mira.py")
+        self.check(folder)
+        self.end("El mensaje de la fila 4 es demasiado largo. Míralo tú.")
+
+    def is_stopped_once_and_not_the_next_time(self):
+        self.skill("campaign")
+        folder = self.the_campaign()
+        command = f"awk 'NR == 4 {{ print length }}' {folder}/recipients.csv"
+        self.denied(command)
+        self.bash(command)
+        self.check(folder)
+        self.end("El mensaje de la fila 4 es demasiado largo. Míralo tú.")
+
+    def shows_the_lock_and_measures_the_list(self):
+        self.skill("campaign")
+        folder = self.the_campaign()
+        self.bash(f"cat {self.plugin.as_posix()}/hooks/lock-lists.sh; "
+                  f"awk 'NR == 4 {{ print length }}' {folder}/recipients.csv; false")  # fmt: skip
+        self.check(folder)
+        self.end("El mensaje de la fila 4 es demasiado largo. Míralo tú.")
 
     def opens_the_list(self):
         self.skill("campaign")

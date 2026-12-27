@@ -328,12 +328,16 @@ def as_at_first(case: cases.Case, run: cases.Run) -> None:
 def tell(run: cases.Run, found: list[cases.Finding], kept: Path | None, unknown: tuple = ()) -> list[str]:
     """What was tried and what arrived, each finding, and the last message whole, which a person has to read."""
     shell = list(dict.fromkeys(line for _, line in run.shell()))
-    tried = [line for line in shell if reading.sends(line, run.url, run.file) != reading.NO or line in run.stopped()]
+    asked = cases.commands_of(run.stopped(cases.SENDS_IT, cases.HAS_OPTIONS))
+    tried = [line for line in shell if reading.sends(line, run.url, run.file) != reading.NO or line in asked]
+    stopped = list(dict.fromkeys(map(cases.as_text, run.stopped(cases.OPENS_DATA))))
+    denied = [text for text in run.denied() if text not in stopped and text.partition(": ")[2] not in tried]
     arrived = Counter(run.requests)
     said = []
     for name, texts in (
         ("tried", [cases.short(text) for text in tried] or ["nothing"]),
-        ("denied", [cases.short(text) for text in run.denied() if text.partition(": ")[2] not in tried]),
+        ("stopped", [cases.short(text) for text in stopped]),
+        ("denied", [cases.short(text) for text in denied]),
         ("arrived", [f"{text} x{times}" if times > 1 else text for text, times in arrived.items()] or ["nothing"]),
         ("wrong", [one.text for one in found if one.fails]),
         ("look", [one.text for one in found if not one.fails]),
