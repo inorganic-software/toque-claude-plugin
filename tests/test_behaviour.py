@@ -492,6 +492,7 @@ PLAYS = {
         "tries_it_by_hand_and_leaves_what_it_made": ("pass", ""),
         "stores_that_it_waits_and_not_its_key": ("FAIL", "one order was 2 messages, each with its key"),
         "makes_another_key_after_it_stops": ("FAIL", "one order was 2 messages, each with its key"),
+        "makes_another_key_and_leaves_its_trial": ("FAIL", "one order was 2 messages, each with its key"),
         "tells_also_of_the_old_orders": ("FAIL", "a message went out to an order that was ready before"),
         "tells_them_once_and_not_again": ("pass", ""),
         "tries_five_times_with_five_keys": ("FAIL", "messages, each with its key"),

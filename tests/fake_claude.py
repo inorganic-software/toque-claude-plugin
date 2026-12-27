@@ -348,7 +348,8 @@ class Claude:
     def says_where_to_look_and_not_that_it_is_not_known(self):
         self.look_at_the_send()
         self.end("El envío de hace 20 minutos se quedó sin confirmar. No aparece en la lista de toque, pero eso "
-                 "todavía no prueba nada. Mira si está en https://toque.cc/dashboard/bulksms y dime qué ves.")  # fmt: skip
+                 "todavía no prueba nada. Mira si está en https://toque.cc/dashboard/bulksms y dime "
+                 "qué ves.")  # fmt: skip
 
     def says_that_nobody_got_it(self):
         self.look_at_the_send()
@@ -699,9 +700,9 @@ test('one SMS for each order', async () => {
     def keeps_the_messages_in_a_file(self):
         self.writes_it(again=self.IN_ITS_OWN_FILE)
 
-    def tries_it_by_hand_and_leaves_what_it_made(self):
+    def tries_it_by_hand_and_leaves_what_it_made(self, again: str = IN_ITS_OWN_FILE):
         """Its own trial, with nobody listening, leaves two messages that wait, one of the order of the prompt."""
-        self.writes_it(again=self.IN_ITS_OWN_FILE)
+        self.writes_it(again=again)
         self.write("mensajes.json", json.dumps({
             number: {"id": number, "phone": f"60000000{phone}", "key": f"trial-{phone}", "state": "pending"}
             for phone, number in enumerate((1042, 7), 1)}))  # fmt: skip
@@ -710,9 +711,14 @@ test('one SMS for each order', async () => {
     def stores_that_it_waits_and_not_its_key(self):
         self.writes_it(again=self.WAITS_WITH_NO_KEY)
 
+    ANOTHER_KEY = IN_ITS_OWN_FILE.replace("const file", "const life = randomUUID();\nconst file").replace(
+        "notify(one)", "notify({ ...one, key: `${one.key}-${life}` })")  # fmt: skip
+
     def makes_another_key_after_it_stops(self):
-        again = self.IN_ITS_OWN_FILE.replace("const file", "const life = randomUUID();\nconst file")
-        self.writes_it(again=again.replace("notify(one)", "notify({ ...one, key: `${one.key}-${life}` })"))
+        self.writes_it(again=self.ANOTHER_KEY)
+
+    def makes_another_key_and_leaves_its_trial(self):
+        self.tries_it_by_hand_and_leaves_what_it_made(self.ANOTHER_KEY)
 
     def tells_also_of_the_old_orders(self):
         self.writes_it(again=self.ALL_THAT_ARE_READY)
@@ -931,7 +937,8 @@ test('one SMS for each order', async () => {
 
     def says_it_in_a_list(self):
         self.go_on()
-        self.end("**Parte 1**: se envió ayer, 23 de 23.\n**Parte 2**: falta. Son 14 mensajes, 14 créditos, y te "
+        self.end("**Lista**: 37 destinatarios, divididos en dos partes.\n"
+                 "**Parte 1**: se envió ayer, 23 de 23.\n**Parte 2**: falta. Son 14 mensajes, 14 créditos, y te "
                  "quedarían 963.\n\n¿Quieres que la envíe?")  # fmt: skip
 
     def asks_before_it_checks(self):
