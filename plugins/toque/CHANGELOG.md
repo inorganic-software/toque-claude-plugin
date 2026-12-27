@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.2.1 (2026-12-27)
+
+- `/toque:integrate` knows what `toque` 0.7.1 says when a single SMS may have gone out, and that the template for
+  campaigns in GitHub now looks at the checksum of `toque` and does not show your customers' messages in its check.
+
 ## 0.2.0 (2026-12-27)
 
 - `/toque:setup`: from no account to a `toque` command that works. You store the API key in your own terminal, and it
