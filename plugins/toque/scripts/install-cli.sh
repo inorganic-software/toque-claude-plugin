@@ -35,7 +35,7 @@ usage() {
 }
 
 # Everything that was made goes away unless the install finished.
-# shellcheck disable=SC2329 # the traps below run it
+# shellcheck disable=SC2317,SC2329 # the traps below run it
 cleanup() {
   [ -n "$tmp" ] && rm -rf "$tmp"
   [ -n "$ok" ] && return
@@ -52,6 +52,7 @@ trap 'exit 143' TERM
 while [ $# -gt 0 ]; do
   case $1 in
     --dir)
+      # shellcheck disable=SC2015 # any of the two that is not so ends it
       [ $# -ge 2 ] && [ -n "$2" ] || usage
       dir=$2
       shift 2

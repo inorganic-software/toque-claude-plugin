@@ -15,7 +15,6 @@ jobs:
   release:
     runs-on: ubuntu-latest
     env:
-      GH_TOKEN: ${{ github.token }}
       GIT_COMMITTER_NAME: github-actions[bot]
       GIT_COMMITTER_EMAIL: 41898282+github-actions[bot]@users.noreply.github.com
     steps:
@@ -28,6 +27,8 @@ jobs:
       - run: npm install -g @anthropic-ai/claude-code@2.1.330
       - name: Tag the version
         id: tag
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
           version=$(python3 tools/release.py version)
           tag="toque--v$version"
@@ -39,6 +40,7 @@ jobs:
           fi
       - name: Create the release
         env:
+          GH_TOKEN: ${{ github.token }}
           TAG: ${{ steps.tag.outputs.tag }}
         run: |
           if gh release view "$TAG" >/dev/null 2>&1; then

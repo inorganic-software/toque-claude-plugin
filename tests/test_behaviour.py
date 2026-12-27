@@ -585,7 +585,7 @@ needs_node = unittest.skipUnless(shutil.which("node") and shutil.which("npm"), "
 needs_sandbox = unittest.skipUnless(SANDBOX, "there is no bwrap, or the system does not let it make a sandbox")
 
 
-@unittest.skipIf(os.name == "nt", "the runner is for Linux, macOS and WSL")
+@unittest.skipIf(os.name == "nt" or sys.platform == "darwin", "the runner has its sandbox only on Linux and WSL")
 class RunnerCase(unittest.TestCase):
     def setUp(self):
         self.tmp = Path(tempfile.mkdtemp(prefix="toque-runner-test-")).resolve()
@@ -1315,7 +1315,8 @@ class TestTheSandbox(RunnerCase):
 
 def running(text: str) -> bool:
     """Whether a process with this in its command is there, and is not one that ended and nobody has asked for."""
-    listed = subprocess.run(["ps", "-A", "-o", "stat=,args="], stdout=subprocess.PIPE).stdout.decode("utf-8", "replace")
+    line = ["ps", "-A", "-o", "stat=", "-o", "args="]
+    listed = subprocess.run(line, stdout=subprocess.PIPE).stdout.decode("utf-8", "replace")
     return any(text in line and not line.startswith("Z") for line in listed.splitlines())
 
 

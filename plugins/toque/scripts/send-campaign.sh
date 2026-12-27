@@ -60,7 +60,7 @@ unlock() {
   locked_above=
 }
 
-# shellcheck disable=SC2329 # the trap below runs it
+# shellcheck disable=SC2317,SC2329 # the trap below runs it
 cleanup() {
   # Until toque starts nothing was sent, and the folder is left as open as it was.
   case $undo in
@@ -152,6 +152,7 @@ lock() {
 
 # need NAME BYTES: this file of the folder has something in it, and no more than what toque takes.
 need() {
+  # shellcheck disable=SC2015 # any of them that is not so ends it
   [ -f "$dir/$1" ] && [ -r "$dir/$1" ] && [ -s "$dir/$1" ] ||
     die "$dir has no $1 that can be read, or it is empty. Nothing was sent."
   size=$(wc -c <"$dir/$1") || die "$dir/$1 cannot be read. Nothing was sent."
@@ -167,6 +168,7 @@ version=$(CLI_VERSION='' toque version 2>/dev/null | sed -n '1s/^toque version /
 printf '%s\n' "$version" |
   grep -Eqx 'v?0\.6\.[1-9][0-9]*|v?0\.([7-9]|[1-9][0-9]+)\.[0-9]+|v?[1-9][0-9]*\.[0-9]+\.[0-9]+|dev(-.+)?' ||
   die "This toque is ${version:-of an unknown version}, and to send it has to be 0.6.1 or later. Nothing was sent. Run /toque:setup to update it."
+# shellcheck disable=SC2015 # any of the two that fails ends it
 real=$(cd -- "$dir" 2>/dev/null && pwd -P) && [ -r "$dir" ] ||
   die "$dir is not a folder that can be read. Nothing was sent."
 # The people of a part are also in the list of the folder above it. For some disks, PART-1 is part-1.

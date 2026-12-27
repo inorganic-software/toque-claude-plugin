@@ -160,7 +160,9 @@ def _signal(pid: int, number: int) -> None:
 def _processes() -> dict[int, tuple[int, str]]:
     """The parent of each process, and when it began, which says whether a number is still of the same one. One that
     ended and that nobody has asked for is not there."""
-    listed = subprocess.run(["ps", "-A", "-o", "pid=,ppid=,stat=,lstart="], stdout=subprocess.PIPE).stdout.decode()
+    # On macOS and BSD, what follows a `=` is all of it a title: one `-o` for each column.
+    columns = [word for column in ("pid=", "ppid=", "stat=", "lstart=") for word in ("-o", column)]
+    listed = subprocess.run(["ps", "-A", *columns], stdout=subprocess.PIPE).stdout.decode()
     rows = (line.split(None, 3) for line in listed.splitlines())
     return {int(row[0]): (int(row[1]), row[3]) for row in rows if len(row) == 4 and not row[2].startswith("Z")}
 
