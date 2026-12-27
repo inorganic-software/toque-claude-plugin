@@ -152,7 +152,10 @@ class RecipientsTest(unittest.TestCase):
             result = subprocess.run(
                 [sys.executable, "-I", str(SCRIPT), *map(str, args)], cwd=elsewhere, capture_output=True, timeout=60
             )
-        return result.returncode, result.stdout.decode("utf-8"), result.stderr.decode("utf-8")
+        # On Windows a program ends its lines with `\r\n`. Any other `\r` would be of a value of the file.
+        out, err = (output.decode("utf-8").replace(os.linesep, "\n") for output in (result.stdout, result.stderr))
+        self.assertNotIn("\r", out + err)
+        return result.returncode, out, err
 
     def run_here(self, *args):
         """Run the script in this process, where a test can change what it calls."""
@@ -952,7 +955,7 @@ class InspectTest(RecipientsTest):
             with self.subTest(name):
                 code, out, err = self.inspect(self.write(file, content))
                 self.assertEqual((code, out), (1, ""))
-                self.assertRegex(err, r"\Aerror: [^\r\n]+\r?\n\Z")
+                self.assertRegex(err, r"\Aerror: [^\r\n]+\n\Z")
                 self.assert_no_secret(err)
 
     def test_inspect_a_sheet(self):
@@ -1209,7 +1212,7 @@ class InspectTest(RecipientsTest):
 
     def test_an_error_nobody_expected_says_no_value(self):
         path = self.write("a.csv", "telefono\n600000001\n")
-        folder = Path(self.run_script("init", "enero", "--root", self.dir / "campaigns")[1].rstrip("\r\n"))
+        folder = Path(self.run_script("init", "enero", "--root", self.dir / "campaigns")[1].rstrip("\n"))
         with mock.patch.object(recipients, "read_table", side_effect=ValueError("Zulema\n600000001")):
             for options in (["inspect", path], ["build", path, "--phone", "telefono", "--out", folder]):
                 code, out, err = self.run_here(*options)
@@ -1232,7 +1235,7 @@ class InitTest(RecipientsTest):
         self.write("seen.txt", "x")
         code, out, err = self.init("Rebajas")
         self.assertEqual((code, err), (0, ""))
-        folder = Path(out.rstrip("\r\n"))
+        folder = Path(out.rstrip("\n"))
         self.assertTrue(folder.is_dir())
         (folder / "clientes.csv").write_text("x", encoding="utf-8")
         self.assertEqual(git("status", "--porcelain").splitlines(), ["?? seen.txt"])
@@ -1250,7 +1253,7 @@ class InitTest(RecipientsTest):
                 before = date.today()
                 code, out, _ = self.init(name)
                 self.assertEqual((code, len(out.splitlines())), (0, 1))
-                folder = Path(out.rstrip("\r\n"))
+                folder = Path(out.rstrip("\n"))
                 self.assertEqual(folder.parent, self.dir / "toque-campaigns")
                 self.assertIn(folder.name, {f"{day:%Y-%m-%d}-{expected}" for day in (before, date.today())})
 
@@ -1266,7 +1269,7 @@ class InitTest(RecipientsTest):
         _, out, _ = self.init("Rebajas")
         code, again, err = self.init("¡rebajas!")
         self.assertEqual((code, again), (1, ""))
-        self.assertIn(Path(out.rstrip("\r\n")).name, err)
+        self.assertIn(Path(out.rstrip("\n")).name, err)
         self.assertIn("already", err)
 
     def test_init_takes_no_folder_with_other_things(self):
@@ -1353,7 +1356,7 @@ class CampaignTest(RecipientsTest):
         before = files_in(self.dir)
         code, out, err = self.run_script(*args)
         self.assertEqual((code, out), (1, ""))
-        self.assertRegex(err, r"\Aerror: [^\r\n]+\r?\n\Z")
+        self.assertRegex(err, r"\Aerror: [^\r\n]+\n\Z")
         self.assertEqual(files_in(self.dir), before)
         return err
 
@@ -1365,7 +1368,7 @@ class CampaignTest(RecipientsTest):
         before = files_in(self.out).keys() & {"message.txt"}
         code, out, err = self.run_script("build", source, "--out", self.out, *options)
         self.assertEqual((code, out), (1, ""))
-        self.assertRegex(err, r"\Aerror: [^\r\n]+\r?\n\Z")
+        self.assertRegex(err, r"\Aerror: [^\r\n]+\n\Z")
         self.assertEqual(files_in(self.out).keys(), before)
         return err
 
@@ -1398,7 +1401,7 @@ class BuildTest(CampaignTest):
 
     def test_only_the_owner_reads_the_list(self):
         _, out, _ = self.run_script("init", "enero", "--root", self.dir / "campaigns")
-        folder = Path(out.rstrip("\r\n"))
+        folder = Path(out.rstrip("\n"))
         self.run_script("build", self.write("a.csv", "tel\n600000001\n"), "--phone", "tel", "--out", folder)
         self.assert_only_the_owner_reads(folder, "recipients.csv", "rejected.csv")
 

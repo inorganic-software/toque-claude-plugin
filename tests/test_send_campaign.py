@@ -202,7 +202,7 @@ class TestSends(SendCase):
             with self.subTest(args):
                 result = self.send(*args)
                 self.assertEqual(result.returncode, 0, result.stderr)
-                template = f"{self.campaign.as_posix()}/message.txt"
+                template = f"{self.campaign}/message.txt"  # the folder as it was given: with `\` on Windows
                 self.assertEqual(self.calls()[-1], ["sms", "send", "--template", template, "--upload", UPLOAD])
                 (self.campaign / "sent.txt").unlink()
 

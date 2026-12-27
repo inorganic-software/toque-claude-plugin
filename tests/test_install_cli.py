@@ -519,19 +519,26 @@ class TestRefuses(InstallCase):
         self.assertFalse((self.tmp / "new").exists())
 
     def test_a_folder_with_dotdot_after_one_that_is_not_there_is_refused(self):
-        # It would be checked as one folder and made as another.
+        # It would be checked as one folder and made as another. Not on Windows, where `missing/..` is nothing, with
+        # `missing` there or not: the folder is the one that is seen, and toque goes in it.
         self.bucket.publish()
         (self.tmp / "projects" / "toque").mkdir(parents=True)
         (self.tmp / "empty").mkdir()
-        for dir_name in ["missing/../projects", "missing/../empty"]:
-            with self.subTest(dir=dir_name):
-                result = self.install("--dir", f"{self.tmp.as_posix()}/{dir_name}")
-                self.assertEqual(result.returncode, 1, result.stdout)
-                self.assertEqual(result.stdout, "")
-                self.assertIn("..", result.stderr)
+        before = sorted(self.tmp.iterdir())
+        for name, there in (("projects", ["toque"]), ("empty", [])):
+            with self.subTest(dir=f"missing/../{name}"):
+                result = self.install("--dir", f"{self.tmp.as_posix()}/missing/../{name}")
+                if os.name == "nt":
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    there = [*there, "toque.exe"]
+                else:
+                    self.assertEqual(result.returncode, 1, result.stdout)
+                    self.assertEqual(result.stdout, "")
+                    self.assertIn("..", result.stderr)
+                self.assertEqual(sorted(path.name for path in (self.tmp / name).iterdir()), there)
                 self.assertEqual(self.leftovers(), [])
+        self.assertEqual(sorted(self.tmp.iterdir()), before)
         self.assertEqual(list((self.tmp / "projects" / "toque").iterdir()), [])
-        self.assertTrue((self.tmp / "empty").is_dir())
 
     def test_a_dotdot_in_a_folder_that_is_there_is_resolved(self):
         self.bucket.publish(content=fake_binary(exit_code=1))

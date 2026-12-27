@@ -196,7 +196,8 @@ def script_flags(folder: Path) -> set:
 
 
 def skill_files(folder: Path) -> list:
-    return sorted(Path(folder).rglob("*.md")) if Path(folder).is_dir() else []
+    # By their names as text: Windows sorts its paths with no case.
+    return sorted(Path(folder).rglob("*.md"), key=Path.as_posix) if Path(folder).is_dir() else []
 
 
 def unknown_in_folder(folder: Path, contract: dict, flags_of_scripts: Iterable[str] = ()) -> list:
