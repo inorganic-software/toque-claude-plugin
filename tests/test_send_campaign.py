@@ -15,8 +15,10 @@ import threading
 import unittest
 from pathlib import Path
 
+from tests import fake_api
 from tests.fake_api import FakeApi
 from tests.shell import LONG, SH, run_sh, start_sh, wait_until
+from tests.test_skills import BASIC, ESCAPED, parts
 
 ROOT = Path(__file__).resolve().parent.parent
 SCRIPT = ROOT / "plugins/toque/scripts/send-campaign.sh"
@@ -960,6 +962,34 @@ class TestFakeApi(unittest.TestCase):
         self.assertEqual([(preview["row"], preview["text"]) for preview in check["previews"]],
                          [(2, "Hola Eva 1"), (3, "Hola Eva 2"), (4, "Hola Eva 3")])  # fmt: skip
         self.assertEqual((check["previews"][0]["cost"]["characters"], check["previews"][0]["cost"]["credits"]), (10, 1))
+
+    def test_a_message_costs_what_its_letters_say(self):
+        self.assertEqual((fake_api.BASIC, fake_api.ESCAPED), (BASIC, ESCAPED))
+        api = self.serve()
+        for text, encoding, units, count in (
+            ("Tu pedido llega mañana. ¿Vienes?", "GSM-7", 32, 1), ("Tu pedido está listo", "UCS-2", 20, 1),
+            ("a" * 160, "GSM-7", 160, 1), ("a" * 161, "GSM-7", 161, 2), ("a" * 307, "GSM-7", 307, 3),
+            ("a" * 159 + "€", "GSM-7", 161, 2), ("á" * 70, "UCS-2", 70, 1), ("á" * 71, "UCS-2", 71, 2),
+            ("á" * 135, "UCS-2", 135, 3), ("á" * 68 + "\U0001f600", "UCS-2", 70, 1),
+            ("á" * 69 + "\U0001f600", "UCS-2", 71, 2),
+        ):
+            with self.subTest(text[:3], units=units):
+                _, check = self.form(api, "/v1/toque/sms/bulk/check", sms_template_file=text,
+                                     user_data_csv="phone\n600000001\n600000002\n")  # fmt: skip
+                cost = check["previews"][0]["cost"]
+                self.assertEqual((cost["encoding"], cost["billableUnits"], cost["parts"], cost["credits"]),
+                                 (encoding, units, count, count))  # fmt: skip
+                self.assertEqual((check["creditsRequired"], check["maxParts"]), (2 * count, count))
+                self.assertEqual(check["encodings"], {"gsm7": 2, "ucs2": 0} if encoding == "GSM-7" else {
+                    "gsm7": 0, "ucs2": 2})  # fmt: skip
+                if "\U0001f600" not in text:
+                    self.assertEqual(count, parts(text))  # as `template.md` says it
+        balance = "/v1/checkout/balance"
+        two = "phone\n600000001\n600000002\n"
+        self.form(api, "/v1/toque/sms/bulk", sms_template_file="á" * 71, user_data_csv=two)
+        self.assertEqual(self.ask(api, "GET", balance)[1]["available_credits"], 996)
+        message = json.dumps({"phoneNumber": "600000001", "message": "á" * 71}).encode()
+        self.assertEqual(self.ask(api, "POST", "/v1/toque/sms/single", message)[1]["creditsRemaining"], 994)
 
     def test_a_single_message_is_sent_and_listed(self):
         api = self.serve()

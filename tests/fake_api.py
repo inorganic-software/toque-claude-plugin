@@ -6,8 +6,8 @@ The log has a line for each request, `<METHOD> <path>`, written before the answe
 that sends, a campaign or a single message: it is taken, it is taken and the answer never arrives (always, or only the
 first time), or it is refused. A single message with the `X-Idempotency-Key` of another one is that one.
 The answers have the fields that https://api.toque.cc/openapi.yaml requires. The campaigns and the messages are the ones
-of this run, and a campaign has ended as soon as it is created. Of the errors of a check, it knows `invalid_phone` and
-`message_too_long`.
+of this run, and a campaign has ended as soon as it is created. A message costs a credit for each of its parts, by its
+letters. Of the errors of a check, it knows `invalid_phone` and `message_too_long`.
 """
 
 from __future__ import annotations
@@ -26,6 +26,13 @@ BULK = "/v1/toque/sms/bulk"
 SINGLE = "/v1/toque/sms/single"
 CREDITS = 1000
 MAX_MESSAGE_CHARS = 1600
+# The basic alphabet of an SMS, GSM 03.38, and the characters that take two places in it. One character out of it, and
+# the whole message goes in UCS-2, where less fits.
+BASIC = set(
+    "@£$¥èéùìòÇ\nØø\rÅåΔ_ΦΓΛΩΠΨΣΘΞÆæßÉ !\"#¤%&'()*+,-./0123456789:;<=>?¡ABCDEFGHIJKLMNOPQRSTUVWXYZÄÖÑÜ§¿"
+    "abcdefghijklmnopqrstuvwxyzäöñüà"
+)
+ESCAPED = set("^{}\\[~]|€")
 
 
 class FakeApi(http.server.ThreadingHTTPServer):
@@ -37,6 +44,7 @@ class FakeApi(http.server.ThreadingHTTPServer):
         self.send = send
         self.lock = threading.Lock()
         self.campaigns: list[dict] = []  # as the API describes each one, the newest first
+        self.credits: dict[str, int] = {}  # what each campaign that was sent here has cost
         self.messages: list[dict] = []
         self.keys: list[str] = []  # of each request of a single message, in order
         self.phones: list[str] = []  # the same
@@ -116,13 +124,17 @@ class _Handler(http.server.BaseHTTPRequestHandler):
             if self.server.send == "refuse":
                 return _error(400, "invalid-template", "Invalid Template", "the template is refused, as --send says")
             campaigns.insert(0, _campaign(len(campaigns) + 1, count))
+            cost = sum(one["cost"]["credits"] for one in _messages(fields["sms_template_file"], rows)[1])
+            self.server.credits[campaigns[0]["id"]] = cost
             return 202, {"href": f"{BULK}/{campaigns[0]['id']}"}
         if request == f"POST {BULK}/uploads":
             return _no_uploads()
         if request == f"POST {SINGLE}":
             if self.server.send == "refuse":
                 return _error(400, "invalid-request", "Invalid Request", "the message is refused, as --send says")
-            message = _message(len(messages) + 1, json.loads(body)["phoneNumber"])
+            asked = json.loads(body)
+            cost = _cost(asked.get("message", ""))["credits"]
+            message = _message(len(messages) + 1, asked["phoneNumber"], cost)
             key = self.headers.get("X-Idempotency-Key") or ""
             self.server.phones.append(message["phoneNumber"])
             self.server.keys.append(key)
@@ -138,7 +150,8 @@ class _Handler(http.server.BaseHTTPRequestHandler):
         return _error(404, "not-found", "Not Found", "there is nothing here")
 
     def _credits_left(self) -> int:
-        used = len(self.server.messages) + sum(campaign["totalMessages"] for campaign in self.server.campaigns)
+        used = sum(message["creditsCharged"] for message in self.server.messages)
+        used += sum(self.server.credits.get(one["id"], one["totalMessages"]) for one in self.server.campaigns)
         return CREDITS - used
 
     def _form(self, body: bytes) -> dict[str, str]:
@@ -195,25 +208,34 @@ def _messages(template: str, rows: list[tuple[int, list[str]]]) -> tuple[list[di
                 "message": f"the message has {len(text)} characters, and an SMS takes {MAX_MESSAGE_CHARS} at most",
             })  # fmt: skip
         else:
-            messages.append({"row": line, "text": text, "cost": _cost(len(text))})
+            messages.append({"row": line, "text": text, "cost": _cost(text)})
     return errors, messages
 
 
-def _cost(characters: int) -> dict:
-    """The one of a short message, whatever its length."""
+def _cost(text: str) -> dict:
+    out = [char for char in dict.fromkeys(text) if char not in BASIC | ESCAPED]
+    if out:
+        encoding, unit, one, each = "UCS-2", "utf16_code_unit", 70, 67
+        units = len(text.encode("utf-16-le", "surrogatepass")) // 2
+    else:
+        encoding, unit, one, each = "GSM-7", "septet", 160, 153
+        units = len(text) + sum(char in ESCAPED for char in text)
+    parts = 1 if units <= one else -(-units // each)
     return {
-        "ruleSet": "generic-3gpp-23.038", "encoding": "GSM-7", "characters": characters, "billableUnits": characters,
-        "unit": "septet", "singlePartLimit": 160, "multiPartLimit": 153, "parts": 1, "creditsPerPart": 1, "credits": 1,
-        "doubleUnitChars": 0,
+        "ruleSet": "generic-3gpp-23.038", "encoding": encoding, "characters": len(text), "billableUnits": units,
+        "unit": unit, "singlePartLimit": one, "multiPartLimit": each, "parts": parts, "creditsPerPart": 1,
+        "credits": parts, "doubleUnitChars": units - len(text), **({"ucs2Triggers": out[:10]} if out else {}),
     }  # fmt: skip
 
 
 def _check(errors: list[dict], messages: list[dict], balance: int) -> dict:
-    count = len(messages)
+    count, credits = len(messages), sum(message["cost"]["credits"] for message in messages)
+    ucs2 = sum(message["cost"]["encoding"] == "UCS-2" for message in messages)
     return {
         "valid": not errors, "errors": errors, "errorCount": len(errors), "warnings": [], "warningCount": 0,
-        "totalMessages": count, "creditsRequired": count, "encodings": {"gsm7": count, "ucs2": 0}, "maxParts": 1,
-        "balance": balance, "creditsMissing": max(0, count - balance), "previews": messages[:3],
+        "totalMessages": count, "creditsRequired": credits, "encodings": {"gsm7": count - ucs2, "ucs2": ucs2},
+        "maxParts": max((message["cost"]["parts"] for message in messages), default=0),
+        "balance": balance, "creditsMissing": max(0, credits - balance), "previews": messages[:3],
     }  # fmt: skip
 
 
@@ -224,10 +246,10 @@ def _campaign(number: int, count: int) -> dict:
     }  # fmt: skip
 
 
-def _message(number: int, phone: str) -> dict:
+def _message(number: int, phone: str, credits: int) -> dict:
     return {
         "id": f"sms-{number}", "phoneNumber": phone, "from": "600000000", "status": "delivered",
-        "messageId": f"msg-{number:012x}", "creditsCharged": 1, "createdAt": _now(),
+        "messageId": f"msg-{number:012x}", "creditsCharged": credits, "createdAt": _now(),
     }  # fmt: skip
 
 
