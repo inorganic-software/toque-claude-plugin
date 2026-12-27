@@ -60,6 +60,8 @@ field() {
 
 # Windows writes a path with another slash, and does not tell the case, as macOS.
 same_form() { tr "${slash}\\\\A-Z" '//a-z'; }
+# form PATH: a path to compare, with no slash at the end.
+form() { printf '%s\n' "$1" | same_form | sed 's|//*$||'; }
 
 # sources: the paths in the notes of the project, and of the folder of campaigns where Claude is, one in each line. Only
 # the last ones, some 200.
@@ -77,11 +79,11 @@ data='\.(csv|tsv|json|jsonl|ndjson|xlsx)'
 look() {
   path=$1
   case $path in /* | ?:*) ;; *) path=$(field cwd)/$path ;; esac
-  path=$(printf '%s\n' "$path" | same_form)
+  path=$(form "$path")
   sources | grep -qxF -e "$path" && ask
   case $path in */toque-campaigns/*) ;; *) return ;; esac
   # In a project with this name, only what is in its own `toque-campaigns/` is of a campaign.
-  grep -qx '\*' "$project/.gitignore" 2>/dev/null || path=${path#"$(printf '%s\n' "$project" | same_form)"}
+  grep -qx '\*' "$project/.gitignore" 2>/dev/null || path=${path#"$(form "$project")"}
   case $path in
     */toque-campaigns/*/test-[0-9]*/* | */sample.csv) ;;
     */toque-campaigns/*) printf '%s\n' "$path" | grep -Eq "($data|/\*+|[{][^/]*(csv|tsv|json|xlsx)[^/]*})\$" && deny ;;
@@ -97,7 +99,9 @@ case $event in
     [ "$mode" != count ] || exit 0
     case $glob in
       *recipients.csv | *rejected.csv) deny ;;
-      \*.csv | \*\*/\*.csv | *"{"*csv*"}") case ${path%/} in '' | . | "$project") deny ;; esac ;; # the lists too
+      \*.csv | \*\*/\*.csv | *"{"*csv*"}") # in all the project, the lists too
+        case $(form "$path") in '' | . | "$(form "$project")") deny ;; esac
+        ;;
     esac
     case $mode:${path##*[/"$slash"]} in
       *:*?.*) look "$path" ;;

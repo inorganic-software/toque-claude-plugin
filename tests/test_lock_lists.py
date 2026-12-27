@@ -587,6 +587,26 @@ class LockListsTest(unittest.TestCase):
             path = f"{inside.as_posix()}/2026-12-27-pedidos-listos/recipients.csv"
             self.assertEqual(self.decision("Read", file_path=path, project=inside), "deny")
 
+    def test_a_path_of_windows_in_any_form(self):
+        # What the event and the environment say there. The folder where Claude is, with its campaigns, is a real one.
+        shop, named = "C:\\Users\\Ana\\tienda", "C:\\Users\\Ana\\toque-campaigns"
+        wide = {"glob": "**/*.csv", **CONTENT}
+        for project, tool, fields, expected in (
+            *((given, "Grep", {"path": path, **wide}, "deny") for given in (shop, f"{shop}\\") for path in (
+                shop, f"{shop}\\", "C:/Users/Ana/tienda", "C:/Users/Ana/tienda/", "c:\\users\\ana\\tienda",
+            )),
+            (shop, "Grep", {"path": f"{shop}\\src", **wide}, None),
+            (shop, "Grep", {"path": f"{shop}\\toque-campaigns\\", **wide}, "deny"),
+            *((given, "Read", {"file_path": path}, expected) for given in (named, f"{named}\\") for path, expected in (
+                (f"{named}\\package.json", None), ("C:/Users/Ana/toque-campaigns/package.json", None),
+                (f"{named}\\toque-campaigns\\a\\recipients.csv", "deny"),
+                ("c:/users/ana/toque-campaigns/toque-campaigns/a/recipients.csv", "deny"),
+            )),
+        ):  # fmt: skip
+            with self.subTest(project=project, tool=tool, **fields):
+                env = {"CLAUDE_PROJECT_DIR": project}
+                self.assertEqual(self.decision(tool, env=env, **fields), expected)
+
     def test_with_the_files_of_the_plugin(self):
         script = HOOKS.parent / "scripts/recipients.py"
         with tempfile.TemporaryDirectory() as tmp:
