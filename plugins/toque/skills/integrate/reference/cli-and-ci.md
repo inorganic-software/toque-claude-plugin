@@ -18,9 +18,9 @@ before you use one, and never guess a flag.
   never makes a second campaign: `toque sms send --template message.txt --upload ID`.
 - `toque sms single --to 600000001 --message "Hola"` has no key against sending twice, and `toque sms list` does not
   show its messages. If it fails for its flags, or with a 400, 401, 402, 422, 429 or 503 of toque, nothing was sent.
-  **With anything else it may have been**, also with a 503 that shows an HTML page, and though the error says
-  `Please try again later`: it is not run again, and a person looks in https://toque.cc/dashboard/singlesms. Where a
-  second message matters, or nobody watches, use the API, which has a key.
+  **With anything else it may have been**, also with a 503 that shows an HTML page. From 0.7.1 the error says so, and an
+  older `toque` can say `Please try again later`: it is not run again, and a person looks in
+  https://toque.cc/dashboard/singlesms. Where a second message matters, or nobody watches, use the API, which has a key.
 - `toque sms single` writes the phone and the text in its output: in a job, `>/dev/null`. Its errors still show.
 - So a send is not in a loop, in a `retry` of the CI, in a service that starts again by itself, nor in a script that
   is run again from the top. `toque sms check` and `toque sms list` can be repeated.
@@ -41,9 +41,9 @@ history for good, in each clone and each fork: to delete one person, the history
 
 **The template.** For a team that wants each campaign in a pull request that another person approves, do not write that
 again: https://github.com/inorganic-software/toque-campanas-plantilla (MIT, with its text in Spanish) has the check, the
-approval, the mark of what was sent and the send. They create a private repository from it. Two changes: its variable
-`TOQUE_SIN_VISTA_PREVIA` is `si`, so that the check does not show the customers' messages, and the script below takes
-the place of its `instalar-toque.sh`, which downloads the last `toque` without looking at its checksum.
+approval, the mark of what was sent and the send. They create a private repository from it. One made before 2026-12-28
+shows the customers' messages in its check, and downloads `toque` without looking at its checksum: the README of the
+template says, at its end, which files to copy again.
 
 ## GitHub Actions
 
