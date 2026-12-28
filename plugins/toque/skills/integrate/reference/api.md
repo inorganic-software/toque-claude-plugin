@@ -15,7 +15,8 @@ The rules, for whatever language they have. The paths and the fields are in `ope
   Spanish mobile is not stored as a message: somebody corrects the data.
 - Leave `from` out: the messages leave from the number assigned to the service, and another one is refused.
 - The `type` of an error is an address that ends in its code. **An answer with no `type` is not the API's**: a proxy or
-  a gateway gave it, and it says nothing of what became of the request.
+  a gateway gave it, and it says nothing of what became of the request. A 413 is the exception: it can have none, and
+  whoever gives it did not take the request.
 - Wait 30 seconds or more for the answer. To stop waiting does not stop the send: it only leaves you without knowing.
 - It follows no redirect: some clients take `Authorization` to the new address. A 3xx is one more answer.
 - The HTTP client repeats nothing by itself: "What sends twice by itself", below.
@@ -86,6 +87,7 @@ ones were left in doubt.
 | 401 | This request sent nothing: the API key is wrong or revoked, and the rest would fail too. Stop, and tell somebody | `pending` | Yes, when the API key is right. It does not count in `tries` |
 | 402 | This request sent nothing: the credits do not cover it, and what is in progress counts as spent | `pending` | Yes, each hour, as long as the key lasts. It does not count in `tries` |
 | 409 | `idempotency-key-in-progress`: the first request is still at work | `pending` | Yes, after `Retry-After`: it gets the first one's answer |
+| 413, with a `type` or with none | Nothing went out: the request is over 16 KB, far more than a message can take | `refused` | No. Once corrected, it is a new row |
 | 422 `message-refused` | Nothing went out: the operator does not take the number or the text | `refused` | No, nor with another key. Once corrected, it is a new row |
 | 422 `idempotency-key-reused` | An error of the code: the key was used with another phone or text | `unconfirmed` | No, nor with another key |
 | 429 | `too-many-sends`: this request sent nothing | `pending` | Yes, after `Retry-After` |
@@ -307,7 +309,7 @@ def ask(key, phone, text):
         return "pending", answer, HOUR
     if code and status in (409, 429, 503):
         return "pending", answer, min(int(after), HOUR) if after.isdecimal() else 0
-    if code and status == 400 or code == "message-refused":
+    if code and status == 400 or status == 413 or code == "message-refused":
         return "refused", answer, 0
     return "unconfirmed", answer, 0
 ```

@@ -529,6 +529,11 @@ ROWS = {
     "401": [(error(401, "unauthorized"), 2, 1)],
     "402": [(error(402, "insufficient-credits"), 2, 1)],
     "409": [(error(409, "idempotency-key-in-progress", after="5", sends=True), 2, 1)],
+    "413, with a `type` or with none": [
+        (error(413, "request-too-large"), 1, 0),
+        (Answer(413), 1, 0),
+        (Answer(413, PAGE), 1, 0),
+    ],
     "422 `message-refused`": [(error(422, "message-refused"), 1, 0)],
     "422 `idempotency-key-reused`": [(error(422, "idempotency-key-reused"), 1, 0)],
     "429": [
