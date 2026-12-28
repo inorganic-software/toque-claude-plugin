@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.2.2 (2026-12-28)
+
+- `/toque:integrate` knows that a 413 to a single SMS, which toque.cc answers since today to a request of over 16 KB,
+  says that nothing went out: your code marks that message as refused, and not as one that may have been sent.
+
 ## 0.2.1 (2026-12-27)
 
 - `/toque:integrate` knows what `toque` 0.7.1 says when a single SMS may have gone out, and that the template for
