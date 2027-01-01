@@ -20,31 +20,16 @@ API = (
     ("```\n\n## What sends twice by itself\n", "```\n\n" + SENTENCE + "\n\n## What sends twice by itself\n"),
 )  # fmt: skip
 
-STEPS = (
-    ("`docker compose run -e TOQUE_API_KEY=fake`, and the address the\n  same way.",
-     "`docker compose run -e TOQUE_API_URL=...`, and the fake key the\n  same way."),
-)  # fmt: skip
 
-
-def _changed(text: str, changes: tuple, all_of_them: bool) -> str:
-    for old, new in changes:
-        found = text.count(old)
-        if found > 1 or all_of_them and not found:
-            raise ValueError(f"it is there {found} times, and not once: {old!r}")
+def api(text: str) -> str:
+    """The reference of the plugin, as the edition has it."""
+    for old, new in API:
+        if text.count(old) != 1:
+            raise ValueError(f"it is there {text.count(old)} times, and not once: {old!r}")
         text = text.replace(old, new)
     if "TOQUE_API_KEY" in text:
         raise ValueError("the variable of the key is still there: add its change to tools/edition.py")
     return text
-
-
-def api(text: str) -> str:
-    """The reference of the plugin, as the edition has it."""
-    return _changed(text, API, all_of_them=True)
-
-
-def steps(text: str) -> str:
-    """A section of the plugin's SKILL.md, as the edition has it."""
-    return _changed(text, STEPS, all_of_them=False)
 
 
 if __name__ == "__main__":

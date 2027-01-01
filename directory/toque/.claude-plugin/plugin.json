@@ -1,7 +1,7 @@
 {
   "name": "toque",
   "displayName": "toque.cc",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "Send SMS to Spanish mobiles with toque.cc, and integrate SMS in your own code: the price before you send, one message sent once, its delivery and your credits.",
   "author": { "name": "Inorganic", "url": "https://toque.cc" },
   "homepage": "https://toque.cc",
@@ -17,7 +17,7 @@
     "api_key": {
       "type": "string",
       "title": "toque.cc API key",
-      "description": "Make one for Claude alone at https://toque.cc/dashboard/apikeys and give it a monthly credit limit. Without it you can still integrate SMS in your code, and Claude sends none.",
+      "description": "Make one for Claude alone at https://toque.cc/dashboard/apikeys and give it a monthly credit limit. Without it Claude sends no SMS, and you can still integrate them in your code.",
       "sensitive": true
     }
   }

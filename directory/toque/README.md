@@ -8,7 +8,7 @@ delivered.
 
 - "Send an SMS to 600000001: your appointment is tomorrow at 10:00. Clínica Sol."
 - "Manda un SMS a 600000001 y dime cuánto cuesta antes."
-- "Was the last SMS delivered? How many credits do I have left?"
+- "Was the SMS that you sent before delivered? How many credits do I have left?"
 - "When an order ships, our shop has to send an SMS to the customer. Write it, with its tests."
 
 ## What it has
@@ -19,16 +19,20 @@ delivered.
 - The server of toque.cc (MCP), at `https://api.toque.cc/mcp`: `get_sms_price`, `send_sms`, `get_sms_status` and
   `get_balance`.
 
-It has no hooks, no scripts and no programs: it runs nothing on your machine.
+It has no hooks, no scripts and no programs: the plugin itself runs nothing on your machine.
 
 ## Before the first SMS
+
+toque.cc is for companies and professionals, freelancers included.
 
 1. Create an account at https://toque.cc/auth/signup, and buy credits at https://toque.cc/dashboard/billing. Each part
    of an SMS costs one credit.
 2. Make an API key for Claude alone at https://toque.cc/dashboard/apikeys, and **give it a monthly credit limit**. It is
    the only thing that bounds what can be spent with that key.
-3. Type it where Claude Code asks for it, when you install the plugin or later: `/plugin`, the installed ones, `toque`,
-   "Configure options". Claude Code keeps it hidden. Never paste it in a conversation.
+3. Once the plugin is installed, type the key in `/plugin`: the installed ones, `toque`, "Configure options". Claude
+   Code keeps it hidden. Never paste it in a conversation.
+4. So that Claude Code asks you before each SMS, whatever its mode: in `/permissions`, add the rule
+   `mcp__plugin_toque_toque__send_sms` to the ones that ask.
 
 To write code with `/toque:integrate` you need none of this.
 
@@ -42,12 +46,14 @@ To write code with `/toque:integrate` you need none of this.
 
 ## Keep in mind
 
-- **Every SMS is real**, costs credits and cannot be taken back. Claude is told to ask you before each one. Claude Code
-  asks too, unless you allow `send_sms` for good or work in a mode that does not ask: do not allow it.
+- **Every SMS is real**, costs credits and cannot be taken back. Claude is told to ask you before each one, and that is
+  an instruction, not a barrier. Claude Code starts in auto mode, where it may not ask you itself: the rule of step 4
+  makes it ask. The monthly limit of the key is what bounds the rest.
 - It sends one message at a time. For a campaign to many people, use https://toque.cc/dashboard/bulksms, or the
   [complete plugin](https://github.com/inorganic-software/toque-claude-plugin), which also works with your lists and the
   `toque` command. Both have the name `toque`: have only one of them installed.
-- For an offer or a promotion, Spanish law asks for consent, and for a way to say no in each message.
+- For an offer or a promotion, Spanish law asks for consent, and for a way to say no in each message. The plugin does
+  not look at the list of who said no: see https://toque.cc/dashboard/opt-outs.
 
 ## Help
 
