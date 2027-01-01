@@ -528,6 +528,7 @@ ROWS = {
     "400": [(error(400, "invalid-request"), 1, 0)],
     "401": [(error(401, "unauthorized"), 2, 1)],
     "402": [(error(402, "insufficient-credits"), 2, 1)],
+    "403 with a `type`": [(error(403, "api-key-limit-reached"), 2, 1), (error(403, "account-suspended"), 2, 1)],
     "409": [(error(409, "idempotency-key-in-progress", after="5", sends=True), 2, 1)],
     "413, with a `type` or with none": [
         (error(413, "request-too-large"), 1, 0),
@@ -556,6 +557,7 @@ ROWS = {
         (Answer(200, PAGE), 1, 0),
         (Answer(200, "[]"), 1, 0),
         (Answer(429, PAGE), 1, 0),
+        (Answer(403, PAGE), 1, 0),
         (Answer(200, '{"type": 5}'), 1, 0),
         (Answer(302, location="/elsewhere"), 1, 0),
     ],
@@ -572,8 +574,10 @@ CREATED = Answer(202, sends=True)
 # at once, and whether the code may make that request again by itself.
 CAMPAIGN_ROWS = {
     "202": ([CREATED], "created", "No"),
-    "400, 401, 404, 409, 413": (
-        [error(400, "invalid-template"), error(401, "unauthorized"), error(409, "campaign-conflict"), Answer(413)],
+    "400, 401, 403, 404, 409, 413": (
+        [error(400, "invalid-template"), error(401, "unauthorized"), error(403, "api-key-limited"),
+         error(403, "api-key-limit-reached"), error(403, "account-suspended"), error(409, "campaign-conflict"),
+         Answer(413)],
         "refused", "No",
     ),
     "408, 429 or 503, with a `type`": (
@@ -582,9 +586,10 @@ CAMPAIGN_ROWS = {
         "pending", "Yes",
     ),
     "500 with a `type`": ([error(500, "internal-error"), error(500, "credit-check-failed")], "refused", "No"),
-    "504 `campaign-unconfirmed`": (
+    "504 `campaign-unconfirmed`, or a 403 with a `Location`": (
         [error(504, "campaign-unconfirmed", sends=True, location=True),
-         error(504, "campaign-unconfirmed", location=True)],
+         error(504, "campaign-unconfirmed", location=True),
+         error(403, "account-suspended", sends=True, location=True)],
         "sending", "No",
     ),
     "No answer, or any other with no `type`": (
@@ -601,13 +606,14 @@ UNCONFIRMED = error(504, "campaign-unconfirmed", sends=True, location=True)
 # The table on a campaign from an upload: the state that is left by the first request, and by one that repeats it.
 UPLOAD_ROWS = {
     "202": ([CREATED], "created", "created"),
-    "408, 429, 503, 504, no answer, or any with no `type`": (
-        [SLOW, error(429, "campaign-already-sending", after="300"), BUSY, UNCONFIRMED, TAKEN, LOST, Answer(502, PAGE)],
+    "408, 429, 503, 504, a 403 with a `Location`, no answer, or any with no `type`": (
+        [SLOW, error(429, "campaign-already-sending", after="300"), BUSY, UNCONFIRMED, TAKEN, LOST, Answer(502, PAGE),
+         error(403, "account-suspended", sends=True, location=True)],
         "sending", "sending",
     ),
     "Any other": (
-        [error(400, "no-credits"), error(401, "unauthorized"), error(409, "campaign-conflict"),
-         error(500, "internal-error")],
+        [error(400, "no-credits"), error(401, "unauthorized"), error(403, "api-key-limited"),
+         error(409, "campaign-conflict"), error(500, "internal-error")],
         "refused", "unconfirmed",
     ),
 }  # fmt: skip
@@ -1014,9 +1020,12 @@ class TestTheExampleOfIntegrate(unittest.TestCase):
 
     def test_what_surely_did_not_go_out_does_not_end_in_doubt(self):
         no_credits, busy = error(402, "insufficient-credits"), error(429, "too-many-sends", after="1")
+        at_its_limit = error(403, "api-key-limit-reached")
         for name, orders, wait, state, requests in (
             ("no credits in the whole day", [no_credits] * 90, 60 * 20, "refused", 23),
             ("credits after some hours", [no_credits] * 9, 60 * 20, "sent", 10),
+            ("a key at its limit in the whole day", [at_its_limit] * 90, 60 * 20, "refused", 23),
+            ("a limit that is raised after some hours", [at_its_limit] * 9, 60 * 20, "sent", 10),
             ("always busy", [busy] * 90, 60, "refused", 6),
             ("no answer, and then busy", [Answer()] + [busy] * 90, 60, "unconfirmed", 6),
             ("no answer, and then no credits", [Answer()] + [no_credits] * 90, 60 * 20, "unconfirmed", 24),
@@ -1025,7 +1034,7 @@ class TestTheExampleOfIntegrate(unittest.TestCase):
                 last, count, answer = self.asked_until_it_ends(orders, wait)
                 self.assertEqual((last, count), (state, requests))
                 if state == "refused":
-                    self.assertRegex(answer, "^4(02|29) ")  # whoever looks sees why
+                    self.assertRegex(answer, "^4(02|03|29) ")  # whoever looks sees why
 
     def test_no_error_shows_the_key(self):
         with KeyedApi() as api:
@@ -1205,7 +1214,7 @@ class Campaigns:
         if code and status in (408, 429, 503):
             soon = self.clock() + int(headers["Retry-After"] or 60)
             return {"next_try": soon, **({} if upload else {"state": "pending" if tries < 6 else "refused"})}
-        if status == 413 or code and status in (400, 401, 404, 409, 500):
+        if status == 413 or code and status in (400, 401, 403, 404, 409, 500) and not headers["Location"]:
             return {"state": "unconfirmed" if upload and tries > 1 else "refused"}
         return {"next_try": soon, "href": headers["Location"]}
 

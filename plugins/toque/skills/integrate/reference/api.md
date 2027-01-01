@@ -86,6 +86,7 @@ ones were left in doubt.
 | 400 | Nothing went out: the phone, the text or another field is wrong | `refused` | No. Once corrected, it is a new row |
 | 401 | This request sent nothing: the API key is wrong or revoked, and the rest would fail too. Stop, and tell somebody | `pending` | Yes, when the API key is right. It does not count in `tries` |
 | 402 | This request sent nothing: the credits do not cover it, and what is in progress counts as spent | `pending` | Yes, each hour, as long as the key lasts. It does not count in `tries` |
+| 403 with a `type` | This request sent nothing. `api-key-limit-reached`: the API key has spent its credits of this month, and somebody raises its limit on the page of keys. `account-suspended`: they write to info@toque.cc. Tell somebody at the first one | `pending` | Yes, each hour, as long as the key lasts. It does not count in `tries` |
 | 409 | `idempotency-key-in-progress`: the first request is still at work | `pending` | Yes, after `Retry-After`: it gets the first one's answer |
 | 413, with a `type` or with none | Nothing went out: the request is over 16 KB, far more than a message can take | `refused` | No. Once corrected, it is a new row |
 | 422 `message-refused` | Nothing went out: the operator does not take the number or the text | `refused` | No, nor with another key. Once corrected, it is a new row |
@@ -159,10 +160,10 @@ The cron of the night, and then a timer each minute as the one of the messages, 
 | What came back | What it means | State | The same request again? |
 |---|---|---|---|
 | 202 | It was created, and goes on by itself. Keep its `href` | `created` | No |
-| 400, 401, 404, 409, 413 | Nothing was created | `refused` | No: a person corrects it first |
+| 400, 401, 403, 404, 409, 413 | Nothing was created. A 403 is `api-key-limited`, an API key that may not start campaigns, `api-key-limit-reached` or `account-suspended` | `refused` | No: a person corrects it first |
 | 408, 429 or 503, with a `type` | Nothing was created: it was slow to arrive, or another large one is going out | `pending` | Yes, from step 2, when `Retry-After` says, or in a minute. After a few times, it is `refused` |
 | 500 with a `type` | Nothing was created | `refused` | No. A person can start it again, but not with `credit-check-failed` |
-| 504 `campaign-unconfirmed` | It may be running, at its `Location`, which goes in `href` | `sending` | No: in a minute, it is looked for |
+| 504 `campaign-unconfirmed`, or a 403 with a `Location` | It may be running, at its `Location`, which goes in `href`. With the 403 it was created, and the account was suspended meanwhile | `sending` | No: in a minute, it is looked for |
 | No answer, or any other with no `type` | It may be running | `sending` | No: in a minute, it is looked for |
 
 A person who has corrected one that was `refused` puts it back in `pending` in the same way.
@@ -211,7 +212,7 @@ that did create it. This table takes the place of the one above:
 | With an upload, what came back | The first request | One that repeats it |
 |---|---|---|
 | 202 | `created` | `created` |
-| 408, 429, 503, 504, no answer, or any with no `type` | `sending`: the same request again, when `Retry-After` says or in a minute | `sending`: the same |
+| 408, 429, 503, 504, a 403 with a `Location`, no answer, or any with no `type` | `sending`: the same request again, when `Retry-After` says or in a minute | `sending`: the same |
 | Any other | `refused` | `unconfirmed`, and never `refused`: an earlier one may have created it |
 
 It stops 23 hours after `asked_at`, as toque forgets an upload in 24, or when the campaign makes no sense any more, if
@@ -275,7 +276,7 @@ def send_pending(db):
         db.commit()  # it is on disk before the request
         state, answer, wait = ask(key, phone, text)
         nothing = state == "pending" and answer != "no answer"  # this request, for sure, sent nothing
-        free = nothing and answer[:3] in ("401", "402")  # and it is no fault of the message
+        free = nothing and answer[:3] in ("401", "402", "403")  # and it is no fault of the message
         db.execute("UPDATE sms SET state = ?, answer = ?, next_try = ?, tries = tries - ?, unanswered = unanswered - ?"
                    " WHERE event = ? AND state = 'pending'",
                    (state, answer, now + max(wait, MINUTE * 2 ** tries), free, nothing, event))
@@ -305,7 +306,7 @@ def ask(key, phone, text):
     if status == 200 and body.get("success") is True:
         return "sent", str(body.get("messageId")), 0
     answer = f"{status} {code}"
-    if code and status in (401, 402):
+    if code and status in (401, 402, 403):
         return "pending", answer, HOUR
     if code and status in (409, 429, 503):
         return "pending", answer, min(int(after), HOUR) if after.isdecimal() else 0

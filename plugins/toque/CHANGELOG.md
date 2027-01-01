@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.2.3 (2027-01-01)
+
+- `/toque:integrate` knows the 403 of toque.cc: an API key that has spent its credits of the month or that may not start
+  campaigns, and a suspended account. Your code waits with that message, or refuses the campaign, and tells somebody. Up
+  to now it left them as ones that may have gone out. It never sent one twice.
+
 ## 0.2.2 (2026-12-28)
 
 - `/toque:integrate` knows that a 413 to a single SMS, which toque.cc answers since today to a request of over 16 KB,
