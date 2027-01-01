@@ -1,0 +1,25 @@
+{
+  "name": "toque",
+  "displayName": "toque.cc",
+  "version": "0.1.0",
+  "description": "Send SMS to Spanish mobiles with toque.cc, and integrate SMS in your own code: the price before you send, one message sent once, its delivery and your credits.",
+  "author": { "name": "Inorganic", "url": "https://toque.cc" },
+  "homepage": "https://toque.cc",
+  "repository": "https://github.com/inorganic-software/toque-claude-plugin",
+  "license": "MIT",
+  "keywords": ["sms", "text message", "messaging", "notifications", "otp", "spain", "españa", "toque", "mcp"],
+  "icon": "./.claude-plugin/icon.png",
+  "documentationUrl": "https://toque.cc/guides/mcp.md",
+  "supportUrl": "https://toque.cc/aviso-legal",
+  "privacyPolicyUrl": "https://toque.cc/privacidad",
+  "termsOfServiceUrl": "https://toque.cc/condiciones",
+  "network": { "hosts": ["api.toque.cc"] },
+  "userConfig": {
+    "api_key": {
+      "type": "string",
+      "title": "toque.cc API key",
+      "description": "Make one for Claude alone at https://toque.cc/dashboard/apikeys and give it a monthly credit limit. Without it you can still integrate SMS in your code, and Claude sends none.",
+      "sensitive": true
+    }
+  }
+}

@@ -7,7 +7,8 @@ import sys
 from pathlib import Path
 
 PLUGIN_DIR = "plugins/toque"
-MANIFEST = f"{PLUGIN_DIR}/.claude-plugin/plugin.json"
+# The edition for Anthropic's directory. It has its own version, and no tag or release: the directory reads `main`.
+EDITION_DIR = "directory/toque"
 CHANGELOG = f"{PLUGIN_DIR}/CHANGELOG.md"
 VERSION_RE = re.compile(r"^\d+\.\d+\.\d+$")
 
@@ -26,8 +27,12 @@ def _version_of(manifest_text):
     return json.loads(manifest_text)["version"]
 
 
-def plugin_version(root):
-    return _version_of((Path(root) / MANIFEST).read_text(encoding="utf-8"))
+def _manifest(plugin):
+    return f"{plugin}/.claude-plugin/plugin.json"
+
+
+def plugin_version(root, plugin=PLUGIN_DIR):
+    return _version_of((Path(root) / _manifest(plugin)).read_text(encoding="utf-8"))
 
 
 def changelog_section(changelog, version):
@@ -46,16 +51,16 @@ def changelog_section(changelog, version):
     return "\n".join(body).strip() + "\n"
 
 
-def check(root, base_version, changed):
+def check(root, base_version, changed, plugin=PLUGIN_DIR):
     root = Path(root)
-    version = plugin_version(root)
+    version = plugin_version(root, plugin)
     _parse(version)
-    changelog = (root / CHANGELOG).read_text(encoding="utf-8")
+    changelog = (root / plugin / "CHANGELOG.md").read_text(encoding="utf-8")
     if base_version is not None:
-        touches_plugin = any(path.startswith(PLUGIN_DIR + "/") for path in changed)
+        touches_plugin = any(path.startswith(plugin + "/") for path in changed)
         if touches_plugin and _parse(version) <= _parse(base_version):
             raise ReleaseError(
-                f"the plugin changed, so its version must be higher than "
+                f"{plugin} changed, so its version must be higher than "
                 f"{base_version}, but it is {version}"
             )
     changelog_section(changelog, version)
@@ -86,12 +91,15 @@ def _main(argv):
             return 0
         if _git("rev-parse", "--verify", "--quiet", f"{args.base}^{{commit}}").returncode != 0:
             raise ReleaseError(f"the base ref {args.base} does not exist")
-        shown = _git("show", f"{args.base}:{MANIFEST}")
-        base_version = _version_of(shown.stdout) if shown.returncode == 0 else None
         diff = _git("diff", "--name-only", f"{args.base}...HEAD")
         if diff.returncode != 0:
             raise ReleaseError(f"git diff failed: {diff.stderr.strip()}")
-        check(root, base_version, diff.stdout.splitlines())
+        for plugin in (PLUGIN_DIR, EDITION_DIR):
+            if plugin == EDITION_DIR and not (root / plugin).is_dir():
+                continue
+            shown = _git("show", f"{args.base}:{_manifest(plugin)}")
+            base_version = _version_of(shown.stdout) if shown.returncode == 0 else None
+            check(root, base_version, diff.stdout.splitlines(), plugin)
     except ReleaseError as error:
         print(f"error: {error}", file=sys.stderr)
         return 1
