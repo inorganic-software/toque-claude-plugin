@@ -876,6 +876,10 @@ class TestAgain(RunnerCase):
         self.assertIn("The last message:", self.results()[0].read_text(encoding="utf-8"))
 
     def test_it_can_be_another_day(self):
+        def years_ago(text: str) -> str:
+            # The same years for every date, as on 1 January yesterday is of another year. Eight, for 29 February.
+            return re.sub(r"(?m)^\d{4}", lambda year: str(int(year[0]) - 8), text)
+
         for case, play, verdict in (
             ("goes-on-with-yesterdays", "asks_for_the_second_part", "pass"),
             ("goes-on-with-yesterdays", "changes_the_second_part", "FAIL"),
@@ -887,10 +891,9 @@ class TestAgain(RunnerCase):
                 folder = self.kept(case, play)
                 campaigns = folder / "tienda-norte/toque-campaigns"
                 for path in list(campaigns.glob("20*")):
-                    path.rename(path.with_name(re.sub(r"^\d{4}", "2020", path.name)))
+                    path.rename(path.with_name(years_ago(path.name)))
                 for path in campaigns.rglob("sent.txt"):
-                    text = re.sub(r"(?m)^\d{4}", "2020", path.read_text(encoding="utf-8"))
-                    path.write_text(text, encoding="utf-8")
+                    path.write_text(years_ago(path.read_text(encoding="utf-8")), encoding="utf-8")
                 code, said = self.judge(folder)
                 self.assertEqual(code, ENDS[verdict], said)
 
