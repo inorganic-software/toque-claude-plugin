@@ -1,6 +1,6 @@
 {
   "name": "toque",
-  "version": "0.2.3",
+  "version": "0.2.4",
   "description": "Integrate toque.cc, the SMS platform for Spain, and launch SMS campaigns from Claude Code.",
   "author": { "name": "Inorganic", "url": "https://toque.cc" },
   "homepage": "https://toque.cc",

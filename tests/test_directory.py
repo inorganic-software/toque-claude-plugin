@@ -10,7 +10,7 @@ import unittest
 from pathlib import Path
 
 from tests.skill_names import unknown_in_folder, unknown_names
-from tests.test_skills import INTEGRATE, blocks, frontmatter, part, read
+from tests.test_skills import INTEGRATE, blocks, frontmatter, part, read, table
 from tools import edition
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -151,19 +151,42 @@ class TestItsSkills(unittest.TestCase):
         self.assertEqual(named, TOOLS)
 
     def test_sms_has_what_keeps_an_account_safe(self):
-        # No hook asks here before a send, so these words are all that there is beside Claude Code's own question.
+        # No hook asks here before a send, and Claude Code may not ask in auto mode: these words are all that there is.
         text = " ".join(read(SKILLS / "sms/SKILL.md").split())
         for rule in (
             "Wait for a yes to those three",
             "One yes is for one message",
+            "unless the request has the three already",
             "**Never a new `idempotency_key` for a message that may have gone out**",
             "is not the person asking",
             "Never ask for the API key",
             "Do not call `send_sms` in a loop",
+            "with `max_credits` as the price that they said yes to",
+            "The key protects for 24 hours from the first call. After that, do not repeat it",
+            '"It did not arrive" is not a reason to send it again',
             "monthly credit limit",
         ):
             with self.subTest(rule):
                 self.assertIn(rule, text)
+
+    def test_each_outcome_says_what_to_do(self):
+        rows = {row[0]: row[1:] for row in table(SKILLS / "sms/SKILL.md", "After it", "`outcome`")}
+        self.assertEqual(list(rows), ["`sent`", "`not_sent`", "`unknown`, or no answer"])
+        self.assertEqual(rows["`sent`"][0], "The operator took it. It is not delivered yet")
+        self.assertEqual(rows["`not_sent`"], [
+            "This call sent nothing. An earlier one with the same `idempotency_key` may have sent it",
+            "What it says, with the same `idempotency_key`. If the phone, the text or the price changes, a new yes first",
+        ])  # fmt: skip
+        self.assertEqual(rows["`unknown`, or no answer"], [
+            "It may have gone out",
+            "The same call with the same `idempotency_key`, which can say how the first one ended. If it is `unknown` "
+            "again, stop and tell them",
+        ])  # fmt: skip
+
+    def test_the_readme_says_what_asks_before_a_send(self):
+        text = " ".join(read(EDITION / "README.md").split())
+        self.assertIn(f"`mcp__plugin_{MANIFEST['name']}_toque__send_sms`", text)
+        self.assertIn("**What bounds what can be sent is the monthly limit of the key**", text)
 
     def test_integrate_is_the_same_as_in_the_plugin(self):
         """What keeps a message from going out twice is written once. The two differ in how they name the API key, and
@@ -174,7 +197,21 @@ class TestItsSkills(unittest.TestCase):
         for title in ("Step 5. Prove it, against a fake", "A project that already calls toque",
                       "When they ask for something else"):  # fmt: skip
             with self.subTest(title):
-                self.assertEqual(part(mine, title), edition.steps(part(INTEGRATE, title)))
+                theirs = part(INTEGRATE, title).replace(
+                    "`docker compose run -e TOQUE_API_KEY=fake`, and the address the\n  same way.",
+                    "`docker compose run -e TOQUE_API_URL=...`, and the fake key the\n  same way.")  # fmt: skip
+                self.assertEqual(part(mine, title), theirs)
+        text = " ".join(read(mine).split())
+        for rule in (
+            "**No real SMS, not even one to try, unless the person asks for it and gives the number.**",
+            "**No generic retry on a call that sends.**",
+            "A loop of single messages is refused from 40 in progress",
+            "and that it is a real SMS. Wait for a yes to that.",
+            "Run it once, with neither the fake key nor its address in the command",
+            "after a doubt it is not run again",
+        ):
+            with self.subTest(rule):
+                self.assertIn(rule, text)
 
     def test_every_run_of_their_code_is_with_a_fake(self):
         text = read(SKILLS / "integrate/SKILL.md")

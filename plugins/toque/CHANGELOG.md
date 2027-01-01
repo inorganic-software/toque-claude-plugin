@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.2.4 (2027-01-01)
+
+- `/toque:campaign` no longer says that nothing was sent when the account was suspended while the campaign was being
+  created. That campaign exists and may have sent messages, and the plugin let you send the folder again.
+- `/toque:integrate` says the same of the code that it writes: a 403 that gives the address of a campaign is looked for.
+- The skills know the list of who said no to your messages, in https://toque.cc/dashboard/opt-outs. Your campaigns leave
+  those numbers out.
+
 ## 0.2.3 (2027-01-01)
 
 - `/toque:integrate` knows the 403 of toque.cc: an API key that has spent its credits of the month or that may not start

@@ -36,7 +36,8 @@ the services of a company or a professional.
 ## What it means for the campaign
 
 - The company's name goes first in the text.
-- toque does not handle replies or opt-outs. The way to say no is a link or a phone of the company, written in the
-  message: never "reply NO", which nobody reads.
-- Who said no is not in the list. Leave them out before `build`: in the query, or in the file, by the person.
+- toque receives no replies. The way to say no is a link or a phone of the company, written in the message: never "reply
+  NO", which nobody reads.
+- Who said no is not in the list. Leave them out before `build`: in the query, or in the file, by the person. The person
+  can also write them in https://toque.cc/dashboard/opt-outs, and every campaign of the account leaves them out.
 - The conditions of the offer are behind a link when they do not fit.
