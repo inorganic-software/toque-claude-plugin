@@ -11,6 +11,7 @@ from pathlib import Path
 
 from tests.skill_names import unknown_in_folder, unknown_names
 from tests.test_skills import INTEGRATE, blocks, frontmatter, part, read
+from tools import edition
 
 ROOT = Path(__file__).resolve().parent.parent
 EDITION, PLUGIN = ROOT / "directory/toque", ROOT / "plugins/toque"
@@ -52,6 +53,20 @@ class TestWhatTheDirectoryRefuses(unittest.TestCase):
             with self.subTest(path.relative_to(EDITION).as_posix()):
                 self.assertNotRegex(read(path), r"\b(curl|wget|Invoke-WebRequest|npx|uvx|pip install|npm install)\b.*https?:")
                 self.assertNotIn("${CLAUDE_PLUGIN_ROOT}", read(path))
+
+    def test_the_manifest_has_only_fields_that_the_directory_takes(self):
+        self.assertNotIn("network", MANIFEST)
+
+    def test_no_text_has_the_variable_of_a_key(self):
+        # Beside the address of a server, the directory reads it as a key that leaves the person's machine. Its portal
+        # asks for this placeholder and this sentence in its place.
+        for path in files():
+            if path.suffix in (".md", ".json"):
+                with self.subTest(path.relative_to(EDITION).as_posix()):
+                    self.assertNotIn("TOQUE_API_KEY", read(path))
+        for name in ("SKILL.md", "reference/api.md"):
+            with self.subTest(name):
+                self.assertIn(edition.SENTENCE, " ".join(read(SKILLS / "integrate" / name).split()))
 
     def test_it_is_small(self):
         sizes = [path.stat().st_size for path in files() if path.suffix != ".png"]
@@ -104,7 +119,6 @@ class TestTheServer(unittest.TestCase):
             "url": "https://api.toque.cc/mcp",
             "headers": {"Authorization": "Bearer ${user_config.api_key}"},
         }})  # fmt: skip
-        self.assertEqual(MANIFEST["network"], {"hosts": ["api.toque.cc"]})
 
 
 class TestItsSkills(unittest.TestCase):
@@ -152,21 +166,29 @@ class TestItsSkills(unittest.TestCase):
                 self.assertIn(rule, text)
 
     def test_integrate_is_the_same_as_in_the_plugin(self):
-        """What keeps a message from going out twice is written once. The two differ in what this edition does not have:
-        the `toque` command, its campaigns, its setup and the question of its hook."""
+        """What keeps a message from going out twice is written once. The two differ in how they name the API key, and
+        in what this edition does not have: the `toque` command, its campaigns, its setup and the question of its
+        hook."""
         mine = SKILLS / "integrate/SKILL.md"
-        self.assertEqual(read(mine.parent / "reference/api.md"), read(INTEGRATE.parent / "reference/api.md"))
+        self.assertEqual(read(mine.parent / "reference/api.md"), edition.api(read(INTEGRATE.parent / "reference/api.md")))
         for title in ("Step 5. Prove it, against a fake", "A project that already calls toque",
                       "When they ask for something else"):  # fmt: skip
             with self.subTest(title):
-                self.assertEqual(part(mine, title), part(INTEGRATE, title))
+                self.assertEqual(part(mine, title), edition.steps(part(INTEGRATE, title)))
 
     def test_every_run_of_their_code_is_with_a_fake(self):
-        codes = [line for _, text in blocks(SKILLS / "integrate/SKILL.md") for line in text.splitlines()]
-        runs = [code for code in codes if re.search(r"\b(npm|pytest|go) test\b|\bpytest\b", code)]
-        self.assertTrue(runs)
+        text = read(SKILLS / "integrate/SKILL.md")
+        codes = [line for _, block in blocks(SKILLS / "integrate/SKILL.md") for line in block.splitlines()]
+        runs = [code for code in codes + re.findall(r"`([^`\n]+)`", text) if re.search(r"\bnpm test\b", code)]
+        self.assertEqual(len(runs), 2)  # in sh and in PowerShell
         for code in runs:
-            self.assertRegex(code, r"TOQUE_API_KEY='?fake\b.*TOQUE_API_URL='?http://127\.0\.0\.1:")
+            self.assertRegex(code, r"TOQUE_API_URL='?http://127\.0\.0\.1:")
+        self.assertIn("`fake` in the variable that their code loads the key from", " ".join(text.split()))
+
+    def test_the_example_is_code_and_has_no_key(self):
+        (code,) = [text for language, text in blocks(SKILLS / "integrate/reference/api.md") if language == "python"]
+        compile(code, "example", "exec")
+        self.assertIn('KEY = "YOUR_API_KEY"\n', code)
 
 
 if __name__ == "__main__":

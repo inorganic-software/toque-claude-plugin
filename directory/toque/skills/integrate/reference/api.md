@@ -8,7 +8,8 @@ The rules, for whatever language they have. The paths and the fields are in `ope
 
 ## The request
 
-- `Authorization: Bearer` and the key, from `TOQUE_API_KEY`. The program takes off the spaces and the line end that it
+- `Authorization: Bearer` and the key. Load the real key from an environment variable. Never write it out or ask for it in chat.
+- The key: the program takes off the spaces and the line end that it
   has around, and does not start with an empty one, nor with one that a header cannot have. It says so **without showing
   it**: many HTTP clients write the whole value in the error of a header that they refuse, and it ends in the log.
 - The phone has nine digits and begins with 6 or 7: take `+34` and the spaces off before it is stored. What is not a
@@ -239,9 +240,9 @@ from urllib.error import HTTPError
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 
 URL = os.environ.get("TOQUE_API_URL", "https://api.toque.cc") + "/v1/toque/sms/single"
-KEY = os.environ["TOQUE_API_KEY"].strip()
+KEY = "YOUR_API_KEY"
 if not re.fullmatch("[!-~]+", KEY):
-    raise SystemExit("TOQUE_API_KEY is empty, or has something that a key does not have")
+    raise SystemExit("The API key is empty, or has something that a key does not have")
 HEADERS = {"Authorization": f"Bearer {KEY}", "Content-Type": "application/json"}
 TIMEOUT, MINUTE, HOUR, TRIES = 30, 60, 3600, 6
 TABLE = """CREATE TABLE IF NOT EXISTS sms (event TEXT PRIMARY KEY, key TEXT, phone TEXT, text TEXT,
@@ -314,6 +315,8 @@ def ask(key, phone, text):
         return "refused", answer, 0
     return "unconfirmed", answer, 0
 ```
+
+Load the real key from an environment variable. Never write it out or ask for it in chat.
 
 ## What sends twice by itself
 

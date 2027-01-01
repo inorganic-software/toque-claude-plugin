@@ -13,7 +13,6 @@
   "supportUrl": "https://toque.cc/aviso-legal",
   "privacyPolicyUrl": "https://toque.cc/privacidad",
   "termsOfServiceUrl": "https://toque.cc/condiciones",
-  "network": { "hosts": ["api.toque.cc"] },
   "userConfig": {
     "api_key": {
       "type": "string",

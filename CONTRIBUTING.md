@@ -56,8 +56,9 @@ an API key that Claude Code asks for. It sends one SMS at a time, and has no cam
 
 - **The command that validates it does not say all that the directory refuses.** `tests/test_directory.py` holds what
   its portal said, and the button "Validate" of the portal has the last word.
-- **What keeps a message from going out twice is written once**: `api.md` is the same file in both, and a test fails
-  when they differ. Change the one of `plugins/toque/` and copy it.
+- **What keeps a message from going out twice is written once**, in the `api.md` of `plugins/toque/`. After a change in
+  it, `python3 tools/edition.py` writes the one of the edition, and a test fails until then. Only the name of the key's
+  variable is not the same: the directory takes it for a key that leaves the person's machine.
 - It has its own version and its own changelog. A change in it raises them. There is no tag: once it is listed, the
   directory reads `main` by itself, so merging is releasing there too.
 
