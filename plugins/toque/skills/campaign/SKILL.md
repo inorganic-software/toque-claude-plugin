@@ -55,9 +55,9 @@ Ask what they want to say, to whom and when. Nothing is scheduled: a campaign st
 
 **Is it commercial?** An offer, a sale or a promotion, also inside another message. If so, before you go on, remind
 them: Spanish law (LSSI, art. 21) asks for the recipient's prior consent, or an earlier purchase of something similar
-from the same company, and for a simple, free way to say no in each message. toque does not handle replies or opt-outs,
-so that way is theirs: a link or a phone, in the text. It is a reminder, not legal advice: wait until they answer that
-they have it, and do not judge it. If they are not sure: [reference/compliance.md](reference/compliance.md).
+from the same company, and for a simple, free way to say no in each message. toque receives no replies, so that way is
+theirs: a link or a phone, in the text. It is a reminder, not legal advice: wait until they answer that they have it, and
+do not judge it. If they are not sure, or ask who said no: [reference/compliance.md](reference/compliance.md).
 
 Read [reference/template.md](reference/template.md) and write `DIR/message.txt`. Write also `DIR/sample.csv`, with the
 columns of the message, `phone` first, and two rows of invented values: a usual one with the phone `600000001`, and one

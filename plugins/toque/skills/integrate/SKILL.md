@@ -46,8 +46,10 @@ Ask only what you cannot see, all at once:
 - How late it still makes sense: a code, minutes; an order, a day. After that, it is not sent.
 - Who looks when one is left in doubt, and where they look today when something fails.
 - If it is an offer or a promotion, remind them: Spanish law (LSSI, art. 21) asks for prior consent, or an earlier
-  purchase of something similar, and for a simple, free way to say no in each message. toque does not handle that, so
-  their code leaves out whoever said no each time that it makes a list. It is a reminder, not legal advice.
+  purchase of something similar, and for a simple, free way to say no in each message. That way is theirs, as toque
+  receives no replies. Who said no goes in the list of https://toque.cc/dashboard/opt-outs, by hand or with the API: a
+  campaign leaves them out. A single message does not look at it, so there their code does. It is a reminder, not legal
+  advice.
 
 To write and test it, neither an account nor a key is needed. For those, and for the CLI, `/toque:setup`.
 

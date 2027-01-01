@@ -86,7 +86,7 @@ ones were left in doubt.
 | 400 | Nothing went out: the phone, the text or another field is wrong | `refused` | No. Once corrected, it is a new row |
 | 401 | This request sent nothing: the API key is wrong or revoked, and the rest would fail too. Stop, and tell somebody | `pending` | Yes, when the API key is right. It does not count in `tries` |
 | 402 | This request sent nothing: the credits do not cover it, and what is in progress counts as spent | `pending` | Yes, each hour, as long as the key lasts. It does not count in `tries` |
-| 403 with a `type` | This request sent nothing. `api-key-limit-reached`: the API key has spent its credits of this month, and somebody raises its limit on the page of keys. `account-suspended`: they write to info@toque.cc. Tell somebody at the first one | `pending` | Yes, each hour, as long as the key lasts. It does not count in `tries` |
+| 403 with a `type` | This request sent nothing. `api-key-limit-reached`: the message does not fit in the credits that its API key has left this month, until the 1st (UTC) or until somebody raises its limit on the page of keys. `account-suspended`: they write to info@toque.cc. Tell somebody at the first one | `pending` | Yes, each hour, as long as the key lasts. It does not count in `tries` |
 | 409 | `idempotency-key-in-progress`: the first request is still at work | `pending` | Yes, after `Retry-After`: it gets the first one's answer |
 | 413, with a `type` or with none | Nothing went out: the request is over 16 KB, far more than a message can take | `refused` | No. Once corrected, it is a new row |
 | 422 `message-refused` | Nothing went out: the operator does not take the number or the text | `refused` | No, nor with another key. Once corrected, it is a new row |
@@ -160,7 +160,7 @@ The cron of the night, and then a timer each minute as the one of the messages, 
 | What came back | What it means | State | The same request again? |
 |---|---|---|---|
 | 202 | It was created, and goes on by itself. Keep its `href` | `created` | No |
-| 400, 401, 403, 404, 409, 413 | Nothing was created. A 403 is `api-key-limited`, an API key that may not start campaigns, `api-key-limit-reached` or `account-suspended` | `refused` | No: a person corrects it first |
+| 400, 401, 404, 409, 413, or a 403 with no `Location` | Nothing was created. That 403 is `api-key-limited`, an API key that may not start campaigns, `api-key-limit-reached` or `account-suspended` | `refused` | No: a person corrects it first |
 | 408, 429 or 503, with a `type` | Nothing was created: it was slow to arrive, or another large one is going out | `pending` | Yes, from step 2, when `Retry-After` says, or in a minute. After a few times, it is `refused` |
 | 500 with a `type` | Nothing was created | `refused` | No. A person can start it again, but not with `credit-check-failed` |
 | 504 `campaign-unconfirmed`, or a 403 with a `Location` | It may be running, at its `Location`, which goes in `href`. With the 403 it was created, and the account was suspended meanwhile | `sending` | No: in a minute, it is looked for |

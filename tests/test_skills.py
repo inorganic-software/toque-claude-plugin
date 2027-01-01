@@ -574,7 +574,7 @@ CREATED = Answer(202, sends=True)
 # at once, and whether the code may make that request again by itself.
 CAMPAIGN_ROWS = {
     "202": ([CREATED], "created", "No"),
-    "400, 401, 403, 404, 409, 413": (
+    "400, 401, 404, 409, 413, or a 403 with no `Location`": (
         [error(400, "invalid-template"), error(401, "unauthorized"), error(403, "api-key-limited"),
          error(403, "api-key-limit-reached"), error(403, "account-suspended"), error(409, "campaign-conflict"),
          Answer(413)],
@@ -818,6 +818,7 @@ class TestIntegrate(unittest.TestCase):
                 "The code never creates it again after a 504 or after no answer",
                 "The parts are fixed, and written in one transaction, before the first one is created",
                 "once, on a new connection, and with a limit of time well under those 600 seconds",
+                "With the 403 it was created, and the account was suspended meanwhile",
                 "but for a 202, which is always written",
                 "It creates nothing, and a row in `sending` never goes back to `pending` by itself",
                 "An upload makes one campaign",
@@ -841,6 +842,8 @@ class TestIntegrate(unittest.TestCase):
                 "Never `pull_request_target`",
                 "They exist only in the environment",
                 "GitHub Free has no environments",
+                "with a 400, 401, 402, 403, 422, 429 or 503 of toque, nothing was sent",
+                "or fails with a 403 that names a campaign, that campaign may be running",
             )),
         ):  # fmt: skip
             text = " ".join(read(path).split())

@@ -247,6 +247,8 @@ error=$(sed -n '/^Error: /{p;q;}' "$tmp/shown")
 ended=not-confirmed
 case $code:$job:$error in
   0:?*:*) ended="sent $job" ;;
+  # A 403 that names a campaign: it was created, and its account was suspended meanwhile. It may have sent messages.
+  "1::Error: failed to create bulk SMS job: API error (HTTP 403)"*sms-bulk-*) ;;
   # An upload that somebody gives may be refused because it has a campaign.
   "1::Error: failed to create bulk SMS job: "*) [ -n "$upload" ] || ended=failed ;;
   # toque repeats the request of an upload, and the one before may have made the campaign.

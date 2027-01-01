@@ -11,9 +11,9 @@ before you use one, and never guess a flag.
 
 ## What cannot be repeated
 
-- `toque sms send` makes another campaign each time. **When it ends with `not confirmed`, or is cut, the campaign may be
-  running.** Look for it with the command that the error gives, or with `toque sms list`, now and after a minute. It is
-  sent again only if it is not there then, and a person says so.
+- `toque sms send` makes another campaign each time. **When it ends with `not confirmed`, is cut, or fails with a 403
+  that names a campaign, that campaign may be running.** Look for it with the command that the error gives, or with
+  `toque sms list`, now and after a minute. It is sent again only if it is not there then, and a person says so.
 - A list of over 200 KB is uploaded first, and the command prints its ID. That one can be repeated, for 24 hours, as it
   never makes a second campaign: `toque sms send --template message.txt --upload ID`.
 - `toque sms single --to 600000001 --message "Hola"` has no key against sending twice, and `toque sms list` does not

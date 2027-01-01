@@ -45,6 +45,12 @@ echo
 echo 'Job ID: {JOB}'
 echo 'Status URL: /v1/toque/sms/bulk/{JOB}'"""
 REFUSED = "Error: failed to create bulk SMS job: API error (HTTP 400): Invalid Template"
+SUSPENDED = "Error: failed to create bulk SMS job: API error (HTTP 403): Account Suspended - this account is suspended"
+# The account was suspended while the campaign was being created: it exists, and may have sent messages.
+CREATED_AND_SUSPENDED = (
+    f"{SUSPENDED}: the campaign that this request created was asked to cancel, "
+    f"and /v1/toque/sms/bulk/{JOB} says what it sent."
+)
 UNCONFIRMED = "Error: bulk SMS job not confirmed: EOF"
 WRONG_KEY = "Error: authentication failed - check your API key"
 
@@ -254,6 +260,7 @@ class TestSends(SendCase):
             ("an unknown text", fails_with("Error: something else"), ["Error: something else"]),
             ("no text", "exit 1", []),
             ("killed", "echo 'Creating...'\nkill -9 $$", ["Creating..."]),
+            ("a campaign whose account was suspended", fails_with(CREATED_AND_SUSPENDED), [CREATED_AND_SUSPENDED]),
             ("killed after a refusal", f"echo '{REFUSED}' >&2\nkill -9 $$", [REFUSED]),
             ("a refusal with another code", fails_with(REFUSED, code=2), [REFUSED]),
             ("a refusal that is not the error", fails_with(UNCONFIRMED, REFUSED), [UNCONFIRMED, REFUSED]),
@@ -281,6 +288,11 @@ class TestSends(SendCase):
                 self.assertIn("minute", result.stderr)
                 self.assertRegex(result.stderr, "--again .*everybody.* again")
                 self.assert_clean()
+
+    def test_a_suspended_account_leaves_the_folder_open(self):
+        self.toque(fails_with(SUSPENDED))
+        self.assertEqual(self.send().returncode, 1)
+        self.assertEqual(self.steps(), ["sending", "failed"])
 
     def test_a_wrong_key_leaves_the_folder_open(self):
         files = "echo 'Template: /uploads/message.txt'\necho 'CSV: /Uploads/recipients.csv'"
