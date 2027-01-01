@@ -19,6 +19,7 @@ jobs:
       - run: npm install -g @anthropic-ai/claude-code@2.1.330
       - run: claude plugin validate --strict .
       - run: claude plugin validate --strict --profile directory plugins/toque
+      - run: claude plugin validate --strict --profile directory directory/toque
 
   tests:
     strategy:

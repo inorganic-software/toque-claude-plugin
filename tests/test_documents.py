@@ -41,6 +41,7 @@ CLAUDE_CODE = (
     f"claude plugin marketplace remove {MARKETPLACE['name']}",
     r"claude plugin validate --strict \.",
     "claude plugin validate --strict --profile directory plugins/toque",
+    "claude plugin validate --strict --profile directory directory/toque",
     "claude plugin list",
     "claude --version",
     "claude",
@@ -250,6 +251,7 @@ class TestTheOthers(unittest.TestCase):
         ci, shown = read(ROOT / ".github/workflows/ci.yml"), " ".join(codes(CONTRIBUTING))
         for command in ("-m unittest discover -s tests -t .", "claude plugin validate --strict .",
                         "claude plugin validate --strict --profile directory plugins/toque",
+                        "claude plugin validate --strict --profile directory directory/toque",
                         "tools/release.py check --base"):  # fmt: skip
             with self.subTest(command):
                 self.assertIn(command, ci)

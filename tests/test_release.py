@@ -124,6 +124,24 @@ class CommandTest(unittest.TestCase):
         result = self.run_script("check", "--base", "HEAD~1")
         self.assertEqual(result.returncode, 0, result.stderr)
 
+    def test_the_edition_for_the_directory_needs_a_higher_version_of_its_own(self):
+        edition = self.root / "directory/toque"
+        (edition / ".claude-plugin").mkdir(parents=True)
+        manifest = edition / ".claude-plugin/plugin.json"
+        manifest.write_text(json.dumps({"name": "toque", "version": "0.1.0"}))
+        (edition / "CHANGELOG.md").write_text(CHANGELOG)
+        self.commit("the edition")
+        self.git("branch", "base")
+        (edition / "README.md").write_text("x")
+        self.commit("a change with the same version")
+        result = self.run_script("check", "--base", "base")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("directory/toque", result.stderr)
+        manifest.write_text(json.dumps({"name": "toque", "version": "0.1.1"}))
+        self.commit("its version")
+        result = self.run_script("check", "--base", "base")
+        self.assertEqual(result.returncode, 0, result.stderr)
+
     def test_a_file_name_with_a_space_is_one_path(self):
         self.git("branch", "base")
         (self.root / "docs").mkdir()

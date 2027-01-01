@@ -1,0 +1,9 @@
+{
+  "mcpServers": {
+    "toque": {
+      "type": "http",
+      "url": "https://api.toque.cc/mcp",
+      "headers": { "Authorization": "Bearer ${user_config.api_key}" }
+    }
+  }
+}

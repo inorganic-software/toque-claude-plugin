@@ -15,6 +15,9 @@
     "idempotency-key-in-progress",
     "idempotency-key-reused",
     "message-refused",
+    "api-key-limit-reached",
+    "api-key-limited",
+    "account-suspended",
     "too-many-sends",
     "operator-unavailable",
     "credit-check-unavailable",
@@ -59,5 +62,5 @@
     ],
     "version": []
   },
-  "resend_rules_sha256": "cb4dfcacfaeecaf04373827542e4b6b12648413b4728c992385016af55def3b0"
+  "resend_rules_sha256": "17bb063c1cbf668bc7fe5eb4726a1db0acb6bcfcb63f8e5d8bafd43526ee5e87"
 }

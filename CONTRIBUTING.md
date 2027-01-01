@@ -3,7 +3,8 @@
 ## What is here
 
 - `plugins/toque/`: what people install. The three skills, the hook that asks before a send, and their scripts.
-- `.claude-plugin/marketplace.json`: the list of the plugins of this repository.
+- `directory/toque/`: the edition for Anthropic's directory, which people find by searching in `/plugin`.
+- `.claude-plugin/marketplace.json`: the list of the plugins of this repository. The edition is not in it.
 - `tests/` and `tools/`: they are not installed. Python 3.9 or later, with nothing to install.
 
 ## What never goes in the repository
@@ -17,6 +18,7 @@ phones of the examples are `600000001`, `600000002`..., and the names are invent
 python3 -m unittest discover -s tests -t .
 claude plugin validate --strict .
 claude plugin validate --strict --profile directory plugins/toque
+claude plugin validate --strict --profile directory directory/toque
 git ls-files -z '*.sh' | xargs -0 shellcheck
 python3 tools/release.py check --base main
 ```
@@ -45,6 +47,20 @@ last command above says if something is missing.
 
 **Merging is releasing.** When a new version arrives at `main`, a workflow makes its tag and its release, and whoever
 updates the plugin has it. Nothing asks again.
+
+## The edition for Anthropic's directory
+
+The directory refuses a plugin with anything that runs, unless the organization that submits it is Verified: no hooks,
+no scripts, no tool allowed beforehand. So `directory/toque/` has only skills and the address of toque.cc's server, with
+an API key that Claude Code asks for. It sends one SMS at a time, and has no campaigns.
+
+- **The command that validates it does not say all that the directory refuses.** `tests/test_directory.py` holds what
+  its portal said, and the button "Validate" of the portal has the last word.
+- **What keeps a message from going out twice is written once**, in the `api.md` of `plugins/toque/`. After a change in
+  it, `python3 tools/edition.py` writes the one of the edition, and a test fails until then. Only the name of the key's
+  variable is not the same: the directory takes it for a key that leaves the person's machine.
+- It has its own version and its own changelog. A change in it raises them. There is no tag: once it is listed, the
+  directory reads `main` by itself, so merging is releasing there too.
 
 ## What a pull request needs
 

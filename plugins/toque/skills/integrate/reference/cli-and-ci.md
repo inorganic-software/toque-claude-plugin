@@ -17,7 +17,8 @@ before you use one, and never guess a flag.
 - A list of over 200 KB is uploaded first, and the command prints its ID. That one can be repeated, for 24 hours, as it
   never makes a second campaign: `toque sms send --template message.txt --upload ID`.
 - `toque sms single --to 600000001 --message "Hola"` has no key against sending twice, and `toque sms list` does not
-  show its messages. If it fails for its flags, or with a 400, 401, 402, 422, 429 or 503 of toque, nothing was sent.
+  show its messages. If it fails for its flags, or with a 400, 401, 402, 403, 422, 429 or 503 of toque, nothing was
+  sent.
   **With anything else it may have been**, also with a 503 that shows an HTML page. From 0.7.1 the error says so, and an
   older `toque` can say `Please try again later`: it is not run again, and a person looks in
   https://toque.cc/dashboard/singlesms. Where a second message matters, or nobody watches, use the API, which has a key.
