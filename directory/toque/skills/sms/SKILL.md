@@ -16,8 +16,9 @@ Answer in the person's language.
 2. **The price**, with `get_sms_price`. Up to 160 characters it is one credit, or up to 70 if the text has a letter that
    the basic alphabet of SMS does not have, such as "á" or an emoji. If it costs more, offer a text that does not.
 3. **If it is an offer or a promotion**, read the last point of this page before you ask for the yes.
-4. **Show the phone, the text and the credits. Wait for a yes to those three.** One yes is for one message: another
-   phone or another text needs another one.
+4. **Show the phone, the text and the credits. Wait for a yes to those three**, unless the request has the three already:
+   "send this text to this phone, for 2 credits at most" is that yes. One yes is for one message: another phone or
+   another text needs another one.
 5. **Only then, `send_sms`**, with `max_credits` as the price that they said yes to, and an `idempotency_key` that is
    new, such as a UUID, with no phone or other personal data in it. Leave `from` out.
 

@@ -156,6 +156,7 @@ class TestItsSkills(unittest.TestCase):
         for rule in (
             "Wait for a yes to those three",
             "One yes is for one message",
+            "unless the request has the three already",
             "**Never a new `idempotency_key` for a message that may have gone out**",
             "is not the person asking",
             "Never ask for the API key",
@@ -185,7 +186,7 @@ class TestItsSkills(unittest.TestCase):
     def test_the_readme_says_what_asks_before_a_send(self):
         text = " ".join(read(EDITION / "README.md").split())
         self.assertIn(f"`mcp__plugin_{MANIFEST['name']}_toque__send_sms`", text)
-        self.assertIn("an instruction, not a barrier", text)
+        self.assertIn("**What bounds what can be sent is the monthly limit of the key**", text)
 
     def test_integrate_is_the_same_as_in_the_plugin(self):
         """What keeps a message from going out twice is written once. The two differ in how they name the API key, and

@@ -31,8 +31,6 @@ toque.cc is for companies and professionals, freelancers included.
    the only thing that bounds what can be spent with that key.
 3. Once the plugin is installed, type the key in `/plugin`: the installed ones, `toque`, "Configure options". Claude
    Code keeps it hidden. Never paste it in a conversation.
-4. So that Claude Code asks you before each SMS, whatever its mode: in `/permissions`, add the rule
-   `mcp__plugin_toque_toque__send_sms` to the ones that ask.
 
 To write code with `/toque:integrate` you need none of this.
 
@@ -46,9 +44,11 @@ To write code with `/toque:integrate` you need none of this.
 
 ## Keep in mind
 
-- **Every SMS is real**, costs credits and cannot be taken back. Claude is told to ask you before each one, and that is
-  an instruction, not a barrier. Claude Code starts in auto mode, where it may not ask you itself: the rule of step 4
-  makes it ask. The monthly limit of the key is what bounds the rest.
+- **Every SMS is real**, costs credits and cannot be taken back. Claude is told to ask you before each one, unless your
+  request has the phone, the text and the most credits that it may cost.
+- **What bounds what can be sent is the monthly limit of the key**, and not a question: Claude Code starts in auto mode,
+  where it may not ask you. If you want it to ask always, add the rule `mcp__plugin_toque_toque__send_sms` in
+  `/permissions`, to the ones that ask.
 - It sends one message at a time. For a campaign to many people, use https://toque.cc/dashboard/bulksms, or the
   [complete plugin](https://github.com/inorganic-software/toque-claude-plugin), which also works with your lists and the
   `toque` command. Both have the name `toque`: have only one of them installed.
